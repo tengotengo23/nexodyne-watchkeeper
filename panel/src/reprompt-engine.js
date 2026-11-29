@@ -98,7 +98,8 @@ const AGY_REWRITE_FALLBACK_CHAIN = [
 ];
 
 const DEFAULT_SETTINGS = {
-  provider: "agy",
+  // P2-289: "auto" picks a rewriter that works here (Claude CLI, an API key, else the offline template); agy never runs
+  provider: "auto",
   agyModel: AGY_ORCHESTRATOR_MODEL,
   claudeModel: "",
   geminiModel: "gemini-4-hydrogen",
@@ -577,8 +578,14 @@ async function listAgyModels() {
   return models;
 }
 
+// P2-289: the provider a rewrite really uses. Antigravity's agent is never run from here, so a saved or chosen "agy"
+// (the old default) becomes "auto" instead of an error in the Re-Prompt popup.
+function effectiveProvider(settings = {}) {
+  const requested = String(settings.provider || "auto").trim();
+  return requested === "auto" || requested === "agy" ? resolveAutoProvider(settings) : requested;
+}
+
 function resolveAutoProvider(settings = {}) {
-  if (findAgyBinary()) return "agy";
   if (findClaudeBinary()) return "claude_cli";
   if (String(settings.geminiApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim()) {
     return "gemini_api";
@@ -684,8 +691,7 @@ async function rewriteWithProvider({
   const chosenMode = MODES[mode]
     ? mode
     : prefixMode || (MODES[settings.defaultMode] ? settings.defaultMode : "balanced");
-  const requestedProvider = String(settings.provider || "agy").trim();
-  const provider = requestedProvider === "auto" ? resolveAutoProvider(settings) : requestedProvider;
+  const provider = effectiveProvider(settings);
 
   const started = Date.now();
   let parsed;
@@ -864,6 +870,7 @@ module.exports = {
   MODES,
   REFINEMENTS,
   DEFAULT_SETTINGS,
+  effectiveProvider,
   isExecutableFile,
   findInPath,
   findAgyBinary,

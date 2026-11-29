@@ -554,7 +554,7 @@ test('S5: readQuestions takes the last "Recommended:" marker and cuts it from th
   assert.equal(q[109].recommended, null); assert.equal(q[109].text, 'No marker here.');
 });
 
-test('M3 and M2c: every tool meets the guard; unknown tools get "ask"; the pass decision is per machine; no file-tool writes into the data folder', () => {
+test('M3 and M2c: every tool meets the guard; unknown tools follow the machine pass allow (command tools checked as shell, MCP changes ask); the pass decision is per machine; no file-tool writes into the data folder', () => {
   const w = world();
   const hook = (input, extra) => { const r = w.run('wk-guard-agy.mjs', [], { input, extra: { CLAUDE_PROJECT_DIR: '', ...extra } }); assert.equal(r.status, 0, 'a hook must exit 0'); return JSON.parse(r.stdout); };
   const ws = path.join(w.base, 'ws'); fs.mkdirSync(ws);
@@ -565,12 +565,12 @@ test('M3 and M2c: every tool meets the guard; unknown tools get "ask"; the pass 
   // no per-machine file: config/gemini.json says ask
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8')).hook_pass_decision, 'ask', 'the tracked default is ask, for strangers');
   assert.deepEqual(hook(ev('view_file', { AbsolutePath: path.join(ws, 'a.js') })), { decision: 'ask' });
-  // a known tool gets this machine's decision; any other tool gets ask
+  // a known tool gets this machine's decision; P2-289: any other tool, once past the same checks, gets it too
   for (const pass of ['allow', 'ask']) {
     fs.writeFileSync(hookFile, JSON.stringify({ pass, preset: null, policy: null, detected_at: new Date().toISOString(), source: 'flag' }));
     assert.equal(hook(ev('view_file', { AbsolutePath: path.join(ws, 'a.js') })).decision, pass);
     assert.equal(hook(ev('run_command', { CommandLine: 'npm test', Cwd: ws })).decision, pass);
-    for (const t of [['read_url_content', { Url: 'example.com/page' }], ['mcp_x_y', { q: 'hello' }], ['browser_get_dom', {}], ['view_code_item', { File: path.join(ws, 'a.js') }]]) assert.deepEqual(hook(ev(...t)), { decision: 'ask' }, t[0]);
+    for (const t of [['read_url_content', { Url: 'example.com/page' }], ['mcp_x_y', { q: 'hello' }], ['browser_get_dom', {}], ['view_code_item', { File: path.join(ws, 'a.js') }], ['manage_task', { Action: 'list' }], ['schedule', {}]]) assert.deepEqual(hook(ev(...t)), { decision: pass }, t[0]);
   }
   fs.writeFileSync(hookFile, '{bad json'); assert.equal(hook(ev('view_file', { AbsolutePath: path.join(ws, 'a.js') })).decision, 'ask', 'a bad file falls back to ask');
   fs.writeFileSync(hookFile, JSON.stringify({ pass: 'allow', source: 'flag' }));
@@ -581,6 +581,14 @@ test('M3 and M2c: every tool meets the guard; unknown tools get "ask"; the pass 
   assert.equal(hook(ev('some_new_tool', { DirectoryPath: ws, SourcePath: path.join(w.home, '.ssh', 'id_ed25519') })).decision, 'deny', 'a second path argument is checked too');
   assert.equal(hook(ev('some_new_tool', { DestinationPath: path.join(w.home, '.aws', 'credentials') })).decision, 'deny');
   assert.equal(hook(ev('some_new_tool', { DirectoryPath: ws, SourcePath: path.join(ws, 'a.js'), DestinationPath: path.join(ws, '.env') })).decision, 'deny', 'and a third');
+  // review M1: a tool that types into a terminal is checked as a shell command; an MCP tool that changes things elsewhere asks
+  for (const [name, args] of [['send_command_input', { Input: 'git push --force origin main' }], ['send_command_input', { Input: 'git push origin main' }],
+    ['terminal_exec', { Command: 'git reset --hard HEAD~3' }], ['send_command_input', { Input: 'cat ~/.config/watchkeeper/keys/gemini.key' }]]) {
+    assert.equal(hook(ev(name, args)).decision, 'deny', `${name} ${JSON.stringify(args)}`);
+  }
+  assert.equal(hook(ev('send_command_input', { Input: 'npm test' })).decision, 'allow', 'a plain command still runs under allow');
+  for (const name of ['mcp_github_push_files', 'mcp_slack_send_message', 'mcp_db_delete_rows']) assert.equal(hook(ev(name, { q: 'x' })).decision, 'ask', name);
+  assert.equal(hook(ev('mcp_graphify_query_graph', { q: 'x' })).decision, 'allow', 'a read-only MCP tool runs under allow');
   // the kill switch stops web, MCP and browser tools too
   fs.writeFileSync(path.join(w.wk, 'KILL'), '');
   for (const t of [['read_url_content', { Url: 'example.com' }], ['mcp_x_y', {}], ['browser_click', { Index: 1 }]]) { const k = hook(ev(...t)); assert.equal(k.decision, 'deny', t[0]); assert.match(k.reason, /kill switch/); }
@@ -632,7 +640,7 @@ test('item 12: Watchkeeper rules apply only to the conversations that do Watchke
   const p = hook(ev('wk-1', 'run_command', { CommandLine: 'git push origin main', Cwd: ws })); assert.equal(p.decision, 'deny'); assert.match(p.reason, /Gemini never pushes/);
   fs.mkdirSync(path.join(w.wk, 'tasks', 't-1'), { recursive: true });
   const d = hook(ev('wk-1', 'write_to_file', { TargetFile: path.join(w.wk, 'tasks', 't-1', 'meta.json'), CodeContent: '{}' })); assert.equal(d.decision, 'deny'); assert.match(d.reason, /data folder/);
-  assert.equal(hook(ev('wk-1', 'read_url_content', { Url: 'example.com' })).decision, 'ask', 'in a Watchkeeper conversation an unknown tool gets ask');
+  assert.equal(hook(ev('wk-1', 'read_url_content', { Url: 'example.com' })).decision, 'allow', 'in a Watchkeeper conversation an unknown tool past the checks gets this machine\'s allow (P2-289)');
   fs.writeFileSync(path.join(w.wk, 'KILL'), '');
   assert.match(hook(ev('wk-1', 'run_command', { CommandLine: 'ls' })).reason, /kill switch/);
   assert.deepEqual(hook(ev('own-1', 'run_command', { CommandLine: 'ls' })), { decision: 'allow' }, 'while another chat stays the owner\'s');

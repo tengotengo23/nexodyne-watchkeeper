@@ -113,7 +113,9 @@ test('canon: with CLAUDECODE=1 and the real HOME, a stub agy on PATH is refused 
     assert.match(repromptEngine.getProviderStatuses().find(s => s.id === 'agy').detail, /does not run Antigravity's agent/);
     assert.notEqual(repromptEngine.resolveAutoProvider({}), 'agy');
     assert.deepEqual(await repromptEngine.listAgyModels(), []);
-    await assert.rejects(repromptEngine.rewriteWithProvider({ settings: { provider: 'agy' }, secrets: {}, prompt: 'x' }), /does not run Antigravity's agent/);
+    // P2-289: a chosen or saved agy falls back to auto (never agy) instead of an error in the popup
+    assert.notEqual(repromptEngine.effectiveProvider({ provider: 'agy' }), 'agy');
+    assert.equal(repromptEngine.DEFAULT_SETTINGS.provider, 'auto');
     process.env.WK_CALLER = 'claude_code';
     assert.equal(repromptEngine.agyBlockedForClaude(null), true);
     assert.equal(callLines(log).length, 0, 'the stub never ran');

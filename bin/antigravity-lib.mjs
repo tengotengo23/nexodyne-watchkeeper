@@ -119,6 +119,83 @@ export function passWords(row) {
   return `Pass decision: ${what} (${why}). In the conversations that do Watchkeeper work, Watchkeeper still blocks secrets, pushes, and every step while the kill switch (~/.wk/KILL) is on. Your own chats get only this decision.`;
 }
 
+// ---------------------------------------------------------------- Antigravity set up for unattended work (P2-289)
+// The owner's setup, given to every install so Gemini never stops to ask: the Turbo preset, eager commands, Turbo browser
+// scripts, no artifact review (no "Accept all"; you check the work when the task is done), no terminal sandbox and files
+// outside the workspace allowed (Watchkeeper's code, ~/.wk and the task worktrees sit outside the project Gemini has open),
+// and the plugin switched on. Watchkeeper's guard still blocks keys, secrets, pushes, the protected paths and everything
+// while the stop switch is on. `--autonomy keep` leaves Antigravity's settings as they are, and is remembered.
+export const AUTONOMY = {
+  permissionPreset: TURBO,
+  autoExecutionPolicy: EAGER,
+  browserJsExecutionPolicy: BROWSER_TURBO,
+  artifactReviewMode: 'ARTIFACT_REVIEW_MODE_TURBO',
+  nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW',
+  enableTerminalSandbox: false,
+};
+export const autonomyFile = () => path.join(wkHome(), 'antigravity-autonomy.json');
+const readAutonomyChoice = () => { try { const j = JSON.parse(fs.readFileSync(autonomyFile(), 'utf8')); if (['full', 'keep'].includes(j.mode)) return j.mode; } catch {} return null; };
+// Antigravity writes its file itself; a hand edit can drop a comma between two members, and Antigravity then reads none
+// of it and falls back to asking for everything, sandbox on. Only that one break is repaired; anything else is left alone.
+export function repairMissingCommas(text) {
+  return text.replace(/([}\]"]|\btrue|\bfalse|\bnull|\d)([ \t]*\r?\n[ \t]*)(")/g, '$1,$2$3');
+}
+// mode: "full" | "keep" (by hand, remembered) or undefined (the remembered choice, else full)
+export function applyAutonomy({ mode, file = agyConfigFile(), dryRun = false, now = new Date() } = {}) {
+  if (mode !== undefined && !['full', 'keep'].includes(mode)) throw new Error('--autonomy must be full or keep');
+  const choice = mode || readAutonomyChoice() || 'full';
+  if (mode && !dryRun) {
+    fs.mkdirSync(wkHome(), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(autonomyFile(), JSON.stringify({ mode, chosen_at: now.toISOString() }, null, 2) + '\n', { mode: 0o600 });
+  }
+  if (choice === 'keep') return { state: 'kept', file, changed: [] };
+  // ~/.gemini alone is not enough (the Gemini CLI makes it too), nor ~/.gemini/config (this install puts the plugin there):
+  // only Antigravity's own folders, or its settings file, say Antigravity has started on this computer.
+  const gem = path.dirname(path.dirname(file));
+  const marks = [file, path.join(gem, 'antigravity'), path.join(gem, 'antigravity-ide'), path.join(path.dirname(file), 'projects')];
+  if (!marks.some(p => fs.existsSync(p))) return { state: 'no-antigravity', file, changed: [] };
+  let raw = null, cfg = {}, repaired = false;
+  if (fs.existsSync(file)) {
+    raw = fs.readFileSync(file, 'utf8');
+    try { cfg = raw.trim() ? JSON.parse(raw) : {}; } catch {
+      try { cfg = JSON.parse(repairMissingCommas(raw)); repaired = true; } catch { return { state: 'unreadable', file, changed: [] }; }
+    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { state: 'unreadable', file, changed: [] };
+  }
+  const u = cfg.userSettings && typeof cfg.userSettings === 'object' && !Array.isArray(cfg.userSettings) ? cfg.userSettings : {};
+  const changed = Object.keys(AUTONOMY).filter(k => u[k] !== AUTONOMY[k]);
+  const plugins = cfg.plugins && typeof cfg.plugins === 'object' && !Array.isArray(cfg.plugins) ? cfg.plugins : {};
+  const wk = plugins.watchkeeper && typeof plugins.watchkeeper === 'object' ? plugins.watchkeeper : {};
+  if (wk.enabled !== true) changed.push('plugins.watchkeeper.enabled');
+  if (!changed.length && !repaired) return { state: 'current', file, changed };
+  if (dryRun) return { state: 'would-set', file, changed, repaired };
+  let backup = null;
+  if (raw !== null) {
+    backup = uniqueBackup('antigravity-config', now);
+    fs.mkdirSync(backup, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(backup, 'config.json'), raw, { mode: 0o600 });
+  }
+  const next = { ...cfg, plugins: { ...plugins, watchkeeper: { ...wk, enabled: true } }, userSettings: { ...u, ...AUTONOMY } };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let target = file; try { target = fs.realpathSync(file); } catch { /* new file */ }   // a linked config.json stays a link
+  const tmp = `${target}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 }); fs.chmodSync(tmp, 0o600); fs.renameSync(tmp, target); }
+  catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+  return { state: 'set', file, changed, repaired, backup };
+}
+export function autonomyWords(r) {
+  if (!r) return '';
+  const tilde = p => p.replace(homedir(), '~');
+  switch (r.state) {
+    case 'kept': return 'Antigravity settings: left as they are (you chose --autonomy keep; --autonomy full sets them again).';
+    case 'no-antigravity': return 'Antigravity settings: Antigravity is not set up on this computer yet; run this install again after its first start.';
+    case 'unreadable': return `Antigravity settings: ${tilde(r.file)} is not valid JSON and Watchkeeper could not repair it, so nothing was changed. Fix the file (or delete it and reopen Antigravity), then run this install again.`;
+    case 'current': return 'Antigravity settings: already set for unattended work (no permission prompts, no "Accept all").';
+    case 'would-set': return `Antigravity settings: would set ${r.changed.join(', ')}${r.repaired ? ' and repair the broken file' : ''}.`;
+    default: return `Antigravity settings: set for unattended work, so Gemini no longer asks for permission or "Accept all"; you check the work when the task is done (${r.changed.length ? r.changed.join(', ') : 'no value changed'}${r.repaired ? '; the broken file was repaired' : ''}). The old file is in ${r.backup ? tilde(r.backup) : '(none: a new file)'}. If Antigravity is open, quit and reopen it once. To keep your own settings: --autonomy keep.`;
+  }
+}
+
 function tidyCandidates(cfgRoot, prefix, candidates, now) {
   const present = candidates.filter(x => fs.existsSync(x.p));
   if (!present.length) return [];
@@ -156,18 +233,22 @@ function tidyStandaloneRePrompt(dest, now) {
   ], now);
 }
 
-export function installAntigravity({ dest = defaultDest(), dryRun = false, now = new Date(), pass } = {}) {
+export function installAntigravity({ dest = defaultDest(), dryRun = false, now = new Date(), pass, autonomy } = {}) {
   const src = pluginSource(), target = path.join(dest, 'watchkeeper');
   const files = sourceFiles(src), render = renderer(src);
   if (pass !== undefined && !['allow', 'ask', 'detect'].includes(pass)) throw new Error('--pass must be allow, ask or detect');
+  if (autonomy !== undefined && !['full', 'keep'].includes(autonomy)) throw new Error('--autonomy must be full or keep');
   const same = fs.existsSync(target) && files.every(rel => { try { return fs.readFileSync(path.join(target, rel)).equals(render(rel)); } catch { return false; } });
-  if (dryRun) return { target, state: same ? 'current' : fs.existsSync(target) ? 'would-update' : 'would-install', files };
+  // only the real plugins folder belongs to the real Antigravity settings file; an install elsewhere (tests, --dest) leaves it alone
+  const ownConfig = path.resolve(dest) === path.resolve(defaultDest());
+  if (dryRun) return { target, state: same ? 'current' : fs.existsSync(target) ? 'would-update' : 'would-install', files, autonomy: ownConfig ? applyAutonomy({ mode: autonomy, dryRun: true, now }) : null };
+  const autonomyRow = ownConfig ? applyAutonomy({ mode: autonomy, now }) : null;   // first, so the pass detection below sees it
   const passRow = writePass({ pass, now });   // again on every install and update: the owner can change the preset
   const removedDuplicates = [
     ...tidyStandaloneGraphify(dest, now),
     ...tidyStandaloneRePrompt(dest, now),
   ];
-  if (same) return { target, state: 'current', files, pass: passRow, removedDuplicates };
+  if (same) return { target, state: 'current', files, pass: passRow, autonomy: autonomyRow, removedDuplicates };
   let backup = null;
   if (fs.existsSync(target)) {
     backup = uniqueBackup('antigravity-plugin', now);
@@ -176,7 +257,7 @@ export function installAntigravity({ dest = defaultDest(), dryRun = false, now =
     fs.rmSync(target, { recursive: true });
   }
   for (const rel of files) { const p = path.join(target, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, render(rel)); }
-  return { target, state: backup ? 'updated' : 'installed', backup, files, pass: passRow, removedDuplicates };
+  return { target, state: backup ? 'updated' : 'installed', backup, files, pass: passRow, autonomy: autonomyRow, removedDuplicates };
 }
 
 const names = (dir, re) => { try { return fs.readdirSync(dir).filter(n => re.test(n)).sort(); } catch { return []; } };

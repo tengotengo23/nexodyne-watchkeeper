@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { findPython, findNode } from './antigravity-lib.mjs';
+import { findPython, findNode, applyAutonomy, autonomyWords, writePass, passWords } from './antigravity-lib.mjs';
 import { detectEnv, envText } from './env-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -43,11 +43,22 @@ const HELP = `Watchkeeper /wk command family
   /wk take-task --run new|<run id>      automation run: about 60 min, at most 6 tasks; exit 6 when it is used
   /wk watch [check|install|uninstall|status]   the 30 s checker: notifies, starts no agent
   /wk env [--json]          this computer (system, shell, node, python, folders) and the commands that suit it
+  /wk setup [--keep|--full] [--dry-run]   set Antigravity for unattended work (no permission prompts, no "Accept all"); reopen Antigravity after
 
 Old names still work: /wk-status, /wk-take-task, /wk-add-task, /wk-suggest, and the
 subcommands overview, heal, tasks, handoff, watchdog, learn, mode, brain, skills, doctor.
 The Stop switch is the file KILL in the Watchkeeper home folder. While it is on, sync and task refuse.
 `;
+
+// P2-289: the one setup step, for every kind of install (the Marketplace plugin has no install command): Antigravity's
+// settings for unattended work, then the hook's pass decision. --keep leaves the settings alone and is remembered.
+function setup(rest) {
+  const dryRun = rest.includes('--dry-run');
+  const a = applyAutonomy({ mode: rest.includes('--keep') ? 'keep' : rest.includes('--full') ? 'full' : undefined, dryRun });
+  console.log(autonomyWords(a));
+  if (!dryRun) console.log(passWords(writePass({})));
+  return a.state === 'unreadable' ? 1 : 0;
+}
 
 // P2-282: what computer this is and the commands that suit it (Linux, Windows, macOS). Read-only.
 function env(rest) {
@@ -129,6 +140,7 @@ const table = {
   'take-task': () => takeTask(rest),
   'wk-take-task': () => takeTask(rest),
   env: () => env(rest),
+  setup: () => setup(rest),
   'wk-env': () => env(rest),
   watch: () => script('wk-watch.mjs', rest),
   'wk-watch': () => script('wk-watch.mjs', rest),

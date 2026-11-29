@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gates, killOn, root } from './lib.mjs';
-import { installAntigravity, antigravityStatus, findPython, passWords } from './antigravity-lib.mjs';
+import { installAntigravity, antigravityStatus, findPython, passWords, autonomyWords } from './antigravity-lib.mjs';
 import { installSkillSync, readSyncStatus, runGrouped } from './wk-skill-sync.mjs';
 // Every child runs in its own process group (runGrouped), so a timeout ends the whole tree, not only the first process.
 const runChild = (bin, args, { env, timeout }) => runGrouped(bin, args, { env, timeoutMs: timeout, cwd: process.cwd() });
@@ -230,7 +230,7 @@ function withEnv(home, wkDir, fn) {
   }
 }
 
-export function installGraphify({ home, wkDir, pluginsDest, dryRun = false, skipCli = false, skipSkillSync = false, pass, now = new Date(), env = process.env } = {}) {
+export function installGraphify({ home, wkDir, pluginsDest, dryRun = false, skipCli = false, skipSkillSync = false, pass, autonomy, now = new Date(), env = process.env } = {}) {
   const h = home || homedir(env);
   const wkd = wkDir || path.resolve(env.WK_HOME || path.join(h, '.wk'));
   const dest = pluginsDest || path.join(h, '.gemini', 'config', 'plugins');
@@ -275,7 +275,7 @@ export function installGraphify({ home, wkDir, pluginsDest, dryRun = false, skip
   }
 
   // 2. Antigravity plugin (includes bundled graphify + re-prompt skills, MCP, rules + consolidation)
-  const antigravity = withEnv(h, wkd, () => installAntigravity({ dest, dryRun, now, pass }));
+  const antigravity = withEnv(h, wkd, () => installAntigravity({ dest, dryRun, now, pass, autonomy }));
 
   // 3. Claude Code global skill + CLAUDE.md registration
   const claude = registerClaudeGlobal({ home: h, wkDir: wkd, dryRun, now, env });
@@ -364,6 +364,7 @@ export function graphifyWords(r, env = process.env) {
   const agy = r.antigravity;
   const dupNote = agy.removedDuplicates?.length ? `; consolidated ${agy.removedDuplicates.length} standalone item(s)` : '';
   lines.push(`Antigravity plugin ${agyWords[agy.state] || agy.state}: ${tilde(agy.target, h)} (${agy.files.length} files${dupNote}).`);
+  if (agy.autonomy) lines.push(autonomyWords(agy.autonomy));
   if (agy.pass) lines.push(passWords(agy.pass));
 
   const c = r.claude;
@@ -392,13 +393,14 @@ export function graphifyWords(r, env = process.env) {
 }
 
 function parseArgs(argv) {
-  const o = { cmd: argv[0] || '', dryRun: false, skipCli: false, json: false, pass: undefined };
+  const o = { cmd: argv[0] || '', dryRun: false, skipCli: false, json: false, pass: undefined, autonomy: undefined };
   const a = argv.slice(1);
   while (a.length) {
     const x = a.shift();
     if (x === '--dry-run') o.dryRun = true;
     else if (x === '--skip-cli') o.skipCli = true;
     else if (x === '--json') o.json = true;
+    else if (x === '--autonomy') { o.autonomy = a.shift(); if (!['full', 'keep'].includes(o.autonomy)) throw new Error('--autonomy must be full or keep'); }
     else if (x === '--pass') {
       o.pass = a.shift();
       if (!['allow', 'ask', 'detect'].includes(o.pass)) throw new Error('--pass must be allow, ask or detect');
@@ -412,7 +414,7 @@ if (isMain) {
   try {
     const o = parseArgs(process.argv.slice(2));
     if (o.cmd === 'install') {
-      const r = installGraphify({ dryRun: o.dryRun, skipCli: o.skipCli, pass: o.pass });
+      const r = installGraphify({ dryRun: o.dryRun, skipCli: o.skipCli, pass: o.pass, autonomy: o.autonomy });
       if (o.json) console.log(JSON.stringify(r));
       else if (!r.ok) console.error(graphifyWords(r));
       else console.log(graphifyWords(r));
@@ -430,7 +432,7 @@ if (isMain) {
       }
       process.exitCode = 0;
     } else {
-      console.error('usage: wk-graphify install|status [--dry-run] [--skip-cli] [--pass allow|ask|detect] [--json]');
+      console.error('usage: wk-graphify install|status [--dry-run] [--skip-cli] [--pass allow|ask|detect] [--autonomy full|keep] [--json]');
       process.exitCode = 2;
     }
   } catch (e) {

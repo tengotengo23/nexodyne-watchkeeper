@@ -21,7 +21,9 @@ test('automationText fills <budget>, <ABS> and the schedule from the config', ()
   assert.ok(t.includes('Budget about 45 minutes.') && t.includes('node /opt/wk/bin'));
   assert.ok(t.includes('Schedule (custom cron): CRON_TZ=Asia/Tbilisi */30 9-21 * * *  (every 30 minutes from 09:00 to 21:30). Quieter: 0 8-23 * * *  (once an hour from 08:00 to 23:00).'));
   assert.ok(t.includes('Watchkeeper never installs or switches on an automation: you do, and you can stop it at any time.'));
-  assert.ok(t.includes('run /wk-take-task once by hand'));
+  // P2-289: no hand run to collect permissions; the install sets Antigravity, and the fix names this folder
+  assert.ok(!t.includes('once by hand'));
+  assert.ok(t.includes('does not ask for permission or "Accept all"') && t.includes('node /opt/wk/bin/wk.mjs setup'));
   assert.ok(t.includes('uses quota even when the queue is empty'));
   assert.ok(t.includes('about 45 minutes: several small ones or one big one, at most 5.'));
   assert.ok(t.includes('What stays: 9 tasks a day (config/gemini.json max_tasks_per_day), the Stop switch (~/.wk/KILL: with it'));

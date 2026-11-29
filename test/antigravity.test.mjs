@@ -152,6 +152,8 @@ test('S1: install detects the pass decision from three Antigravity keys only, pe
   const setCfg = text => { fs.mkdirSync(path.dirname(cfg), { recursive: true }); fs.writeFileSync(cfg, text); };
   const install = (...more) => { const r = s.run('wk-antigravity.mjs', ['install', ...more]); assert.equal(r.status, 0, r.stderr); return { out: r.stdout, row: JSON.parse(fs.readFileSync(hookFile, 'utf8')) }; };
   const TURBO = 'AGENT_PERMISSION_PRESET_TURBO', EAGER = 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER', BROWSER = 'BROWSER_JS_EXECUTION_POLICY_TURBO';
+  // P2-289: this test reads settings the user chose, so Watchkeeper must not set them (--autonomy keep, remembered)
+  fs.mkdirSync(path.join(s.home, '.wk'), { recursive: true }); fs.writeFileSync(path.join(s.home, '.wk', 'antigravity-autonomy.json'), JSON.stringify({ mode: 'keep' }));
   // a dry run writes no decision
   assert.equal(s.run('wk-antigravity.mjs', ['install', '--dry-run']).status, 0); assert.ok(!fs.existsSync(hookFile));
   // missing settings file: ask
@@ -199,7 +201,56 @@ test('S1: install detects the pass decision from three Antigravity keys only, pe
   setCfg(JSON.stringify({ userSettings: { permissionPreset: TURBO, autoExecutionPolicy: EAGER, browserJsExecutionPolicy: BROWSER } })); install();
   assert.equal(hook('view_file', { AbsolutePath: path.join(s.base, 'x.js') }), 'allow');
   assert.equal(hook('read_url_content', { Url: 'example.com' }), 'allow', 'the user\'s own chat: every tool gets the pass decision');
-  assert.equal(hook('read_url_content', { Url: 'example.com', Cwd: path.join(s.home, '.wk', 'worktrees', 't') }), 'ask', 'Watchkeeper work: an unknown tool gets ask');
+  assert.equal(hook('read_url_content', { Url: 'example.com', Cwd: path.join(s.home, '.wk', 'worktrees', 't') }), 'allow', 'Watchkeeper work: an unknown tool past the checks gets this machine\'s allow (P2-289)');
+});
+
+test('P2-289: install sets Antigravity for unattended work, repairs a dropped comma, backs up, and --autonomy keep is remembered', () => {
+  const s = sandbox();
+  const cfg = path.join(s.home, '.gemini', 'config', 'config.json'), wk = path.join(s.home, '.wk');
+  const read = () => JSON.parse(fs.readFileSync(cfg, 'utf8'));
+  const install = (...more) => { const r = s.run('wk-antigravity.mjs', ['install', ...more]); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  const backups = () => { try { return fs.readdirSync(path.join(wk, 'backups')).filter(n => n.startsWith('antigravity-config-')); } catch { return []; } };
+  const WANT = { permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO', autoExecutionPolicy: 'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER', browserJsExecutionPolicy: 'BROWSER_JS_EXECUTION_POLICY_TURBO',
+    artifactReviewMode: 'ARTIFACT_REVIEW_MODE_TURBO', nonWorkspaceFileAccessPolicy: 'AGENT_SETTING_POLICY_ALLOW', enableTerminalSandbox: false };
+  const has = (u) => { for (const [k, v] of Object.entries(WANT)) assert.equal(u[k], v, k); };
+  // no Antigravity at all: nothing is created
+  let out = install(); assert.ok(!fs.existsSync(cfg)); assert.match(out, /Antigravity is not set up on this computer yet/);
+  // the Gemini CLI alone makes ~/.gemini too: still not Antigravity (review S2)
+  fs.mkdirSync(path.join(s.home, '.gemini'), { recursive: true }); fs.writeFileSync(path.join(s.home, '.gemini', 'settings.json'), '{}');
+  out = install(); assert.ok(!fs.existsSync(cfg)); assert.match(out, /Antigravity is not set up on this computer yet/);
+  // an install elsewhere (--dest) never touches the settings file (Antigravity has started: its own folder exists)
+  fs.mkdirSync(path.join(s.home, '.gemini', 'antigravity'), { recursive: true });
+  install('--dest', path.join(s.base, 'other')); assert.ok(!fs.existsSync(cfg));
+  // a dry run changes nothing and says what it would set
+  out = install('--dry-run'); assert.ok(!fs.existsSync(cfg)); assert.match(out, /would set permissionPreset/);
+  // the owner's broken file (one comma dropped by a hand edit): repaired, every other value kept, the original bytes backed up
+  const broken = '{\n  "plugins": {\n    "watchkeeper": {\n      "enabled": true\n    }\n  },\n  "userSettings": {\n    "artifactReviewMode": "ARTIFACT_REVIEW_MODE_ALWAYS",\n    "remoteControlHostname": "keep-me",\n    "enableTerminalSandbox": true\n  }\n  "sidecars": {\n    "desk": {\n      "enabled": true\n    }\n  }\n}\n';
+  assert.throws(() => JSON.parse(broken));
+  fs.writeFileSync(cfg, broken);
+  out = install();
+  const j = read(); has(j.userSettings);
+  assert.equal(j.userSettings.remoteControlHostname, 'keep-me'); assert.deepEqual(j.sidecars, { desk: { enabled: true } }); assert.equal(j.plugins.watchkeeper.enabled, true);
+  assert.equal((fs.statSync(cfg).mode & 0o777).toString(8), '600');
+  assert.equal(backups().length, 1); assert.equal(fs.readFileSync(path.join(wk, 'backups', backups()[0], 'config.json'), 'utf8'), broken);
+  assert.match(out, /set for unattended work, so Gemini no longer asks for permission or "Accept all".*the broken file was repaired/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(wk, 'antigravity-hook.json'), 'utf8')).pass, 'allow', 'the pass decision follows at once');
+  // a linked config.json stays a link; the real file gets the change, no tmp file is left (review S4)
+  { const real = path.join(s.base, 'real-config.json'); fs.renameSync(cfg, real); fs.symlinkSync(real, cfg);
+    const u = read(); u.userSettings.permissionPreset = 'AGENT_PERMISSION_PRESET_DEFAULT'; fs.writeFileSync(real, JSON.stringify(u));
+    install(); assert.ok(fs.lstatSync(cfg).isSymbolicLink(), 'still a link'); has(JSON.parse(fs.readFileSync(real, 'utf8')).userSettings);
+    assert.deepEqual(fs.readdirSync(s.base).filter(n => n.endsWith('.tmp')), []);
+    fs.rmSync(cfg); fs.renameSync(real, cfg); backups().slice(1).forEach(b => fs.rmSync(path.join(wk, 'backups', b), { recursive: true })); }
+  // a second install: nothing to do, no new backup
+  out = install(); assert.match(out, /already set for unattended work/); assert.equal(backups().length, 1);
+  // the user's own choice: --autonomy keep leaves a stricter setting alone, now and on every later update
+  const strict = read(); strict.userSettings.permissionPreset = 'AGENT_PERMISSION_PRESET_DEFAULT'; fs.writeFileSync(cfg, JSON.stringify(strict));
+  out = install('--autonomy', 'keep'); assert.equal(read().userSettings.permissionPreset, 'AGENT_PERMISSION_PRESET_DEFAULT'); assert.match(out, /left as they are/);
+  install(); assert.equal(read().userSettings.permissionPreset, 'AGENT_PERMISSION_PRESET_DEFAULT', 'keep is remembered');
+  assert.equal(s.run('wk-ask-claude.mjs', ['install-antigravity']).status, 0); assert.equal(read().userSettings.permissionPreset, 'AGENT_PERMISSION_PRESET_DEFAULT', 'the other install command too');
+  install('--autonomy', 'full'); has(read().userSettings);
+  // a file that cannot be repaired is left exactly as it is
+  fs.writeFileSync(cfg, '{ not json at all'); out = install(); assert.equal(fs.readFileSync(cfg, 'utf8'), '{ not json at all'); assert.match(out, /not valid JSON and Watchkeeper could not repair it/);
+  const bad = s.run('wk-antigravity.mjs', ['install', '--autonomy', 'maybe']); assert.equal(bad.status, 1); assert.match(bad.stderr, /--autonomy must be full or keep/);
 });
 
 test('standalone ~/.gemini/config/skills/graphify and rules/graphify.md are backed up and removed on install', () => {
@@ -248,4 +299,22 @@ test('standalone ~/.gemini/config/plugins/re-prompt and loose re-prompt skills a
   const bk = path.join(s.home, '.wk', 'backups', backups[0]);
   assert.equal(fs.readFileSync(path.join(bk, 'plugins', 're-prompt', 'plugin.json'), 'utf8'), '{"name":"re-prompt"}\n');
   assert.equal(fs.readFileSync(path.join(bk, 'skills', 're-prompt', 'SKILL.md'), 'utf8'), 'old loose reprompt skill\n');
+});
+
+test('P2-289: wk setup is the one setup step for every install, the Marketplace plugin too', () => {
+  const s = sandbox();
+  const cfg = path.join(s.home, '.gemini', 'config', 'config.json');
+  fs.mkdirSync(path.dirname(cfg), { recursive: true });
+  fs.writeFileSync(cfg, JSON.stringify({ userSettings: { permissionPreset: 'AGENT_PERMISSION_PRESET_DEFAULT', other: 'kept' } }));
+  let r = s.run('wk.mjs', ['setup', '--dry-run']); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /would set/);
+  assert.equal(JSON.parse(fs.readFileSync(cfg, 'utf8')).userSettings.permissionPreset, 'AGENT_PERMISSION_PRESET_DEFAULT', 'a dry run changes nothing');
+  r = s.run('wk.mjs', ['setup']); assert.equal(r.status, 0, r.stderr);
+  const u = JSON.parse(fs.readFileSync(cfg, 'utf8')).userSettings;
+  assert.equal(u.permissionPreset, 'AGENT_PERMISSION_PRESET_TURBO'); assert.equal(u.artifactReviewMode, 'ARTIFACT_REVIEW_MODE_TURBO'); assert.equal(u.enableTerminalSandbox, false); assert.equal(u.other, 'kept');
+  assert.match(r.stdout, /Pass decision: allow/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, '.wk', 'antigravity-hook.json'), 'utf8')).pass, 'allow');
+  // the rule tells Gemini to run it itself instead of sending the owner to Antigravity's settings
+  const rule = fs.readFileSync(path.join(SRC, 'rules', 'watchkeeper.md'), 'utf8');
+  assert.match(rule, /Run Watchkeeper's setup yourself once: "\{\{NODE\}\}" "\{\{WK_BIN_DIR\}\}\/wk\.mjs" setup/);
+  assert.match(rule, /do not explain Antigravity's settings to the owner/);
 });

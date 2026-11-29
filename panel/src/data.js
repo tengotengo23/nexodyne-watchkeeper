@@ -1641,7 +1641,7 @@ function automationText(g, pluginPath, tz, env) {
       + (sc.quiet ? ` Quieter: ${sc.quiet}${sc.quiet_words ? `  (${sc.quiet_words})` : ''}.` : ''));
   }
   lines.push('Model: the strongest one your plan offers; a lighter model spends less quota but does worse on a big task.',
-    'Before you switch it on, run /wk-take-task once by hand with a sample task queued, so Antigravity records the narrow permissions it needs (node, git, the repo\'s tests); an unattended run refuses anything it was not granted.',
+    `Permissions: Watchkeeper's install already set Antigravity for unattended work, so Gemini does not ask for permission or "Accept all"; you check the work when the task is done. If Gemini still asks, run the setup again (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup) and reopen Antigravity once.`,
     `Each run starts a new conversation and uses quota even when the queue is empty.${budget && g.max_tasks_per_run ? ` A run with work takes tasks for about ${budget} minutes: several small ones or one big one, at most ${g.max_tasks_per_run}.` : ''}`);
   const day = g.max_tasks_per_day ? `${g.max_tasks_per_day} tasks a day (config/gemini.json max_tasks_per_day), ` : '';
   lines.push(`What stays: ${day}the Stop switch (${stop}: with it in place no run takes a new task), and your review and merge in this panel.`);

@@ -3,6 +3,7 @@ name: wk-take-task
 description: >-
   Takes the next task from the Watchkeeper queue, does it in its own git worktree, runs its test and finishes with done,
   so Watchkeeper can check it and the owner can merge it with one press. Use it when the owner types /wk-take-task,
+  when the owner types /schedule /wk-take-task (or /schedule /wk take-task) to run every 30 minutes in the same conversation,
   when an automation says to take the next Watchkeeper task, or when the owner asks you to work through the queue.
 ---
 
@@ -12,6 +13,20 @@ Part of the /wk family (`/wk`, `/wk status`, `/wk graph`, `/wk sync`, `/wk stop`
 # Take a Watchkeeper task
 
 The owner and Claude put work for you in a queue. You take one task, do it in a separate git worktree, and finish with `done`. Watchkeeper then checks that you changed only the allowed files and that the test passes. Only then does the owner see "Gemini finished … Merge it?" and answer with one press. You never merge, commit or push yourself.
+
+## Schedule in this conversation (`/schedule /wk-take-task`)
+
+When the owner writes `/schedule /wk-take-task` or `/schedule /wk take-task` (or asks to schedule `/wk-take-task` without naming another interval), **do not ask cadence or time questions and do not create a `sidecar.json`**. Start a recurring schedule in **this same conversation** right away by calling the `schedule` tool with:
+
+- `CronExpression`: `"*/30 * * * *"` (unless the owner asked for another cron/interval)
+- `IsDaemon`: `true`
+- `ExactTiming`: `false`
+- `Prompt`:
+  ```
+  Watchkeeper Gemini Desk (scheduled 30-min check). First run "{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" inbox --brief. If it prints "0 waiting" (also when ~/.wk/KILL is on), reply "Nothing queued." and stop at once without running other tools. Otherwise follow /wk-take-task (~/.gemini/config/plugins/watchkeeper/skills/wk-take-task/SKILL.md) and the Gemini Desk rules: take the first task with "{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" take --run new --model-used "<the model you run as>", read the brief whole, judge whether it is worth doing, right and safe (if not, finish as out-of-scope with one line), otherwise do the work only inside the assigned worktree and allowed files, verify with tests, and finish with "{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" done <id> --model-used "<the model you run as>" --note "<summary>". Then continue with "{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" take --run <run id> --model-used "<the model you run as>" while the run budget lasts, stopping on exit code 3, 4, 5, or 6. Never run agy, never commit/push/deploy, never read secrets or .env files.
+  ```
+
+Then verify the background schedule with `manage_task` (`Action: "list"`), confirm the 30-minute schedule in two short lines, and end the turn with no further tool calls. When a tick fires in a workspace outside Watchkeeper's folder and the sandbox cannot read `wk-task` or `~/.wk`, run that plain `wk-task` command (no shell chaining or `$` expansion) with `BypassSandbox: true`.
 
 ## 1. Take the task
 Where you can, start a fresh conversation for each task. Watchkeeper's rules apply to the conversations that do Watchkeeper work, from the moment a conversation takes a task or touches `~/.wk` until it ends, so a fresh conversation keeps one task's work apart from the owner's own chats and from other tasks.

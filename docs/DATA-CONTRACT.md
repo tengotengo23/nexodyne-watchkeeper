@@ -70,7 +70,7 @@ The bytes of `git diff --binary --no-renames --no-ext-diff --no-textconv --no-re
 ### `antigravity-hook.json` (0600)
 `{ "pass": "allow"|"ask", "preset": "<userSettings.permissionPreset or null>", "policy": "<userSettings.autoExecutionPolicy or null>", "browser_policy": "<userSettings.browserJsExecutionPolicy or null>", "detected_at" (ISO), "source": "detected"|"flag" }`
 - Written by every `wk-antigravity install` (and `wk-ask-claude install-antigravity`), which reads only those three keys of `~/.gemini/config/config.json`. `pass` is `allow` only when the preset is `AGENT_PERMISSION_PRESET_TURBO`, the policy is `CASCADE_COMMANDS_AUTO_EXECUTION_EAGER` and the browser policy is `BROWSER_JS_EXECUTION_POLICY_TURBO`; otherwise (a missing file, other values, bad JSON) `ask`. `--pass allow|ask` sets it by hand (`source: "flag"`).
-- In Watchkeeper's conversations (see `gemini/guarded.jsonl`) the hook prints it for its 8 known tools, and every other tool gets `ask`; without this file: `config/gemini.json` `hook_pass_decision`, then `ask`. In every other conversation it prints it for every tool, and `ask` without this file (or with a bad one).
+- In Watchkeeper's conversations (see `gemini/guarded.jsonl`) the hook prints it for its 8 known tools, and for every other tool once that tool has passed the same checks only when it is `allow` (else `ask`, P2-289); without this file: `config/gemini.json` `hook_pass_decision`, then `ask`. In every other conversation it prints it for every tool, and `ask` without this file (or with a bad one).
 
 ### `gemini/guarded.jsonl` (0600, folder 0700)
 One line per conversation that did Watchkeeper work: `{ "at" (ISO), "conversation_id" (Antigravity's `conversationId`, ≤200) }`; the last 500 kept.

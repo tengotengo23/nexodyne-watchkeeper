@@ -15,7 +15,9 @@
 //   Turbo preset, eager commands and Turbo browser scripts). Your own chats get it for every tool (no file, as in the
 //   self-contained marketplace plugin: the same three settings are read at each call, so allow only under Turbo).
 //   In Watchkeeper's conversations the 8 tools below get it (no file: config/gemini.json hook_pass_decision, else "ask"),
-//   and every other tool gets "ask": Watchkeeper cannot know what your own Antigravity rules say for it.
+//   Every other tool gets it too once it has passed the same checks (P2-289), but only "allow" carries over: without the
+//   machine's "allow" it gets "ask". A tool that runs commands is checked as a shell command first; an MCP tool whose
+//   name says it pushes, sends, writes or deletes elsewhere always gets "ask".
 // Antigravity ignores a hook that exits non-zero, so this always exits 0 and fails closed by printing deny.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,6 +43,17 @@ const pathsIn = args => {
   return out;
 };
 const WRITE_TOOL = /write|replace|edit|create|delete|remove|move|rename|save|patch|mkdir|copy/i;
+// P2-289 (review M1): a tool whose name says it runs or types commands (send_command_input, a terminal or shell tool)
+// is checked as a shell command, like run_command: the policy, hard resets, force pushes, keys and "Gemini never pushes".
+const COMMAND_TOOL = /command|terminal|shell|exec|run|script|console|repl|eval|spawn/i;
+export const isCommandTool = name => name === 'run_command' || (!KNOWN.includes(name) && COMMAND_TOOL.test(name));
+// An outside tool (MCP) whose name says it changes something elsewhere still asks you first, even under "allow".
+const MCP_TOOL = /^mcp|__/i;
+const OUTSIDE_CHANGE = /push|commit|merge|deploy|publish|release|send|post|delete|remove|create|write|update|upload|pay|charge|transfer|invite|share/i;
+const commandText = args => {
+  const vals = Object.values(args).filter(v => typeof v === 'string' && v);
+  return vals.length ? vals.join('\n') : JSON.stringify(args);
+};
 
 // Antigravity tool -> the Claude tool wk-guard knows. Argument names from the hooks docs; other known spellings as a fallback.
 export function callOf(ev) {
@@ -75,7 +88,9 @@ export function toGuard(ev) {
     case 'list_dir': return t('LS', { path: pick(args, ['DirectoryPath', 'SearchPath', 'path']) || '' });
     case 'grep_search': return t('Grep', { pattern: pick(args, ['Query', 'pattern']) || '', path: pick(args, ['SearchPath', 'SearchDirectory', 'DirectoryPath', 'path']) || '' });
     case 'find_by_name': return t('Glob', { pattern: pick(args, ['Pattern', 'pattern']) || '', path: pick(args, ['SearchDirectory', 'SearchPath', 'DirectoryPath', 'path']) || '' });
-    default: {   // any other tool: the kill switch and the secret scan of its whole input apply; its paths meet the deny globs
+    default: {
+      if (isCommandTool(name)) return t('Bash', { command: commandText(args) });
+      // any other tool: the kill switch and the secret scan of its whole input apply; its paths meet the deny globs
       const ps = pathsIn(args);
       return t(name, ps.length ? { ...args, file_path: ps[0], path: ps[1] || ps[0] } : args);
     }
@@ -88,8 +103,12 @@ export function machinePass() {
   return null;
 }
 export function passDecision(name) {
-  if (!KNOWN.includes(name)) return 'ask';
-  const m = machinePass(); if (m) return m;
+  const m = machinePass();
+  // P2-289: a tool outside the 8 known ones (manage_task, search_web, schedule, subagents, browser tools) has passed the
+  // same checks (keys, data folder, protected paths, the stop switch) by now; under this machine's "allow" it runs
+  // without a prompt too, so a scheduled run is never stopped by a question nobody is there to answer.
+  if (!KNOWN.includes(name)) return m === 'allow' && !(MCP_TOOL.test(name) && OUTSIDE_CHANGE.test(name)) ? 'allow' : 'ask';
+  if (m) return m;
   try { const d = JSON.parse(fs.readFileSync(path.join(BIN, '..', 'config', 'gemini.json'), 'utf8')).hook_pass_decision; if (['allow', 'ask', 'force_ask'].includes(d)) return d; } catch {}
   return 'ask';
 }
@@ -140,7 +159,7 @@ export function keyTouch(call, cwd) {
     const abs = path.resolve(cwd || os.homedir(), raw.replace(/^~(?=\/|$)/, os.homedir()));
     if (under(abs, dir) || under(realish(abs), real) || KEY_CMD.slice(0, 2).some(r => r.test(abs))) return raw;
   }
-  if (call.name === 'run_command') {
+  if (isCommandTool(call.name)) {
     const text = JSON.stringify(call.args);
     if (KEY_CMD.some(r => r.test(text)) || text.includes(dir) || text.includes(real)) return 'the command';
   }
@@ -161,7 +180,7 @@ export function isWkWork(ev, call, cwd) {
   const places = [cwd, typeof ev.cwd === 'string' ? ev.cwd : null, ...(Array.isArray(ev.workspacePaths) ? ev.workspacePaths : [])];
   if (places.some(inData)) return true;
   if (pathsIn(call.args).some(inData)) return true;
-  if (call.name === 'run_command') {
+  if (isCommandTool(call.name)) {
     const text = JSON.stringify(call.args);
     if (WK_SCRIPT.test(text) || text.includes(BIN)) return true;
     const names = [home, real, '~/.wk', '$HOME/.wk', '${HOME}/.wk', '$WK_HOME', '${WK_HOME}'];

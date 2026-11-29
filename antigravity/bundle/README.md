@@ -34,6 +34,7 @@ Watchkeeper watches over agent work. This is its Antigravity plugin in one folde
 | `/wk-status` | Watchkeeper's status in one screen |
 | `/re-prompt` | rewrite a rough prompt into clear instructions |
 | `/wk-take-task`, `/wk-add-task` | take or queue a task |
+| `/schedule /wk-take-task` | check the queue every 30 minutes in the same conversation (`*/30 * * * *`) |
 | `/wk-suggest` | leave a suggestion for the owner to approve |
 | `/ask-claude` | ask Claude Code a question |
 | `/profession-skill-vault` | search the skills library |

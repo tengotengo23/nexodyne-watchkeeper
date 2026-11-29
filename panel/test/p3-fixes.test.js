@@ -39,7 +39,7 @@ test('S14: agy is never run, in the IDE context or the Claude Code context (stub
       assert.equal(st.available, false, name + ': status');
       assert.match(st.detail, refusal);
       assert.deepEqual(await engine.listAgyModels(), [], name + ': models');
-      await assert.rejects(engine.rewriteWithProvider({ settings: { provider: 'agy' }, secrets: {}, prompt: 'x' }), refusal);
+      assert.notEqual(engine.effectiveProvider({ provider: 'agy' }), 'agy', name + ': a chosen agy falls back to auto (P2-289)');
       for (const channel of ['agy_gemini', 'agy_claude']) {
         // P2-272 4B: the lane queues a wk-task instead of refusing; home is not a git repo, so nothing is queued or run.
         const res = await defaultExecuteChannel({ channel, model: 'm', prompt: 'p', workspaceDir: home, onProgress() {} });

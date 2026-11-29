@@ -1273,7 +1273,6 @@
       <div class="field">
         <label for="setProvider">AI Provider</label>
         <select id="setProvider">
-          <option value="agy">Antigravity CLI (agy) — not run by Watchkeeper; the local template rewrites</option>
           <option value="auto">Auto Smart Router (Gemini + Claude)</option>
           <option value="claude_cli">Claude Code CLI (claude)</option>
           <option value="gemini_api">Gemini REST API</option>
@@ -2297,7 +2296,7 @@
       function openSettings() {
         const s = state.settings;
         state.clearKeyFlags = { gemini: false, anthropic: false, openai: false };
-        $("setProvider").value = s.provider || "agy";
+        $("setProvider").value = !s.provider || s.provider === "agy" ? "auto" : s.provider;   // P2-289: agy is never run
 
         // Ensure current agyModel exists in select options
         const agySel = $("setAgyModel");

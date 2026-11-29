@@ -274,6 +274,7 @@ class RePromptController {
     for (const k of Object.keys(ui)) if (!HOOK_SYNC_KEYS.includes(k)) uiOnly[k] = ui[k];
     const synced = pickKeys(migrateSettings(this.readStore()), HOOK_SYNC_KEYS);
     const merged = { ...engine.DEFAULT_SETTINGS, ...uiOnly, ...synced };
+    if (merged.provider === 'agy') merged.provider = 'auto';   // P2-289: agy never runs from here; the old default becomes auto
     if (merged.agyModel === 'gemini-3.8-flash-low' && !merged.agyModelExplicit) {
       merged.agyModel = engine.AGY_ORCHESTRATOR_MODEL;
     }

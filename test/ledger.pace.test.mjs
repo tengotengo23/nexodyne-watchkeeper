@@ -75,7 +75,7 @@ test('the line: used, week gone, target, points ahead or behind, reserve, hours 
 
 test('a reading older than pace.meterMaxAgeH holds and says re-probe; younger goes', () => {
   const old = pace(at(84, 0.3, { ageMin: 13 * 60 }), ['--json']); assert.equal(old.code, 3); assert.equal(old.json.decision, 'hold'); assert.equal(old.json.reprobe, true);
-  assert.match(pace(at(84, 0.3, { ageMin: 13 * 60 }), [], { TZ: 'UTC' }).out, /^pace: hold · the meter reading is 13 h old \(limit 12 h\) · re-probe/);
+  assert.match(pace(at(84, 0.3, { ageMin: 13 * 60 }), [], { TZ: 'UTC' }).out, /^pace: hold · the usage reading is 13 h old \(limit 12 h\) · re-probe/);
   assert.equal(pace(at(84, 0.3, { ageMin: 11 * 60 }), ['--json']).code, 0);
   // the limit is the owner's setting
   const w = W(84, { config: { pace: { meterMaxAgeH: 6 } } }); setMeter(w, { util: 0.3, ageMin: 7 * 60 });
@@ -95,7 +95,7 @@ test('the week boundary: one second before the reset the reading counts; one sec
 
 test('a missing or corrupt meter file holds (exit 3), says re-probe, and never falls back to the dollar budget', () => {
   const w = W(84); fs.writeFileSync(w.ledger, JSON.stringify({ at: iso(w.now - HOUR), cost_usd: 99 }) + '\n');   // plenty of spend: the old dollar path would have held for another reason
-  const missing = pace(w, [], { TZ: 'UTC' }); assert.equal(missing.code, 3); assert.match(missing.out, /^pace: hold · no meter reading · re-probe/); assert.ok(!/US\$|\$/.test(missing.out));
+  const missing = pace(w, [], { TZ: 'UTC' }); assert.equal(missing.code, 3); assert.match(missing.out, /^pace: hold · no usage reading yet · re-probe/); assert.ok(!/US\$|\$/.test(missing.out));
   for (const bad of ['{ nope', '', '[]', 'null', '{"fetchedAt":"x"}', '{"utilization":"0.3","fetchedAt":"' + iso(w.now) + '"}']) {
     fs.writeFileSync(path.join(w.state, 'meter.json'), bad); const r = pace(w, ['--json']);
     assert.equal(r.code, 3, JSON.stringify(bad)); assert.equal(r.json.decision, 'hold'); assert.equal(r.json.reprobe, true);

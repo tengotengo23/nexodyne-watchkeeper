@@ -192,8 +192,8 @@ test('the link: hello, keys and state; commands checked and acted on; keys from 
     assert.deepEqual(Object.keys(m.mac).sort(), ['free_mb', 'low_ram', 'name']); assert.equal(m.mac.low_ram, false); assert.equal(m.mac.name, 'this Mac');
     // each question carries h, the hash of its text exactly as pushed
     const qh = n => m.questions.items.find(x => x.n === n).h;
-    for (const x of m.questions.items) assert.equal(x.h, L.questionHash(x.text));
-    assert.equal(qh('7'), B.pushedQuestionHash(D.findOpenQuestion(ORCH, '7').text, HOME));
+    for (const x of m.questions.items) assert.equal(x.h, L.questionHash(x.text, x.rec));   // P2-295 C-N5: the recommended answer is in the hash
+    assert.equal(qh('7'), (q => B.pushedQuestionHash(q.text, HOME, q.rec))(D.findOpenQuestion(ORCH, '7')));   // P2-295 C-N5
     assert.deepEqual(m.phone.trusted.map(x => x.id), [pk.id]); assert.equal(m.phone.enabled, true);
     assert.ok(Array.isArray(m.jobs) && Array.isArray(m.projects)); assert.ok(m.jobs.every(j => !('tail' in j)));
     assert.equal(m.jobs.find(j => j.id === 'J-20261101-0900-0001').last_text, '[hidden]');
@@ -410,7 +410,7 @@ test('an answer is bound to its question: a changed, gone or wrong-hash question
     const model = await B.buildModel(L.readRemote());
     const h = n => model.questions.items.find(x => x.n === n).h;
     assert.match(h('21'), /^[0-9a-f]{16}$/);
-    assert.equal(h('22'), L.questionHash(model.questions.items.find(x => x.n === '22').text));   // hashed after the home folder became ~
+    assert.equal(h('22'), (q => L.questionHash(q.text, q.rec))(model.questions.items.find(x => x.n === '22')));   // hashed after the home folder became ~
     assert.ok(model.questions.items.find(x => x.n === '22').text.includes('~/Projects/nexo/a.md'));
     // a wrong hash, and no hash at all
     const wrong = P.viaPasskey(pk, P.command('answer', { n: '21', q: 'ffffffffffffffff', use_recommended: true }));

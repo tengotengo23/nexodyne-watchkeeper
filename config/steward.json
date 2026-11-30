@@ -11,7 +11,7 @@
     "meterMaxAgeH": 12, "meterFreshMin": 20, "ownerActiveMin": 10, "unknownMaxCallsPerDay": 2, "fiveHourHold": 0.9,
     "phase": "shadow", "ramp": { "shadow": 0.25, "half": 0.5, "full": 1 }
   },
-  "maintenance": { "_comment": "P2-273: Watchkeeper's own upkeep (steward visits to the projects listed here or inside the plugin folder, and the steward's meter probe) may use at most maxWeekShare of the week; over it the steward skips those projects. items are ledger item names or prefixes.", "maxWeekShare": 0.10, "projects": ["watchkeeper"], "items": ["steward:probe"] },
+  "maintenance": { "_comment": "P2-273, widened by P2-295: automatic work may use at most maxWeekShare of the week. scope all (the default): every automatic steward visit to any project and the steward's usage probe count, and every automatic visit waits once the share is used; tasks are never counted or held. scope own: the earlier rule, only visits to the projects listed here or inside the plugin folder and the probe count, and only those projects wait. items are further ledger item names or prefixes that count.", "scope": "all", "maxWeekShare": 0.10, "projects": ["watchkeeper"], "items": ["steward:probe"] },
   "rotation": { "window": 42 },
   "inbox": { "perProject": 5, "total": 12, "autoMax": 40 },
   "dedupe": { "jaccard": 0.7 },

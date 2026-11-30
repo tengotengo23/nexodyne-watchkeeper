@@ -246,8 +246,8 @@ for (const kind of Object.keys(MODULES)) {
     assert.doesNotMatch(runDecide(kind, 'agy_gemini', {}).words, /API key/);
   });
 }
-test('panel: "Claude Code limits reached (Watchkeeper meter)" names the real route', () => {
+test('panel: "Claude Code limits reached (Watchkeeper usage reading)" names the real route', () => {
   const pace = { available: true, claude_limit_exhausted: true };
-  assert.equal(runDecide('panel', 'gemini_api', {}, { pace }).words, 'Claude Code limits reached (Watchkeeper meter); sent to Gemini with your own API key.');
-  assert.equal(runDecide('panel', 'gemini_api', { CLAUDECODE: '1' }, { pace }).words, 'Claude Code limits reached (Watchkeeper meter); queued for Antigravity (wk-task).');
+  assert.equal(runDecide('panel', 'gemini_api', {}, { pace }).words, 'Claude Code limits reached (Watchkeeper usage reading); sent to Gemini with your own API key.');
+  assert.equal(runDecide('panel', 'gemini_api', { CLAUDECODE: '1' }, { pace }).words, 'Claude Code limits reached (Watchkeeper usage reading); queued for Antigravity (wk-task).');
 });

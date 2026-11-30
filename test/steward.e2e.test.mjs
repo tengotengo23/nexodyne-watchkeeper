@@ -258,7 +258,7 @@ test('probe failures set a backoff and hold: limit and error', () => {
   assert.equal(r.code, 3);
   assert.equal(r.json.held, 'backoff');
   assert.equal(r.json.until, iso(reset * 1000));
-  assert.equal(stateFile(lim, 'backoff.json').reason, 'limit (meter check)');
+  assert.equal(stateFile(lim, 'backoff.json').reason, 'limit (usage check)');
   assert.deepEqual(calls(lim).map(x => x.probe), [true]);
   assert.equal(events(lim, 'tick_started').length, 0);
 
@@ -266,7 +266,7 @@ test('probe failures set a backoff and hold: limit and error', () => {
   const e = run(bad, ['tick', '--json'], { FAKE_PROBE_MODE: 'error' });
   assert.equal(e.code, 3);
   assert.equal(e.json.held, 'backoff');
-  assert.match(e.json.detail, /^the meter check failed \(error_during_execution\); waiting until /);
+  assert.match(e.json.detail, /^the usage check failed \(error_during_execution\); waiting until /);
   const bo = stateFile(bad, 'backoff.json');
   assert.equal(bo.until, bad.now + HOUR); assert.equal(bo.count, 1);
   assert.deepEqual(calls(bad).map(x => x.probe), [true]);
@@ -629,7 +629,7 @@ test('unknown meter: with no weekly reading, at most 2 visits a day (exit 3); --
   assert.deepEqual(events(w, 'tick_started').map(e => e.pace.source), ['ledger', 'ledger']);
   const r = run(w, ['tick']);
   assert.equal(r.code, 3);
-  assert.equal(r.out, 'held (cap): the weekly meter is unreadable, so at most 2 visits a day\n');
+  assert.equal(r.out, 'held (cap): the weekly usage cannot be read, so at most 2 visits a day\n');
   assert.equal(events(w, 'tick_started').length, 2);
   assert.equal(held(w, 'cap').length, 1);
   assert.equal(run(w, ['tick', '--force']).code, 0);
@@ -679,7 +679,9 @@ test('pace: in the last 6 h the limit is 99%, so a meter at 97% still goes', () 
 test('pace without a meter uses the spend ledger (login, estimate)', () => {
   const w = one();
   const used = 0.6 * 20.94;   // 60% of the weekly dollars, spent this week
-  fs.writeFileSync(w.ledger, JSON.stringify({ at: iso(NOW0 - DAY), item: 'steward:alpha', cost_usd: used }) + '\n');
+  // P2-295: the spending is regular work (a task), not a steward visit. Since 30 Nov 2026 a week's steward visits above 10% are held by the upkeep cap first
+  // (test/p2-295-upkeep-scope.test.mjs); this test stays on what it was written for: with no usage reading, the pace check reads the spend ledger.
+  fs.writeFileSync(w.ledger, JSON.stringify({ at: iso(NOW0 - DAY), item: 'task:20261125-000000-build', cost_usd: used }) + '\n');
   const r = run(w, ['plan']);
   assert.equal(r.code, 3);
   assert.match(r.out, /^held \(pace\): ahead: 60% of the week used/);
@@ -914,7 +916,7 @@ test('status: a fresh world says "No visit yet." and shows the plain facts', () 
   assert.equal(r.code, 0);
   const lines = r.out.trimEnd().split('\n');
   assert.equal(lines[0], 'Mode login, phase shadow: at most 2 visits in 24 h (0 so far).');
-  assert.equal(lines[1], 'The week ends 2026-11-09T02:00:00Z. Used 0% (estimated from the spend ledger; the meter is unknown); the straight line is 50%; the limit now is 92%; headroom 92%.');
+  assert.equal(lines[1], 'The week ends 2026-11-09T02:00:00Z. Used 0% (estimated from the spend ledger; no usage reading); the straight line is 50%; the limit now is 92%; headroom 92%.');
   assert.equal(lines[2], 'Pace: go. Kill switch: off. Owner active: no. Lock: free. Backoff: none.');
   assert.equal(lines[3], 'Projects: alpha w3.');
   assert.equal(lines[4], 'Ideas: 0 open (0 auto, 0 ask, 0 wait); 0 answered.');
@@ -929,7 +931,7 @@ test('status after a visit: last visit, meter age and idea counts', () => {
   const w = one(); setMeter(w, { util: 0.3, ageMin: 1 });
   run(w, ['tick']);
   const r = run(w, ['status']);
-  assert.match(r.out, /Used 30% \(read from the meter 1 min ago\); the straight line is 50%/);
+  assert.match(r.out, /Used 30% \(usage read 1 min ago\); the straight line is 50%/);
   assert.match(r.out, /Ideas: 4 open \(4 auto, 0 ask, 0 wait\); 0 answered\./);
   assert.match(r.out, /Last visit: t000001 alpha ok\.$/m);
   assert.match(r.out, /at most 2 visits in 24 h \(1 so far\)/);

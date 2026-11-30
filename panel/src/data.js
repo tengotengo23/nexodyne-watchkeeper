@@ -22,7 +22,7 @@ const HOUR = 60 * MIN;
 const KINDS = ['recommendation', 'rule'];
 const COMMANDS = ['ready', 'refresh', 'send', 'kill', 'unkill', 'openAdvice', 'installAsk',
   // P2-223: "Waiting for you" and Gemini
-  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'addTask', 'copyAutomation', 'copyEnvCommands',
+  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'undoTask', 'addTask', 'copyAutomation', 'copyEnvCommands',
   // P2-227: jobs and the phone
   'jobStart', 'jobReply', 'jobStop', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
   // v0.8.0: Full-IDE workspace, active Re-Prompt, Orchestrator Carbon High, Skills Library
@@ -120,12 +120,12 @@ function readPace(pluginPath, dataDir, { timeoutMs = 8000, nodeBin } = {}) {
         let j = null;
         const lines = String(stdout || '').trim().split('\n').filter(Boolean);
         try { j = JSON.parse(lines[lines.length - 1]); } catch { j = null; }
-        if (isObj(j) && j.reason === 'meter') return resolve({ state: 'no-meter', code, detail: String(j.detail || 'no meter reading').slice(0, 200) });
+        if (isObj(j) && j.reason === 'meter') return resolve({ state: 'no-meter', code, detail: String(j.detail || 'no usage reading yet').slice(0, 200) });
         if (isObj(j) && Number.isFinite(j.used)) {
           const pace = {}; for (const k of PACE_FIELDS) if (k in j) pace[k] = j[k];
           return resolve({ state: 'ok', code, pace });
         }
-        if (code === 3) return resolve({ state: 'no-meter', code, detail: 'no meter reading' });
+        if (code === 3) return resolve({ state: 'no-meter', code, detail: 'no usage reading yet' });
         const first = String(stderr || (err && err.message) || 'no output').trim().split('\n')[0].slice(0, 200);
         return resolve({ state: 'error', code, detail: first });
       });
@@ -165,9 +165,17 @@ function readStatusLine(pluginPath, dataDir, { timeoutMs = 8000, nodeBin, cwd, k
     child.on('close', () => {
       let j = null; try { j = JSON.parse(out); } catch { j = null; }
       const line = isObj(j) && typeof j.line === 'string' ? oneLine(j.line).slice(0, 200) : '';
-      finish(line ? { state: 'ok', line } : { state: 'error', line: '' });
+      finish(line ? { state: 'ok', line, upkeep: cleanUpkeep(j) } : { state: 'error', line: '' });
     });
   });
+}
+// P2-295: the steward's upkeep reading rides on the same `wk-status --json` run (watchkeeper.upkeep); no new process. null when absent or odd.
+function cleanUpkeep(j) {
+  const u = isObj(j) && isObj(j.watchkeeper) && isObj(j.watchkeeper.upkeep) ? j.watchkeeper.upkeep : null;
+  if (!u) return null;
+  const spentUsd = Number(u.spentUsd), capUsd = Number(u.capUsd), share = Number(u.share);
+  if (!Number.isFinite(spentUsd) || !Number.isFinite(capUsd) || !Number.isFinite(share) || spentUsd < 0 || capUsd < 0 || share <= 0 || share > 1) return null;
+  return { spentUsd, capUsd, share, over: u.over === true, scope: u.scope === 'own' ? 'own' : 'all' };
 }
 
 // ---------------------------------------------------------------- the usage card (P2-272 Phase 3, spec 3.4)
@@ -261,8 +269,66 @@ function countWeekTasks(dataDir, now = Date.now()) {
   }
   return n;
 }
+// P2-295: honest Gemini signals from Watchkeeper's own files (never Google's quota): the schedule's last check-in, the last 7 days of task
+// records, and Gemini's share of the work handed out. The share rule is the director's, the same as in bin/wk-bridge.mjs.
+const SMALL_HELPERS = new Set(['scout', 'explore', 'plan', 'reviewer', 'claude-code-guide', 'statusline-setup', 'web-fetch', 'feature-dev:code-reviewer', 'feature-dev:code-explorer', 'feature-dev:code-architect']);
+const SHARE_MIN = 5;                                          // no share before five packages were handed out in the period
+// The last 512 KB of the helper count, the lines that parse. null: no count on this computer, or it cannot be read.
+function helperRows(file) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size, n = Math.min(size, 512 * 1024), buf = Buffer.alloc(n);
+    let got = 0; while (got < n) { const r = fs.readSync(fd, buf, got, n - got, size - n + got); if (!r) break; got += r; }
+    return parseLines(buf.toString('utf8', 0, got), { dropFirst: size > n });      // a first line cut in two is dropped
+  } catch { return null; } finally { try { fs.closeSync(fd); } catch { /* closed */ } }
+}
+function readGeminiSignals(dataDir, now = Date.now()) {
+  const out = { checkedAt: 0, week: null, share: null, period: null };
+  if (!dataDir) return out;
+  const last = readJsonSmall(path.join(dataDir, 'bridge', 'automation-last'), 16 * 1024);
+  const t = last ? Date.parse(last.time) : NaN;
+  if (Number.isFinite(t) && t > 0) out.checkedAt = t;
+  let names = null; try { names = fs.readdirSync(path.join(dataDir, 'tasks')).filter(x => TASK_ID.test(x)); } catch { names = null; }
+  if (names === null) return out;
+  const week = now - WEEK_MS, ms = v => { const x = typeof v === 'string' ? Date.parse(v) : NaN; return Number.isFinite(x) ? x : null; };
+  const metas = [];
+  for (const id of names.slice(-500)) {
+    const m = readJsonSmall(path.join(dataDir, 'tasks', id, 'meta.json'), 64 * 1024);
+    if (m && m.id === id) metas.push(m);
+  }
+  // tasks taken in [lo, now]; a task Gemini queued for Claude counts on Claude's side
+  const tally = lo => {
+    const c = { gemini: 0, merged: 0, failed: 0, claudeTasks: 0 };
+    for (const m of metas) {
+      const x = ms(m.taken_at);
+      if (x === null || x < lo || x > now) continue;
+      if (m.from === 'gemini') { c.claudeTasks++; continue; }
+      c.gemini++;
+      if (m.status === 'merged' && !m.undone_at) c.merged++;
+      else if (m.status === 'failed' || m.status === 'conflict') c.failed++;
+    }
+    return c;
+  };
+  const w = tally(week);
+  out.week = { taken: w.gemini, merged: w.merged, failed: w.failed, waiting: metas.filter(m => m.from !== 'gemini' && m.status === 'queued').length };
+  // The share compares both sides over the same time: the last 7 days, or since the helper count began when that is later
+  // (a count that began yesterday must not be set against a week of Gemini's tasks). A figure only from SHARE_MIN packages.
+  const rows = helperRows(path.join(dataDir, 'bridge', 'claude-helpers.jsonl'));
+  if (!rows) return out;
+  let since = null;
+  for (const r of rows) { const x = ms(r.at); if (x !== null && x <= now && (since === null || x < since)) since = x; }
+  if (since === null) return out;
+  const from = Math.max(week, since), c = tally(from);
+  const helpers = rows.filter(r => { const x = ms(r.at); return x !== null && x >= from && x <= now && !SMALL_HELPERS.has(typeof r.type === 'string' ? r.type.toLowerCase() : ''); }).length;
+  const claude = helpers + c.claudeTasks, packages = c.gemini + claude;
+  out.period = { from, full: from === week, packages };
+  if (packages >= SHARE_MIN) out.share = { gemini: c.gemini, merged: c.merged, claude, pct: Math.round(100 * c.gemini / packages) };
+  return out;
+}
 function readGeminiUsage(home, { now = Date.now(), env = process.env, label = '', dataDir = '' } = {}) {
   const out = { label: cleanLabel(label), tracked: false, today: null, cooldownUntil: 0, cooldownReason: '', weekTasks: dataDir ? countWeekTasks(dataDir, now) : null };
+  if (dataDir) out.signals = readGeminiSignals(dataDir, now);
   const raw = readJsonSmall(path.join(geminiDataDir(home || os.homedir(), env), 'orchestrator_usage.json'), 512 * 1024);
   const u = raw && isObj(raw.providers) && isObj(raw.providers.gemini) ? raw.providers.gemini : null;
   if (!u) return out;
@@ -692,6 +758,19 @@ const manyLines = t => String(t == null ? '' : t).replace(/\r\n?/g, '\n').replac
 // About money, legal wording or an account: OK then needs a second press (the brief's word list; the legal words are in legal-words.js).
 const MONEY = /\b(?:buy|buying|bought|pay|pays|paid|paying|payment|payments|price|prices|pricing|subscription|subscriptions|account|accounts|password|passwords|sign[ -]?in|stripe)\b|US\$|€|\bGEL\b/i;
 const isMoney = t => MONEY.test(String(t || '')) || isLegal(t) !== null;
+// P2-295 (C-S1, C-N5): the hash of a waiting card as drawn, 16 hex characters. A question covers its text and its recommended
+// answer (a question with no recommendation: the text alone, as before); a suggestion its title and detail; a removal its task and
+// worktree. The panel puts it on "Go-ahead to all" and the Mac compares it again before a card goes ahead. Crypto is loaded only
+// here, so a copy of this file without Node's crypto still loads (the hash is then empty and nothing matches).
+function cardHash(t, o) {
+  if (!o) return '';
+  let text;
+  if (t === 'q') text = o.rec ? `${o.text == null ? '' : o.text}\nRecommended: ${o.rec}` : String(o.text == null ? '' : o.text);
+  else if (t === 's') text = `${o.title == null ? '' : o.title}\n${o.detail == null ? '' : o.detail}`;
+  else if (t === 'r') text = `${o.task_id == null ? '' : o.task_id}\n${o.worktree == null ? '' : o.worktree}`;
+  else return '';
+  try { return require('crypto').createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16); } catch { return ''; }
+}
 const isFile = p => { try { const st = fs.lstatSync(p); return st.isFile(); } catch { return false; } };
 function readCapped(file, cap) {
   const st = statOrNull(file);
@@ -807,6 +886,11 @@ function setLater(dataDir, n, now = Date.now()) {
 }
 
 // ---------------------------------------------------------------- suggestions (suggestions.jsonl: items and their events)
+// the kind a task record names ('' when the record is missing or is not this task's)
+function taskKind(dataDir, id) {
+  const m = TASK_ID.test(String(id)) ? readJsonSmall(path.join(dataDir, 'tasks', id, 'meta.json'), 64 * 1024) : null;
+  return m && m.id === id && typeof m.kind === 'string' ? m.kind : '';
+}
 function readSuggestions(dataDir, now = Date.now()) {
   const text = readCapped(path.join(dataDir, 'suggestions.jsonl'), 4 * 1024 * 1024);
   if (text == null) return { items: [], total: 0 };
@@ -827,7 +911,10 @@ function readSuggestions(dataDir, now = Date.now()) {
   for (const s of items.values()) {
     const e = last.get(s.id);
     if (e && (e.status !== 'later' || e.at + LATER_MS > now)) continue;
-    s.money = isMoney(s.title + ' ' + s.detail);
+    // P2-295: the merge card of a legal task is the owner's own answer. It needs the confirming second press, like legal
+    // wording, and "Go-ahead to all" never takes it (render.js goAheadSplit), whatever words its title happens to use.
+    s.legal = s.action === 'task-merge' && taskKind(dataDir, s.ref) === 'legal';
+    s.money = s.legal || isMoney(s.title + ' ' + s.detail);
     s.hasDiff = s.action === 'task-merge' && !!taskDiffFile(dataDir, s.ref);
     open.push(s);
   }
@@ -858,7 +945,12 @@ function readTasks(dataDir, n = 8) {
       model: str(m.model, 60), fallback: str(m.fallback, 60), modelUsed: str(m.model_used, 60),
       status: TASK_STATES.includes(m.status) ? m.status : 'unknown', from: FROM.includes(m.from) ? m.from : 'unknown',
       at: t('created_at'), takenAt: t('taken_at'), doneAt: t('done_at'), note: str(m.note, 300), hasDiff: !!taskDiffFile(dataDir, id), hasTest: !!m.test,
-      held: taskHeld(dataDir, id)
+      held: taskHeld(dataDir, id),
+      // P2-295: who merged it, when, and what it waits for
+      mergedBy: ['auto', 'review-fallback', 'found', 'manual'].includes(m.merged_by) ? m.merged_by : '', mergedAt: t('merged_at'),
+      undoneAt: t('undone_at'), reviewAt: t('review_at'),
+      mergeWait: isObj(m.merge_wait) && typeof m.merge_wait.reason === 'string' ? oneLine(m.merge_wait.reason).slice(0, 200) : '',
+      doneTries: Number.isInteger(m.done_tries) && m.done_tries > 0 && m.done_tries < 100 ? m.done_tries : 0
     });
   }
   return { items, total: names.length };
@@ -892,7 +984,20 @@ function readHookPass(dataDir) {
   return { pass: j && (j.pass === 'allow' || j.pass === 'ask') ? j.pass : 'unknown' };
 }
 
-function readGeminiConfig(pluginPath) {
+// P2-295: the node path that `wk setup` recorded in $WK_HOME/antigravity-grants.json, used for <NODE> in the automation prompt.
+// Only when the record parses, its root is this plugin folder and its node is an absolute path; anything else gives ''.
+function readGrantNode(pluginPath, dataDir) {
+  try {
+    if (typeof pluginPath !== 'string' || !path.isAbsolute(pluginPath) || typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) return '';
+    const j = readJsonSmall(path.join(dataDir, 'antigravity-grants.json'), 64 * 1024);
+    if (!isObj(j) || typeof j.root !== 'string' || typeof j.node !== 'string') return '';
+    if (!path.isAbsolute(j.root) || !path.isAbsolute(j.node) || /[\r\n\0]/.test(j.node) || j.node.length > 1024) return '';
+    const same = (a, b) => { const r = x => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } }; return r(a) === r(b); };
+    return same(j.root, pluginPath) ? j.node : '';
+  } catch { return ''; }
+}
+
+function readGeminiConfig(pluginPath, dataDir) {
   const j = typeof pluginPath === 'string' && path.isAbsolute(pluginPath) ? readJsonSmall(path.join(pluginPath, 'config', 'gemini.json')) : null;
   if (!j) return { found: false, prompt: '', routes: {} };
   const routes = {};
@@ -903,8 +1008,8 @@ function readGeminiConfig(pluginPath) {
   const schedule = { default: s80(as.default), default_words: s80(as.default_words), quiet: s80(as.quiet), quiet_words: s80(as.quiet_words) };
   return { found: true, prompt: typeof j.automation_prompt === 'string' ? manyLines(j.automation_prompt).slice(0, 2000) : '', routes,
     desk_rules: typeof j.desk_rules === 'string' ? manyLines(j.desk_rules).slice(0, 2000) : '',
-    run_budget_minutes: posInt(j.run_budget_minutes), max_tasks_per_run: posInt(j.max_tasks_per_run), max_tasks_per_day: posInt(j.max_tasks_per_day),
-    automation_schedule: schedule };
+    run_budget_minutes: posInt(j.run_budget_minutes), max_tasks_per_run: posInt(j.max_tasks_per_run), max_tasks_per_day: posInt(j.max_tasks_per_day), review_fallback_hours: posInt(j.merge_policy && j.merge_policy.review_fallback_hours),
+    automation_schedule: schedule, node: readGrantNode(pluginPath, dataDir) };
 }
 
 // P2-282: the commands that suit this computer (config/platforms.json). Pure; mirrors bin/env-lib.mjs (fillCommand, quote).
@@ -966,6 +1071,14 @@ function decideSuggestion(pluginPath, dataDir, id, choice, text, { timeoutMs = M
   return run(nodeBin || process.execPath, [script, 'decide', id, choice, ...(t ? ['--text', t] : [])], { cwd: pluginPath, env: childEnv({ WK_HOME: dataDir }), timeoutMs });
 }
 
+// P2-295: wk-task undo <id>, the program's own words come back. Only the checked id is passed.
+function undoTask(pluginPath, dataDir, id, { timeoutMs = 60000, nodeBin } = {}) {
+  const script = path.join(pluginPath, 'bin', 'wk-task.mjs');
+  if (typeof id !== 'string' || !TASK_ID.test(id)) return Promise.resolve({ ok: false, code: null, out: '', err: 'not sent' });
+  if (!isFile(script)) return Promise.resolve({ ok: false, code: null, out: '', err: 'the plugin has no bin/wk-task.mjs yet' });
+  return run(nodeBin || process.execPath, [script, 'undo', id], { cwd: pluginPath, env: childEnv({ WK_HOME: dataDir }), timeoutMs });
+}
+
 function addTask(pluginPath, dataDir, { repo, title, text, kind, test }, { timeoutMs = 20000, nodeBin } = {}) {
   const script = path.join(pluginPath, 'bin', 'wk-task.mjs');
   const t = oneLine(title).slice(0, MAX_TITLE), body = manyLines(text).slice(0, MAX_TEXT) || t;
@@ -998,6 +1111,11 @@ function validateMessage(m) {
     if (m.text != null && (typeof m.text !== 'string' || m.text.length > MAX_TEXT)) return { ok: false, error: 'That is over 4,000 characters. Please shorten it.' };
     const text = oneLine(m.text || '');
     return { ok: true, msg: { cmd: 'decideSuggestion', id: m.id, choice: m.choice, ...(text ? { text } : {}), confirmed: m.confirmed === true } };
+  }
+  // P2-295 fix C-N2: Undo needs the second, confirming press (the page sends confirmed: true only then)
+  if (m.cmd === 'undoTask') {
+    if (!(typeof m.id === 'string' && TASK_ID.test(m.id))) return { ok: false, error: 'unknown task' };
+    return m.confirmed === true ? { ok: true, msg: { cmd: 'undoTask', id: m.id, confirmed: true } } : { ok: false, error: 'not confirmed' };
   }
   if (m.cmd === 'openTaskDiff') return typeof m.id === 'string' && TASK_ID.test(m.id) ? { ok: true, msg: { cmd: 'openTaskDiff', id: m.id } } : { ok: false, error: 'unknown task' };
   if (m.cmd === 'addTask') {
@@ -1240,15 +1358,31 @@ function readRemote(dataDir) {
   return r;
 }
 // The phone: trusted keys (only on the Mac's say), keys waiting for Trust, and whether phone control is on. No key material leaves here.
-function readPhone(dataDir) {
+// C-S4: the one line the panel shows after 3 or more sends in a row reached no phone (bin/push-lib.mjs keeps the count in
+// remote-push.json); '' while sending is fine. The words match `wk-remote status`.
+const PUSH_FAIL_AT = 3;
+const PUSH_REASON = /^[A-Za-z0-9 ,.()'-]{1,80}$/;
+function phoneFailing(dataDir, pluginPath) {
+  const j = readJsonSmall(path.join(dataDir, 'remote-push.json'), 512 * 1024);
+  if (!isObj(j) || !Array.isArray(j.subs) || !j.subs.length || !(Number.isInteger(j.fail_count) && j.fail_count >= PUSH_FAIL_AT)) return '';
+  const p2 = n => String(n).padStart(2, '0');
+  const t = Number.isFinite(j.failing_since) && j.failing_since > 0 ? new Date(j.failing_since) : null;
+  const since = t ? `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}` : 'recently';
+  const why = typeof j.last_error === 'string' && PUSH_REASON.test(j.last_error) ? j.last_error : 'the push service did not take them';
+  const cmd = `node "${path.join(pluginPath || '<plugin>', 'bin', 'wk-remote.mjs')}" push-test`;
+  return `Phone reminders are failing since ${since}: ${why}. Run: ${cmd}.`;
+}
+function readPhone(dataDir, pluginPath) {
   const r = readRemote(dataDir);
+  const failing = (() => { try { return phoneFailing(dataDir, pluginPath); } catch { return ''; } })();
   const k = readJsonSmall(path.join(dataDir, 'remote-keys.json'), 512 * 1024) || {};
   const p = readJsonSmall(path.join(dataDir, 'remote-pending.json'), 512 * 1024) || {};
   const ok = x => isObj(x) && typeof x.id === 'string' && CRED_ID.test(x.id);
   return {
     enabled: r.enabled, origin: r.origin,
     trusted: (Array.isArray(k.keys) ? k.keys : []).filter(ok).slice(0, 20).map(x => ({ id: x.id, label: oneLine(x.label).slice(0, 40) || 'Phone', added_at: num(x.added_at) })),
-    pending: (Array.isArray(p.keys) ? p.keys : []).filter(ok).slice(-5).map(x => ({ id: x.id, label: oneLine(x.label).slice(0, 40) || 'Phone', registered_at: num(x.registered_at) }))
+    pending: (Array.isArray(p.keys) ? p.keys : []).filter(ok).slice(-5).map(x => ({ id: x.id, label: oneLine(x.label).slice(0, 40) || 'Phone', registered_at: num(x.registered_at) })),
+    ...(failing ? { failing } : {})
   };
 }
 
@@ -1557,7 +1691,7 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
     now, paths: p, pluginOk,
     dataOk: !!statOrNull(p.dataDir),
     pace,
-    statusLine: status.line, statusState: status.state,
+    statusLine: status.line, statusState: status.state, upkeep: status.upkeep || null,
     kill: killState(killFile),
     ledger: safe(() => readLedger(path.join(p.dataDir, 'ledger.jsonl'), now), { missing: true, totals: { usd: 0, runs: 0, in: 0, cache_read: 0, cache_write: 0, out: 0 }, top: [], wakeups: [], bad: 0 }),
     sessions, locks,
@@ -1570,12 +1704,12 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
     suggestions: safe(() => readSuggestions(p.dataDir, now), { items: [], total: 0 }),
     tasks: safe(() => readTasks(p.dataDir), { items: [], total: 0 }),
     gemini: safe(() => readGeminiSessions(p.dataDir, now), { items: [], active: 0 }),
-    geminiConfig: safe(() => readGeminiConfig(p.pluginPath), { found: false, prompt: '', routes: {} }),
+    geminiConfig: safe(() => readGeminiConfig(p.pluginPath, p.dataDir), { found: false, prompt: '', routes: {} }),
     automation: safe(() => buildAutomation(p), { text: '', env: null }),
     hookPass: safe(() => readHookPass(p.dataDir), { pass: 'unknown' }),
     // P2-227
     jobs, projects: pr.items, projectsFile: { found: pr.found, more: pr.more },
-    phone: safe(() => readPhone(p.dataDir), { enabled: false, origin: '', trusted: [], pending: [] }),
+    phone: safe(() => readPhone(p.dataDir, p.pluginPath), { enabled: false, origin: '', trusted: [], pending: [] }),
     remote: safe(() => { const r = readRemote(p.dataDir); return { enabled: r.enabled, origin: r.origin, max_jobs: r.max_jobs, job_hours: r.job_hours, pace_stop_pct: r.pace_stop_pct }; }, null),
     skillLibrary: safe(() => readSkillLibrary(p.home, p.dataDir), { ready: false, total: 0, repos: 0, clonedRepos: 0, domains: [], items: [], sync: null, review: [], reviewCount: 0, approvedCount: 0 }),
     learning: safe(() => readLearningSummary(p.dataDir), { ...EMPTY_SUMMARY, topSnippets: [], topHeuristics: [] }),
@@ -1624,7 +1758,9 @@ function automationText(g, pluginPath, tz, env) {
   if (!prompt) return '';
   const rules = g && typeof g.desk_rules === 'string' ? g.desk_rules.trim() : '';
   const abs = typeof pluginPath === 'string' && pluginPath ? (/^[\w./@+-]+$/.test(pluginPath) ? pluginPath : `'${pluginPath.replace(/'/g, `'\\''`)}'`) : '<ABS>';
-  let text = prompt.split('<ABS>').join(abs);
+  const quoteArg = x => (/^[\w./@+-]+$/.test(x) ? x : `'${x.replace(/'/g, `'\\''`)}'`);
+  const nodeWord = g && typeof g.node === 'string' && g.node && path.isAbsolute(g.node) ? quoteArg(g.node) : 'node';
+  let text = prompt.split('<ABS>').join(abs).split('<NODE>').join(nodeWord);
   if (!rules) return text;
   const r = /[.!?]$/.test(rules) ? rules : rules + '.';
   text = text.includes('<desk_rules>.') ? text.split('<desk_rules>.').join(r) : text.split('<desk_rules>').join(r);
@@ -1639,12 +1775,13 @@ function automationText(g, pluginPath, tz, env) {
   if (sc.default) {
     lines.push(`Schedule (custom cron): CRON_TZ=${zone} ${sc.default}${sc.default_words ? `  (${sc.default_words})` : ''}.`
       + (sc.quiet ? ` Quieter: ${sc.quiet}${sc.quiet_words ? `  (${sc.quiet_words})` : ''}.` : ''));
+    lines.push('Another way: in one Antigravity conversation, type /schedule /wk-take-task. That timer checks the queue for as long as the conversation stays open.');
   }
   lines.push('Model: the strongest one your plan offers; a lighter model spends less quota but does worse on a big task.',
-    `Permissions: Watchkeeper's install already set Antigravity for unattended work, so Gemini does not ask for permission or "Accept all"; you check the work when the task is done. If Gemini still asks, run the setup again (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup) and reopen Antigravity once.`,
+    `Permissions: Watchkeeper's setup approves its own routine commands in Antigravity beforehand (inbox, take, done, discard, list, show, takeover, suggest, status, ask Claude), so Gemini does not stop to ask for them. Antigravity's own safety check can still ask now and then; Watchkeeper leaves that check alone. If Gemini asks for one of these commands every time, run the setup again in a terminal (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup).`,
     `Each run starts a new conversation and uses quota even when the queue is empty.${budget && g.max_tasks_per_run ? ` A run with work takes tasks for about ${budget} minutes: several small ones or one big one, at most ${g.max_tasks_per_run}.` : ''}`);
   const day = g.max_tasks_per_day ? `${g.max_tasks_per_day} tasks a day (config/gemini.json max_tasks_per_day), ` : '';
-  lines.push(`What stays: ${day}the Stop switch (${stop}: with it in place no run takes a new task), and your review and merge in this panel.`);
+  lines.push(`What stays: ${day}the Stop switch (${stop}: with it in place no run takes a new task), the scope check and the task's own test before any merge, and an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).`);
   return lines.join('\n');
 }
 
@@ -1660,7 +1797,7 @@ function envCommandsText(env) {
 function buildAutomation(p) {
   let tz = 'UTC'; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { }
   const env = envSummary({ home: p.home || '', wkHome: typeof p.dataDir === 'string' ? p.dataDir : '', pluginPath: p.pluginPath || '', platforms: readPlatforms(p.pluginPath) });
-  return { text: automationText(readGeminiConfig(p.pluginPath), p.pluginPath, tz, env), env };
+  return { text: automationText(readGeminiConfig(p.pluginPath, p.dataDir), p.pluginPath, tz, env), env };
 }
 
 // P2-277 Bridge: the panel reads watch.json only (wk-watch writes it every 30 s and on each crossing). Nothing is run from here.
@@ -1706,14 +1843,14 @@ module.exports = {
   cleanText, userText, sessionInfo, readMembers, listSessions, readClaudeTranscript, readLedger, readLocks, appendInbox, readInbox, inboxFile,
   killFilePath, killState, setKill, validateMessage, collect, readAdvice, adviceFile, askState, installAsk, readUpdate,
   // P2-223
-  COMMANDS, KINDS, TASK_KINDS, TASK_STATES, CHOICES, SUGGESTION_ID, TASK_ID, QUESTION_N, SESSION_ID, LATER_MS, isMoney, isLegal, legalLabel, oneLine, manyLines,
+  COMMANDS, KINDS, TASK_KINDS, TASK_STATES, CHOICES, SUGGESTION_ID, TASK_ID, QUESTION_N, SESSION_ID, LATER_MS, isMoney, cardHash, isLegal, legalLabel, oneLine, manyLines,
   questionsAvailable, questionsDir, updateRoute, parseQuestionLine, readQuestions, findOpenQuestion, okAnswer, answerQuestion, readPanelState, setLater, panelStateFile,
-  readSuggestions, findOpenSuggestion, readTasks, taskDiffFile, readGeminiSessions, readGeminiConfig, readHookPass, MERGE_TIMEOUT_MS, MAX_TEST, decideSuggestion, addTask,
+  readSuggestions, findOpenSuggestion, readTasks, taskDiffFile, readGeminiSessions, readGeminiConfig, readHookPass, MERGE_TIMEOUT_MS, MAX_TEST, decideSuggestion, addTask, undoTask,
   // P2-227
   run, childEnv, writePrivate, readJsonSmall, JOB_ID, PROJECT_KEY, CRED_ID, MODELS, MODES, MODE_WORDS, JOB_STATES, MAX_PROMPT, REMOTE_DEFAULTS,
   readRemote, readPhone, readJobs, readJobEvents, jobSummary, readProjectsFile, readProjects, openItems, git,
   // v0.8.0 + v2.1.0
   readSkillLibrary, SOURCE_REF, readCarbonState, RP_TARGETS, RP_MODES, ORCH_PREFER,
   // P2-272 Phase 3 stage B
-  USAGE_WINDOWS, readUsageWindows, readClaudeAccount, clearAccountCache, readGeminiUsage, countWeekTasks, geminiDataDir
+  USAGE_WINDOWS, readUsageWindows, readClaudeAccount, clearAccountCache, readGeminiUsage, readGeminiSignals, countWeekTasks, geminiDataDir
 };

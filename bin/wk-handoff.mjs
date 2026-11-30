@@ -18,6 +18,11 @@
 //        `claude` is on PATH, ~/.claude.json has no re-prompt server yet and the Watchkeeper Claude Code plugin is not enabled,
 //        after a backup of ~/.claude.json; uninstall removes it only when install added it, marker <WK_HOME>/handoff/mcp-added)
 //     wk-handoff install --statusline-only [--apply]       add only the status line (no hooks); uninstall --statusline-only removes only ours
+//     wk-handoff usage-sync [--apply] [--remove]           P2-295: every Claude Code session keeps the usage reading current, also where
+//                        no status line is drawn (the VS Code extension, the desktop app). Adds the small add-on mods/watchkeeper-usage
+//                        to env.CLAUDE_CODE_PLUGIN_DIRS in ~/.claude/settings.json (dry run without --apply; backup first; --remove takes
+//                        only ours out). Free: the add-on stores the limits Claude Code itself reports after each turn; nothing is
+//                        fetched and no model is called. Sessions that are already open load it at their next start.
 // What W does after the file exists is /clear and nothing else: a hook cannot type /clear into a running Claude Code window, so for the
 // owner's own tabs W tells the owner (the Stop message) and the SessionStart hook does the loading afterwards; for jobs W runs itself
 // (wk-job) the clear is real: `wk-job clear <id>` ends the job and starts a fresh one from the file, and only when the file is ready.
@@ -206,7 +211,9 @@ export function onStatusLine(ev, now = Date.now()) {
   for (const [k, v] of Object.entries(rl)) { const u = pct(v); if (u !== null) windows[k] = { utilization: u, resetsAt: resets(v), status: windows[k] ? windows[k].status ?? null : null }; }
   const m = { fetchedAt: new Date(now).toISOString(), utilization: week, resetsAt: week === null ? null : resets(rl.seven_day), status: null,
     fiveHour: five === null ? null : { utilization: five, resetsAt: resets(rl.five_hour) }, windows, source: 'statusline' };
-  try { ensure(path.dirname(f)); const tmp = `${f}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(m)); fs.renameSync(tmp, f); } catch {}
+  // P2-295 fix B-N3: a write that fails leaves no tmp file behind
+  const tmp = `${f}.${process.pid}.tmp`;
+  try { ensure(path.dirname(f)); fs.writeFileSync(tmp, JSON.stringify(m)); fs.renameSync(tmp, f); } catch { try { fs.rmSync(tmp, { force: true }); } catch {} }
   return [five === null ? '' : `5h ${Math.round(five * 100)}%`, week === null ? '' : `week ${Math.round(week * 100)}%`].filter(Boolean).join(' · ');
 }
 
@@ -319,9 +326,65 @@ function settingsCmd(add, apply, hooks = true) {
   const bk = path.join(wkHome(), 'backups', `settings.json.${stamp()}-before-handoff`); ensure(path.dirname(bk));
   const bkNote = fs.existsSync(f) ? (fs.copyFileSync(f, bk), bk) : `none (${f} did not exist before)`;
   ensure(path.dirname(f));
-  const tmp = `${f}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(tmp, f);
+  const tmp = `${f}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(tmp, f); } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
   if (!hooks) { console.log(`${add ? 'Added' : 'Removed'} the Watchkeeper status line in ${f}. Backup: ${bkNote}. New Claude Code sessions ${add ? 'show' : 'no longer show'} it.`); return 0; }
   console.log(`${add ? 'Installed' : 'Removed'} the wk-handoff hooks in ${f}. Backup: ${bkNote}. New Claude Code sessions use them.${add && cur.statusLine && !String(cur.statusLine.command || '').includes('wk-handoff.mjs') ? ' You already have a status line, so it was left alone: without wk-handoff statusline the usage limits are not seen.' : ''}`); return 0;
+}
+
+// P2-295: the usage sync. Claude Code hands the plan's usage to its status line command, but only a terminal draws a status line: a
+// session in the VS Code extension or the desktop app never runs it, so the reading stood still there (seen 30 Nov 2026: 9% shown
+// while the week stood at 68%). The add-on in mods/watchkeeper-usage listens to the session's own measure event and writes the same
+// file, so every kind of session keeps the reading current. A session loads it through env.CLAUDE_CODE_PLUGIN_DIRS in settings.json,
+// a list of folders joined the way PATH is. The whole Watchkeeper plugin is not loaded this way: only this one small folder.
+export const usageModDir = () => path.join(path.dirname(SELF), '..', 'mods', 'watchkeeper-usage');
+const PLUGIN_DIRS = 'CLAUDE_CODE_PLUGIN_DIRS';
+const isUsageMod = (p) => /(^|[\\/])mods[\\/]watchkeeper-usage[\\/]*$/.test(String(p));
+// Pure. Returns { settings, reason }: with a reason (a plain sentence) the settings have a shape this tool must not touch, and
+// `settings` is the input unchanged. Other folders in the list keep their place; an old path of a moved install gives its place to
+// the new one; removing takes out only ours and never the "env" group itself.
+export function patchUsageSync(s, add, modDir = usageModDir()) {
+  if (s !== undefined && s !== null && (typeof s !== 'object' || Array.isArray(s))) return { settings: s, reason: 'the file does not hold a group of settings' };
+  const out = JSON.parse(JSON.stringify(s || {})), env = out.env;
+  if (env !== undefined && (env === null || typeof env !== 'object' || Array.isArray(env))) return { settings: out, reason: '"env" is not a group of names' };
+  const cur = env ? env[PLUGIN_DIRS] : undefined;
+  if (cur !== undefined && typeof cur !== 'string') return { settings: out, reason: `"env.${PLUGIN_DIRS}" is not text` };
+  const parts = String(cur || '').split(path.delimiter).filter(Boolean), list = [];
+  let placed = !add;
+  for (const p of parts) {
+    if (!isUsageMod(p)) { list.push(p); continue; }
+    if (!placed) { list.push(modDir); placed = true; }
+  }
+  if (!placed) list.push(modDir);
+  if (list.join(path.delimiter) === parts.join(path.delimiter)) return { settings: out, reason: null };
+  if (list.length) { out.env = env || {}; out.env[PLUGIN_DIRS] = list.join(path.delimiter); }
+  else delete env[PLUGIN_DIRS];
+  return { settings: out, reason: null };
+}
+// A backup never replaces an earlier one: two changes inside one minute keep both files, so the first state is never lost.
+function freshBackupPath(base) { let f = base; for (let n = 2; fs.existsSync(f); n++) f = `${base}-${n}`; return f; }
+function usageSyncCmd(add, apply) {
+  const f = path.join(claudeHome(), 'settings.json'), mod = usageModDir();
+  if (add) {
+    if (!fs.existsSync(path.join(mod, '.claude-plugin', 'plugin.json')) || !fs.existsSync(path.join(mod, 'hooks', 'register.ts'))) { console.error(`The usage add-on is missing from this install (${mod}); nothing changed.`); return 1; }
+    if (mod.includes(path.delimiter)) { console.error(`This install's path holds "${path.delimiter}", which ends a folder name in Claude Code's list; nothing changed. Move Watchkeeper to a folder without it, then run this again.`); return 1; }
+  }
+  let cur = {};
+  try { cur = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') { console.error(`${f} is not valid JSON; nothing changed.`); return 1; } }
+  const { settings: next, reason } = patchUsageSync(cur, add, mod);
+  if (reason) { console.error(`${f}: ${reason}; nothing changed.`); return 1; }
+  if (JSON.stringify(next) === JSON.stringify(cur)) { console.log(add ? 'The usage sync is already in place.' : 'The usage sync is not installed.'); return 0; }
+  if (!apply) { console.log(`${add ? 'Would add' : 'Would remove'} the usage add-on (${mod}) ${add ? 'to' : 'from'} env.${PLUGIN_DIRS} in ${f}. Run again with --apply; the old file is backed up first.`); return 0; }
+  let target = f; try { target = fs.realpathSync(f); } catch { }                // a settings file that is a link stays a link
+  const bk = freshBackupPath(path.join(wkHome(), 'backups', `settings.json.${stamp()}-before-usage-sync`)); ensure(path.dirname(bk));
+  const bkNote = fs.existsSync(target) ? (fs.copyFileSync(target, bk), bk) : `none (${f} did not exist before)`;
+  ensure(path.dirname(target));
+  const tmp = `${target}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 }); fs.renameSync(tmp, target); } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+  console.log(add
+    ? `Added the usage add-on to ${f}. Backup: ${bkNote}. Every Claude Code session started from now on keeps the usage reading current after each turn, at no cost; a session that is already open does so after its next start.`
+    : `Removed the usage add-on from ${f}. Backup: ${bkNote}. Sessions started from now on no longer write the usage reading; the status line still does, where one is drawn.`);
+  return 0;
 }
 
 // P2-279: the Re-Prompt MCP server (ask_gemini, ask_claude, the rewrite tools) for Claude Code. Only the real ~/.claude.json is
@@ -400,7 +463,8 @@ export function main(argv) {
     const hooks = !a.includes('--statusline-only'), code = settingsCmd(cmd === 'install', a.includes('--apply'), hooks);
     return code === 0 && hooks ? mcpCmd(cmd === 'install', a.includes('--apply')) : code;
   }
-  console.error('usage: wk-handoff stop | start | statusline | status [--json] | request --why "<text>" [--hours N] | request --off | install [--apply] [--statusline-only] | uninstall [--apply] [--statusline-only]'); return 2;
+  if (cmd === 'usage-sync') return usageSyncCmd(!a.includes('--remove'), a.includes('--apply'));
+  console.error('usage: wk-handoff stop | start | statusline | status [--json] | request --why "<text>" [--hours N] | request --off | install [--apply] [--statusline-only] | uninstall [--apply] [--statusline-only] | usage-sync [--apply] [--remove]'); return 2;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(SELF)) process.exit(main(process.argv.slice(2)));

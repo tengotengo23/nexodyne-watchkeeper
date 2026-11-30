@@ -168,8 +168,14 @@ const ACCOUNT_WORDS = { unknown: 'Not known yet', 'signed-out': 'Not signed in',
 // P2-272 (P3 fixes, S3): no source on this Mac carries the per-model weekly windows yet (steward/meter.json holds seven_day only; the
 // status line gives five_hour and seven_day). They come only from a background (headless) Claude run's rate-limit report, so the row says so.
 const USAGE_SOURCE = { seven_day_fable: 'comes from a background Claude run', seven_day_opus: 'comes from a background Claude run', seven_day_sonnet: 'comes from a background Claude run' };
-function usageRow(label, w, key) {
+// P2-295: a reading older than six hours is never drawn as today's figure. The owner saw a week-old 9 % shown as current while the plan
+// stood at 68 %. The old number stays, but the row says its age, wears the "no reading" style and gets no bar and no five-hour line.
+const OLD_READING_MIN = 360;
+const ageWords = (ms, now) => { const h = Math.floor(Math.max(0, now - ms) / 3600000); return h < 48 ? plural(h, 'hour') : plural(Math.floor(h / 24), 'day'); };
+function usageRow(label, w, key, old) {
   if (!w) return `<li class="usage-row usage-missing"><span class="usage-k">${esc(label)}</span><span class="usage-v">no reading yet${USAGE_SOURCE[key] ? ` · ${esc(USAGE_SOURCE[key])}` : ''}</span></li>`;
+  if (old) return `<li class="usage-row usage-missing usage-old"><span class="usage-k">${esc(label)}</span><span class="usage-v">was ${esc(String(w.pct))}% · read ${esc(old)} ago</span>`
+    + `<span class="usage-reset">${esc(resetLine(w.resetsAt))}</span></li>`;
   // P2-272 (P3 fixes, S8): over 100 % says "over the limit"; the meter stays inside its box.
   const over = w.over || Number(w.pct) > 100;
   return `<li class="usage-row${over ? ' usage-over' : ''}"><span class="usage-k">${esc(label)}</span><span class="usage-v">${esc(String(w.pct))}%${over ? ' · over the limit' : ''}</span>`
@@ -180,15 +186,20 @@ function geminiLabelOf(g) {
   const l = g && typeof g.label === 'string' ? g.label.trim() : '';
   return l || 'Gemini / Antigravity';
 }
+// the bridge's words for the age of the helper count (bin/wk-bridge.mjs agoWords)
+const sinceWords = ms => { const h = Math.floor(Math.max(0, ms) / 3600e3); return h < 1 ? 'less than an hour ago' : h < 48 ? `${h} hour${h === 1 ? '' : 's'} ago` : `${Math.floor(h / 24)} days ago`; };
 function renderUsage(m) {
   const u = (m && m.usage) || {}, w = u.windows || {}, acc = (m && m.account) || {}, g = (m && m.geminiUsage) || {}, now = (m && m.now) || Date.now();
+  const old = u.found && u.fetchedAt > 0 && now - u.fetchedAt > OLD_READING_MIN * 60000 ? ageWords(u.fetchedAt, now) : '';
   let html = `<div class="usage-card">`;
   html += `<div class="usage-block"><h3 class="usage-h">Claude Code</h3>`
     + `<p class="usage-acc"><span class="usage-k">Email:</span> `
     + (acc.state === 'ok' && acc.email ? `<span class="usage-v">${esc(acc.email)}</span>` : `<span class="usage-v usage-missing">${esc(ACCOUNT_WORDS[acc.state] || ACCOUNT_WORDS.unknown)}</span>`)
-    + `</p><ul class="usage-list">${USAGE_LINES.map(([k, l]) => usageRow(l, w[k], k)).join('')}</ul>`;
-  if (w.five_hour) html += `<p class="usage-five">5-hour window: ${esc(String(w.five_hour.pct))}% · Resets at ${esc(hm(w.five_hour.resetsAt))}</p>`;
-  html += u.found ? (u.fetchedAt ? `<p class="hint">Read ${esc(ago(u.fetchedAt, now))}.</p>` : '') : `<p class="hint">No meter reading yet.</p>`;
+    + `</p><ul class="usage-list">${USAGE_LINES.map(([k, l]) => usageRow(l, w[k], k, old)).join('')}</ul>`;
+  if (w.five_hour && !old) html += `<p class="usage-five">5-hour window: ${esc(String(w.five_hour.pct))}% · Resets at ${esc(hm(w.five_hour.resetsAt))}</p>`;
+  html += !u.found ? `<p class="hint">No usage reading yet.</p>`
+    : old ? `<p class="warn">${SHAPES.unknown}Watchkeeper last read your Claude plan usage ${esc(old)} ago, so these are not today's figures. A new reading comes when Claude Code next reports it.</p>`
+      : (u.fetchedAt ? `<p class="hint">Read ${esc(ago(u.fetchedAt, now))}.</p>` : '');
   html += `</div>`;
   // P2-272 (P3 fixes, M3): only what the code backs. Watchkeeper's own count (orchestrator_usage.json, one UTC day) and the dated task
   // queue; no weekly Gemini figure exists, so there is no weekly % and no "Ready".
@@ -202,7 +213,17 @@ function renderUsage(m) {
     rows += `<li class="usage-row"><span class="usage-k">Cooldown</span><span class="usage-v">${g.cooldownUntil && g.cooldownUntil > now
       ? `Cooldown until ${esc(hm(g.cooldownUntil))}${g.cooldownReason ? ` (${esc(cut(g.cooldownReason))})` : ''}` : 'No cooldown on record'}</span></li>`;
   }
-  if (week !== null) rows += `<li class="usage-row"><span class="usage-k">Last 7 days</span><span class="usage-v">${esc(plural(week, 'task'))} queued for Antigravity</span></li>`;
+  const sg = g.signals && typeof g.signals === 'object' ? g.signals : null;
+  if (sg && sg.checkedAt > 0) rows += `<li class="usage-row"><span class="usage-v">Schedule: last checked in ${esc(ago(sg.checkedAt, now))}.</span></li>`;
+  else if (sg && sg.week) rows += `<li class="usage-row"><span class="usage-v">Schedule: no check-in yet.</span></li>`;
+  if (sg && sg.week) rows += `<li class="usage-row"><span class="usage-v">${esc(`Last 7 days: ${plural(sg.week.taken, 'task')} taken, ${sg.week.merged} merged, ${sg.week.failed} failed; ${sg.week.waiting} waiting now.`)}</span></li>`;
+  else if (week !== null) rows += `<li class="usage-row"><span class="usage-k">Last 7 days</span><span class="usage-v">${esc(plural(week, 'task'))} queued for Antigravity</span></li>`;
+  // P2-295: the same sentence as wk-bridge share. "since the count began": the helper count is younger than 7 days, so both sides
+  // are counted from its first day. Before five packages there is no figure, only a quiet line that says why.
+  const sh = sg && sg.share, pd = sg && sg.period && typeof sg.period === 'object' ? sg.period : null;
+  const span = pd && !pd.full && Number.isFinite(pd.from) ? `since the count began ${sinceWords(now - pd.from)}` : 'in the last 7 days';
+  if (sh) rows += `<li class="usage-row usage-share"><span class="usage-v">${esc(`Work handed out ${span}: ${sh.gemini} to Gemini (${sh.merged} merged), ${sh.claude} to Claude's own helpers. Gemini's share: ${sh.pct}% (aim: 50 to 70%).`)}</span></li>`;
+  else if (pd && Number.isFinite(pd.packages)) rows += `<li class="usage-row usage-share"><span class="usage-v">${esc(`Gemini's share: shown once 5 work packages were handed out ${span} (${Math.max(0, Math.floor(pd.packages))} so far).`)}</span></li>`;
   html += `<div class="usage-block"><h3 class="usage-h">${esc(geminiLabelOf(g))}</h3>`
     + `<p class="hint">Watchkeeper's own count on this Mac, not Google's figure.</p>`
     + (tracked ? '' : `<p class="usage-missing">Nothing counted yet.</p>`)
@@ -219,6 +240,14 @@ function reasonWords(pace) {
   return REASONS[r] || String(r || '').replace(/_/g, ' ');
 }
 
+// P2-295: "meter" meant nothing to the owner, so the words say "usage reading". Details stored or printed before 3.10 still say "meter":
+// both spellings of "nothing was ever read" count as plain, and an older detail is shown in today's words.
+const NO_READING = new Set(['no usage reading yet', 'no meter reading']);
+const noReading = d => !d || NO_READING.has(String(d));
+// A reading that is there but cannot pace: "has no weekly figure" when the weekly value is missing, "is out of date" for an old one.
+const readingFault = d => /no weekly value/.test(String(d || '')) ? 'has no weekly figure' : 'is out of date';
+const plainDetail = d => String(d || '').replace(/\bmeter reading\b/g, 'usage reading').replace(/\bmeter\b/g, 'usage reading');
+
 function status(m) {
   const p = m.pace || {};
   if (p.state === 'no-plugin') {   // sessions only: what any Claude Code user has
@@ -231,11 +260,12 @@ function status(m) {
   if (m.kill && m.kill.on) return { key: 'stopped', word: 'Stopped', note: 'The Stop switch is on: no wake-ups run.' };
   if (p.state === 'ok') {
     const d = p.pace.decision;
-    if (d === 'hold') return { key: 'holding', word: 'Holding', note: `Pace says hold: ${reasonWords(p.pace)}.` };
-    if (d === 'slow') return { key: 'holding', word: 'Holding back', note: `Pace says slow down: ${reasonWords(p.pace)}.` };
+    // P2-295: the owner read "Holding" as "everything waits". Only Watchkeeper's own wake-ups wait or slow down; the pace never holds a task.
+    if (d === 'hold') return { key: 'holding', word: 'Wake-ups wait', note: `Only Watchkeeper's own wake-ups wait: ${reasonWords(p.pace)}. Tasks are not held.` };
+    if (d === 'slow') return { key: 'holding', word: 'Wake-ups slowed', note: `Only Watchkeeper's own wake-ups run less often: ${reasonWords(p.pace)}. Tasks are not held.` };
     return { key: 'running', word: 'Running', note: 'On pace; wake-ups may run.' };
   }
-  if (p.state === 'no-meter') return { key: 'holding', word: 'Holding', note: 'No meter reading yet, so wake-ups wait.' };
+  if (p.state === 'no-meter') return { key: 'holding', word: 'Wake-ups wait', note: `${noReading(p.detail) ? 'Watchkeeper has no reading of your Claude plan usage yet' : `Watchkeeper's reading of your Claude plan usage ${readingFault(p.detail)}`}, so only its own wake-ups wait. Tasks are not held.` };
   return { key: 'unknown', word: 'Unknown', note: 'The pace line could not be read.' };
 }
 
@@ -247,7 +277,7 @@ function renderStatus(m) {
 function paceSentence(p, now = Date.now()) {
   const bp = p.behindPoints, r = Math.round(Math.abs(Number(bp) || 0));
   const a = !Number.isFinite(bp) || r === 0 ? 'On the line' : bp < 0 ? `${plural(r, 'point')} ahead of the line` : `${plural(r, 'point')} behind the line`;
-  const d = { run: 'running', slow: 'slowing down', hold: 'holding' }[p.decision] || 'no decision';
+  const d = { run: 'running', slow: 'slowing down', hold: 'wake-ups waiting' }[p.decision] || 'no decision';
   let reset = '';
   const at = Date.parse(p.resetsAt);
   if (Number.isFinite(at)) {
@@ -282,26 +312,40 @@ function renderPace(m) {
       + `<p class="hint">Fix: in Settings, set <code>watchkeeper.pluginPath</code> to the folder that holds <code>bin/wk-ledger.mjs</code>.</p>`;
   }
   if (r.state === 'no-meter') {
-    const extra = r.detail && r.detail !== 'no meter reading' ? `<p class="hint">Why: ${esc(r.detail)}.</p>` : '';
-    const how = nextRead ? `A wake-up reads the plan's usage meter, but ${nextRead}.` : `The next wake-up reads the plan's usage meter, and it shows here.`;
-    return `<p class="empty">No meter reading yet.</p><p class="hint">${esc(how)}</p>${extra}`;
+    const plain = noReading(r.detail);
+    const extra = plain ? '' : `<p class="hint">Why: ${esc(plainDetail(r.detail))}.</p>`;
+    const how = nextRead ? `A wake-up reads how much of your Claude plan is used, but ${nextRead}.`
+      : `The next wake-up reads how much of your Claude plan is used, and it shows here. With the usage sync on, every Claude Code session writes it too.`;
+    return `<p class="empty">${plain ? 'No usage reading yet.' : `The usage reading ${readingFault(r.detail)}.`}</p><p class="hint">${esc(how)}</p>${extra}`;
   }
   if (r.state !== 'ok') return `<p class="empty">The pace line could not be read.</p><p class="hint">${esc(r.detail || '')}</p>`;
   const p = r.pace, used = Number(p.used) || 0, gone = Number(p.elapsed) || 0;
   const hold = Number.isFinite(p.reservePoints) ? 1 - p.reservePoints / 100 : 0.8;
-  let html = `<p class="big"><span class="num big-num">${pct(used)}</span> <span class="big-label">of this week's plan used</span></p>`
+  const age = Number(p.meterAgeMin), oldRead = Number.isFinite(age) && age > OLD_READING_MIN;
+  let html = `<p class="big"><span class="num big-num">${pct(used)}</span> <span class="big-label">of this week's plan used${oldRead ? `, as read ${esc(plural(Math.floor(age / 60), 'hour'))} ago` : ''}</span></p>`
     + bar(used, gone, hold, 0.98)
     + `<p class="sentence">${esc(paceSentence(p, now))}</p>`;
   if (p.reserveHeld && Number.isFinite(p.reservePoints) && Date.parse(p.reserveReleaseAt))
     html += `<p class="hint">${esc(plural(Math.round(p.reservePoints), 'point'))} held in reserve until ${esc(when(Date.parse(p.reserveReleaseAt), now))}.</p>`;
   if (Number.isFinite(p.fiveHour)) html += `<p class="hint">Five-hour window: <span class="num">${pct(p.fiveHour)}</span> used.</p>`;
-  const age = Number(p.meterAgeMin);
   if (Number.isFinite(age)) {
-    html += age > 360
-      ? `<p class="warn">${SHAPES.unknown}The meter reading is ${esc(plural(Math.floor(age / 60), 'hour'))} old; ${esc(nextRead || 'the next wake-up reads a new one')}.</p>`
-      : `<p class="hint">Meter read ${esc(age < 1 ? 'just now' : age < 60 ? `${Math.floor(age)} min ago` : `${Math.floor(age / 60)} h ago`)}.</p>`;
+    html += oldRead
+      ? `<p class="warn">${SHAPES.unknown}This usage reading is ${esc(plural(Math.floor(age / 60), 'hour'))} old; ${esc(nextRead || 'the next wake-up reads a new one')}.</p>`
+      : `<p class="hint">Usage read ${esc(age < 1 ? 'just now' : age < 60 ? `${Math.floor(age)} min ago` : `${Math.floor(age / 60)} h ago`)}.</p>`;
   }
+  html += upkeepLine(m.upkeep);
   return html;
+}
+
+// P2-295: one line for the steward's upkeep reading (wk-status --json, watchkeeper.upkeep). No reading, no line.
+function upkeepLine(u) {
+  if (!u || !Number.isFinite(u.spentUsd) || !Number.isFinite(u.capUsd) || !(u.share > 0)) return '';
+  const who = u.scope === 'own' ? "Watchkeeper's own upkeep" : 'Wake-ups and upkeep', cap = Math.round(u.share * 100);
+  const usd = n => 'US$' + n.toFixed(2);
+  const text = u.over
+    ? `${who}: ${usd(u.spentUsd)} of ${usd(u.capUsd)} this week. The ${cap}% cap is reached, so ${u.scope === 'own' ? 'upkeep waits' : 'automatic wake-ups wait'} until the week resets. Tasks are not held.`
+    : `${who}: ${usd(u.spentUsd)} of ${usd(u.capUsd)} this week (cap: ${cap}% of the week).`;
+  return `<p class="hint">${esc(text)}</p>`;
 }
 
 function renderSpend(m) {
@@ -528,6 +572,57 @@ function removalRow(x, now) {
     + `<div class="actions">${b('ok', 'OK, go ahead', '')}${b('later', 'Not now', ' btn-secondary')}${b('no', 'No', ' btn-secondary')}</div>${msg}</li>`;
 }
 
+// P2-295: "Go-ahead to all". Pure (the phone page uses it too): which waiting cards one press may approve, and which stay for the
+// owner and why. Never: money or legal wording (both need the owner's own second press), a question that says it waits for the
+// owner, a question with no recommended answer. Removals count on the Mac only (the phone's model has none).
+const WAITS_OWNER = /\bwaits? for the owner\b/i;
+// P2-295 (C-S2): publishing, a public release, a new product and signing are the owner's own call, whatever the card says.
+// A bare "release" or "sign" is not enough.
+const OWNER_CALL = /\b(publish\w*|go(?:es|ing)? public|public release|wk-release|new product|signature|sign(?:s|ed|ing)? off|wk-sign)\b/i;
+function goAheadSplit({ questions = [], suggestions = [], removals = [] } = {}) {
+  const ok = [], left = [];
+  const legal = t => D.isLegal(String(t || '')) !== null;
+  for (const s of suggestions || []) {
+    if (!s || typeof s.id !== 'string') continue;
+    const t = `${s.title || ''} ${s.detail || ''}`;
+    if (s.legal || legal(t)) left.push({ t: 's', id: s.id, reason: 'legal' });
+    else if (s.money || D.isMoney(t)) left.push({ t: 's', id: s.id, reason: 'money' });
+    else if (WAITS_OWNER.test(t)) left.push({ t: 's', id: s.id, reason: 'waits for you' });
+    else if (OWNER_CALL.test(t)) left.push({ t: 's', id: s.id, reason: "owner's call" });
+    else ok.push({ t: 's', id: s.id, obj: s });
+  }
+  for (const r of removals || []) {
+    if (!r || r.done || typeof r.task_id !== 'string' || !r.task_id) continue;
+    ok.push({ t: 'r', id: r.task_id, obj: r });
+  }
+  for (const q of questions || []) {
+    if (!q || q.n == null) continue;
+    const t = `${q.text || ''} ${q.rec || ''}`, id = String(q.n);
+    if (legal(t)) left.push({ t: 'q', id, reason: 'legal' });
+    else if (q.money || D.isMoney(t)) left.push({ t: 'q', id, reason: 'money' });
+    else if (WAITS_OWNER.test(t)) left.push({ t: 'q', id, reason: 'waits for you' });
+    else if (OWNER_CALL.test(t)) left.push({ t: 'q', id, reason: "owner's call" });
+    else if (!q.rec) left.push({ t: 'q', id, reason: 'no recommended answer' });
+    else ok.push({ t: 'q', id, obj: q });
+  }
+  return { ok, left };
+}
+// "2 money, 1 legal": the reasons, counted, in a fixed order
+function leftReasons(left) {
+  const n = new Map();
+  for (const x of left || []) n.set(x.reason, (n.get(x.reason) || 0) + 1);
+  return Array.from(n).map(([r, c]) => `${c} ${r}`).join(', ');
+}
+function goAheadButton(m) {
+  const q = m.questions || {}, s = m.suggestions || {};
+  const { ok } = goAheadSplit({ questions: q.items || [], suggestions: s.items || [], removals: Array.isArray(m.removals) ? m.removals : [] });
+  // P2-295 (C-S1): the cards this button counts, with the hash of each as drawn. The page sends this list back with the press, and
+  // the Mac approves only these, and only while each is unchanged; a card that arrived since is left as "new since you looked".
+  const hash = x => (typeof D.cardHash === 'function' ? D.cardHash(x.t, x.obj) : '') || (x.obj && typeof x.obj.h === 'string' ? x.obj.h : '');
+  const items = esc(JSON.stringify(ok.map(x => ({ t: x.t, id: x.id, h: hash(x) }))));
+  return ok.length >= 2 ? `<p class="go-ahead-all" data-items="${items}"><button type="button" class="btn btn-small" data-cmd="approveAll" aria-describedby="feedback-waiting">Go-ahead to all (${ok.length})</button></p>` : '';
+}
+
 function renderWaiting(m) {
   const q = m.questions || { items: [], hidden: 0 }, s = m.suggestions || { items: [] }, now = m.now;
   const qs = q.items || [], ss = s.items || [], rs = Array.isArray(m.removals) ? m.removals : [];
@@ -537,7 +632,7 @@ function renderWaiting(m) {
   const list = (key, word, rows, row) => `<h3>${word} <span class="num count-n">${rows.length}</span></h3><ul class="rows waiting" data-list="${key}">`
     + rows.map((x, i) => row(x, i >= SHOWN)).join('') + `</ul>`
     + (rows.length > SHOWN ? `<button type="button" class="btn btn-secondary btn-small" data-cmd="showAll" data-list="${key}" aria-expanded="false">Show all ${rows.length}</button>` : '');
-  return (qs.length ? list('q', 'Questions', qs, questionRow) : '') + hiddenNote
+  return goAheadButton(m) + (qs.length ? list('q', 'Questions', qs, questionRow) : '') + hiddenNote
     + (ss.length ? list('s', 'Suggestions', ss, (x, extra) => suggestionRow(x, extra, now, isLocal(m))) : '') + removalList;
 }
 
@@ -553,6 +648,32 @@ const TASK_WORDS = {
   'no-change': 'No change made', merged: 'Merged', discarded: 'Set aside', conflict: 'Merge conflict: nothing merged', unknown: 'Unknown'
 };
 const TASK_SHAPE = { queued: 'unknown', taken: 'running', verified: 'done', merged: 'done', failed: 'stopped', 'out-of-scope': 'stopped', conflict: 'stopped', 'no-change': 'unknown', discarded: 'unknown', unknown: 'unknown' };
+// P2-295: the row words that say who merged a task, what it waits for and how many checks failed.
+// reviewHours: config merge_policy.review_fallback_hours (24 when not set).
+function taskBadge(x, now, reviewHours) {
+  const h = reviewHours > 0 ? reviewHours : 24;
+  if (x.undoneAt) return 'Undone';
+  if (x.status === 'merged') {
+    const at = x.mergedAt ? ` ${when(x.mergedAt, now)}` : '';
+    if (x.mergedBy === 'auto') return `Merged by Watchkeeper${at}`;
+    if (x.mergedBy === 'review-fallback') return `Merged by Watchkeeper (no review within ${h} h)${at}`;
+    if (x.mergedBy === 'found') return 'Already in your branch';
+    return TASK_WORDS.merged;
+  }
+  if (x.status === 'verified') {
+    if (x.reviewAt) {
+      const left = x.reviewAt - now;
+      if (left <= 0) return 'Watchkeeper merges it at its next check.';
+      return `Claude reviews it. Watchkeeper merges it by itself in ${span(now - left, now)}.`;
+    }
+    if (x.mergeWait) return `Verified, not merged yet: ${x.mergeWait.replace(/[.\s]+$/, '')}. Watchkeeper tries again by itself.`;
+  }
+  if (x.status === 'taken' && x.doneTries > 0) return `Check failed, try ${Math.min(x.doneTries, 3)} of 3.`;
+  return x.status === 'verified' && x.hasTest === false ? 'Checked: files only, no test set' : TASK_WORDS[x.status] || 'Unknown';
+}
+const UNDOABLE = x => x.status === 'merged' && !x.undoneAt && (x.mergedBy === 'auto' || x.mergedBy === 'review-fallback');
+// Undo makes a new commit in the base branch, so it takes two presses (the page script arms the key 'u' + id for 8 seconds)
+const UNDO_NOTE = 'This takes the merged change back out of the branch. Press Undo again to confirm.';
 const DIFF_STATES = ['verified', 'failed', 'out-of-scope', 'conflict'];
 
 function renderGemini(m) {
@@ -563,10 +684,12 @@ function renderGemini(m) {
     html += `<ul class="rows tasks">` + t.items.map(x => {
       const meta = [x.kind ? KIND_WORDS[x.kind] : '', x.model ? `suggested ${x.model}` : '', x.modelUsed ? `used ${x.modelUsed}` : '', ago(x.takenAt && x.status === 'taken' ? x.takenAt : x.at, now)].filter(Boolean).join(' · ');
       return `<li><span class="row-main task-title">${esc(x.title)}</span>`
-        + `<span class="row-meta">${SHAPES[TASK_SHAPE[x.status] || 'unknown']}<span class="badge">${esc(x.status === 'verified' && x.hasTest === false ? 'Checked: files only, no test set' : TASK_WORDS[x.status] || 'Unknown')}</span>${x.held ? ' <span class="bridge-chip tone-amber held-chip" title="On hold: the checker never requeues it. wk-task release lifts it.">held</span>' : ''} ${esc(meta)}</span>`
+        + `<span class="row-meta">${SHAPES[TASK_SHAPE[x.status] || 'unknown']}<span class="badge">${esc(taskBadge(x, now, m.geminiConfig && m.geminiConfig.review_fallback_hours))}</span>${x.held ? ' <span class="bridge-chip tone-amber held-chip" title="On hold: the checker never requeues it. wk-task release lifts it.">held</span>' : ''} ${esc(meta)}</span>`
         + (x.note ? `<span class="row-meta clamp">${esc(x.note)}</span>` : '')
         + (x.status === 'queued' && isLocal(m) ? `<span class="row-action"><button type="button" class="btn btn-small" data-cmd="chatTakeTask" data-task-id="${esc(x.id)}">Take in Watchkeeper →</button></span>` : '')
+        + (UNDOABLE(x) && isLocal(m) ? `<span class="row-action"><button type="button" class="btn btn-secondary btn-small" data-cmd="undoTask" data-id="${esc(x.id)}">Undo</button></span>` : '')
         + (DIFF_STATES.includes(x.status) && x.hasDiff && isLocal(m) ? `<span class="row-action"><button type="button" class="btn btn-secondary btn-small" data-cmd="openTaskDiff" data-id="${esc(x.id)}">Show the change</button></span>` : '')
+        + (UNDOABLE(x) && isLocal(m) ? `<p class="confirm-note" data-confirm="u${esc(x.id)}" hidden>${esc(UNDO_NOTE)}</p>` : '')
         + `</li>`;
     }).join('') + `</ul>`;
     if (t.total > t.items.length) html += `<p class="hint">${esc(plural(t.total - t.items.length, 'older task'))} in <code>${esc(tilde((m.paths && m.paths.dataDir) || '~/.wk', home))}/tasks</code>.</p>`;
@@ -744,6 +867,8 @@ function renderPhone(m) {
   html += `<h3>Trusted phone keys</h3>` + (trusted.length ? `<ul class="rows phone-keys">` + trusted.map(k => `<li><span class="row-main">${esc(k.label)} <span class="num">${esc(short(k.id))}</span></span>`
     + `<span class="row-meta">${esc(k.added_at ? `trusted ${when(k.added_at, now)}` : 'trusted')}</span></li>`).join('') + `</ul>`
     : `<p class="hint">None yet.${noServer ? '' : local ? ' Set up the phone on your server first, then press Trust here.' : ''}</p>`);
+  // C-S4: phone reminders keep failing: once, under the content, with the command that tests them
+  if (typeof ph.failing === 'string' && ph.failing) html += `<p class="hint phone-push-failing" role="status">${esc(ph.failing)}</p>`;
   return html;
 }
 
@@ -781,9 +906,9 @@ function renderOrchestrator(m) {
   const exhausted = Boolean(c.claudeExhausted);
   const shape = exhausted ? SHAPES.running : SHAPES.done;
   const headline = exhausted
-    ? 'Claude Code limits reached on Watchkeeper\'s meter. Gemini runs here only with a Gemini API key added in Settings; otherwise the work is queued for Antigravity (wk-task), which takes it when you run /wk-take-task there.'
-    : 'Claude Code has room on Watchkeeper\'s meter. Auto picks Claude or Gemini by quota and task size. Gemini runs here only with a Gemini API key added in Settings; otherwise the work is queued for Antigravity. Watchkeeper never runs Antigravity\'s agent or the Gemini CLI.';
-  const paceLine = p.state === 'ok' && p.pace ? `Weekly Claude plan used: ${pct(p.pace.used)} (${paceSentence(p.pace, m.now)})` : 'Claude usage meter: waiting for reading.';
+    ? 'Claude Code limits reached, by Watchkeeper\'s last usage reading. Gemini runs here only with a Gemini API key added in Settings; otherwise the work is queued for Antigravity (wk-task), which takes it when you run /wk-take-task there.'
+    : 'Claude Code has room, by Watchkeeper\'s last usage reading. Auto picks Claude or Gemini by quota and task size. Gemini runs here only with a Gemini API key added in Settings; otherwise the work is queued for Antigravity. Watchkeeper never runs Antigravity\'s agent or the Gemini CLI.';
+  const paceLine = p.state === 'ok' && p.pace ? `Weekly Claude plan used: ${pct(p.pace.used)} (${paceSentence(p.pace, m.now)})` : 'Claude plan usage: no reading yet.';
   return `<p class="control-state">${shape}<span class="orch-headline">${esc(headline)}</span></p>`
     + `<p class="hint">${esc(paceLine)}</p>`;
 }
@@ -1500,4 +1625,4 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
 </html>`;
 }
 
-module.exports = { renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };
+module.exports = { goAheadSplit, leftReasons, WAITS_OWNER, OWNER_CALL, renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };

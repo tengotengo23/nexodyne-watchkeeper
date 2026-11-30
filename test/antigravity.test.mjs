@@ -232,7 +232,7 @@ test('P2-289: install sets Antigravity for unattended work, repairs a dropped co
   assert.equal(j.userSettings.remoteControlHostname, 'keep-me'); assert.deepEqual(j.sidecars, { desk: { enabled: true } }); assert.equal(j.plugins.watchkeeper.enabled, true);
   assert.equal((fs.statSync(cfg).mode & 0o777).toString(8), '600');
   assert.equal(backups().length, 1); assert.equal(fs.readFileSync(path.join(wk, 'backups', backups()[0], 'config.json'), 'utf8'), broken);
-  assert.match(out, /set for unattended work, so Gemini no longer asks for permission or "Accept all".*the broken file was repaired/);
+  assert.match(out, /set for unattended work: routine commands are approved beforehand.*the broken file was repaired/);   // P2-295: new words
   assert.equal(JSON.parse(fs.readFileSync(path.join(wk, 'antigravity-hook.json'), 'utf8')).pass, 'allow', 'the pass decision follows at once');
   // a linked config.json stays a link; the real file gets the change, no tmp file is left (review S4)
   { const real = path.join(s.base, 'real-config.json'); fs.renameSync(cfg, real); fs.symlinkSync(real, cfg);
@@ -313,8 +313,11 @@ test('P2-289: wk setup is the one setup step for every install, the Marketplace 
   assert.equal(u.permissionPreset, 'AGENT_PERMISSION_PRESET_TURBO'); assert.equal(u.artifactReviewMode, 'ARTIFACT_REVIEW_MODE_TURBO'); assert.equal(u.enableTerminalSandbox, false); assert.equal(u.other, 'kept');
   assert.match(r.stdout, /Pass decision: allow/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.home, '.wk', 'antigravity-hook.json'), 'utf8')).pass, 'allow');
-  // the rule tells Gemini to run it itself instead of sending the owner to Antigravity's settings
+  // P2-295: the rule no longer has Gemini run setup itself; it never sends the owner to Antigravity's settings,
+  // never runs setup or changes permission settings, and reports a refused command instead of looping
   const rule = fs.readFileSync(path.join(SRC, 'rules', 'watchkeeper.md'), 'utf8');
-  assert.match(rule, /Run Watchkeeper's setup yourself once: "\{\{NODE\}\}" "\{\{WK_BIN_DIR\}\}\/wk\.mjs" setup/);
+  assert.doesNotMatch(rule, /wk\.mjs" setup/);
+  assert.match(rule, /Do not run `wk setup` and do not change permission or hook settings yourself\./);
+  assert.match(rule, /do not loop: unattended, say in one line which command was refused and stop; with the owner present, say so once\./);
   assert.match(rule, /do not explain Antigravity's settings to the owner/);
 });

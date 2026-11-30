@@ -15,11 +15,21 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CFG = JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8'));
 const NEW_RULE = "One task at a time; in an automation run, after done, take the next task while the run's budget lasts (the take command says when to stop).";
 
-function sandbox() {
+// P2-295: the daily cap is off by default; a test that needs one gets its own plugin root (every entry linked, only
+// config/gemini.json is a changed copy)
+function pluginRoot(base, over) {
+  const pr = path.join(base, 'plugin'); fs.mkdirSync(path.join(pr, 'config'), { recursive: true });
+  for (const e of fs.readdirSync(root)) if (e !== 'config') fs.symlinkSync(path.join(root, e), path.join(pr, e));
+  for (const e of fs.readdirSync(path.join(root, 'config'))) if (e !== 'gemini.json') fs.symlinkSync(path.join(root, 'config', e), path.join(pr, 'config', e));
+  fs.writeFileSync(path.join(pr, 'config', 'gemini.json'), JSON.stringify({ ...CFG, ...over }));
+  return pr;
+}
+function sandbox(config) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wk-p2-282-')));
   const s = { base, home: path.join(base, 'home'), wk: path.join(base, 'home', '.wk') };
   fs.mkdirSync(s.wk, { recursive: true });
-  s.env = () => ({ PATH: process.env.PATH, HOME: s.home, WK_HOME: s.wk, TMPDIR: os.tmpdir(),
+  const pr = config ? pluginRoot(base, config) : null;
+  s.env = () => ({ PATH: process.env.PATH, HOME: s.home, WK_HOME: s.wk, TMPDIR: os.tmpdir(), ...(pr ? { CLAUDE_PLUGIN_ROOT: pr } : {}),
     GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' });
   s.run = args => spawnSync(process.execPath, [path.join(root, 'bin', 'wk-task.mjs'), ...args], { env: s.env(), encoding: 'utf8', timeout: 60000 });
   s.repo = name => {
@@ -31,6 +41,8 @@ function sandbox() {
   s.add = (repo, title, extra = []) => { const r = s.run(['add', '--repo', repo, '--title', title, '--text', 'do it', ...extra]); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   s.runFile = id => path.join(s.wk, 'runs', `${id}.json`);
   s.meta = id => JSON.parse(fs.readFileSync(path.join(s.wk, 'tasks', id, 'meta.json'), 'utf8'));
+  // P2-295: a run takes its next task only after done; done with nothing changed closes a task as no-change
+  s.finish = id => { const r = s.run(['done', id]); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(s.meta(id).status, 'no-change'); };
   return s;
 }
 const runIdOf = out => { const m = /Run (r-\d{8}-\d{4}-[0-9a-f]{4}):/.exec(out); assert.ok(m, out); return m[1]; };
@@ -78,6 +90,7 @@ test('take --run new writes the run file (0600, folder 0700), prints the Run lin
   assert.equal(fs.statSync(path.join(s.wk, 'runs')).mode & 0o777, 0o700);
   const run = JSON.parse(fs.readFileSync(s.runFile(id), 'utf8'));
   assert.deepEqual(run.task_ids, [a1]); assert.equal(run.repo_last, A); assert.equal(run.budget_min, 60); assert.equal(run.max_tasks, 6);
+  s.finish(a1);
   const r2 = s.run(['take', '--run', id, '--json']);
   assert.equal(r2.status, 0, r2.stderr);
   const m2 = JSON.parse(r2.stdout);
@@ -91,6 +104,7 @@ test('a used budget and the task limit both exit 6 with one stop line on stdout;
   s.add(A, 'one'); s.add(A, 'two'); s.add(A, 'three');
   const id = runIdOf(s.run(['take', '--run', 'new']).stdout);
   const f = s.runFile(id); const run = JSON.parse(fs.readFileSync(f, 'utf8'));
+  s.finish(run.task_ids[0]);
   fs.writeFileSync(f, JSON.stringify({ ...run, started_at: new Date(Date.now() - 61 * 60000).toISOString() }));
   const r = s.run(['take', '--run', id]);
   assert.equal(r.status, 6, r.stdout + r.stderr);
@@ -112,13 +126,13 @@ test('a used budget and the task limit both exit 6 with one stop line on stdout;
 });
 
 test('the daily cap comes before the run gate, the Stop switch before both; nothing waiting exits 5', () => {
-  const s = sandbox(); const A = s.repo('A');
+  const s = sandbox({ max_tasks_per_day: 12 }); const A = s.repo('A');
   s.add(A, 'one'); s.add(A, 'two');
   const id = runIdOf(s.run(['take', '--run', 'new']).stdout);
   const f = s.runFile(id); const run = JSON.parse(fs.readFileSync(f, 'utf8'));
   fs.writeFileSync(f, JSON.stringify({ ...run, started_at: new Date(Date.now() - 5 * 3600000).toISOString() }));
   // fill today's cap with finished tasks
-  for (let i = 0; i < CFG.max_tasks_per_day; i++) {
+  for (let i = 0; i < 12; i++) {
     const tid = `20261125-0000${String(i).padStart(2, '0')}-cap-${i}`; const d = path.join(s.wk, 'tasks', tid); fs.mkdirSync(d, { recursive: true });
     fs.writeFileSync(path.join(d, 'meta.json'), JSON.stringify({ id: tid, status: 'merged', title: 'cap', repo: A, from: 'claude', kind: 'quick', taken_at: new Date().toISOString() }));
   }

@@ -1,0 +1,9 @@
+{
+  "name": "watchkeeper-usage",
+  "version": "0.1.0",
+  "description": "Keeps Watchkeeper's usage reading equal to the limits Claude itself reports. Nothing is fetched and no tokens are spent.",
+  "author": {
+    "name": "Nexodyne"
+  },
+  "license": "MIT"
+}

@@ -40,7 +40,7 @@ test('pace adapter: exit 3 (no meter) and hold with numbers', async () => {
   assert.equal(hold.state, 'ok');
   assert.equal(hold.pace.decision, 'hold');
   const html = R.renderPace({ pace: none, now: NOW, paths: { home: '/h' } });
-  assert.match(html, /No meter reading yet/);
+  assert.match(html, /No usage reading yet/);
 });
 
 test('pace adapter: no plugin, and a crashing script', async () => {
@@ -244,11 +244,11 @@ test('kill switch: a policy path outside the home folder is refused; an existing
 test('review fixes: five-hour words from the reading, stopped wording, lock dates', () => {
   const ok = pace => ({ pace: { state: 'ok', pace }, now: NOW, paths: { home: '/h' }, kill: { on: false } });
   const hold = R.status(ok({ decision: 'hold', reason: 'five_hour', fiveHour: 0.92, used: 0.4, elapsed: 0.4 }));
-  assert.equal(hold.note, 'Pace says hold: the five-hour window is 92% used.');
+  assert.equal(hold.note, "Only Watchkeeper's own wake-ups wait: the five-hour window is 92% used. Tasks are not held.");
   assert.ok(!/three quarters/.test(hold.note));
-  assert.equal(R.status(ok({ decision: 'slow', reason: 'five_hour', fiveHour: 0.78 })).note, 'Pace says slow down: the five-hour window is 78% used.');
-  assert.equal(R.status(ok({ decision: 'hold', reason: 'five_hour' })).note, 'Pace says hold: the five-hour window is nearly used up.');
-  assert.equal(R.status(ok({ decision: 'hold', reason: 'ceiling' })).note, 'Pace says hold: the hold line is reached.');
+  assert.equal(R.status(ok({ decision: 'slow', reason: 'five_hour', fiveHour: 0.78 })).note, "Only Watchkeeper's own wake-ups run less often: the five-hour window is 78% used. Tasks are not held.");
+  assert.equal(R.status(ok({ decision: 'hold', reason: 'five_hour' })).note, "Only Watchkeeper's own wake-ups wait: the five-hour window is nearly used up. Tasks are not held.");
+  assert.equal(R.status(ok({ decision: 'hold', reason: 'ceiling' })).note, "Only Watchkeeper's own wake-ups wait: the hold line is reached. Tasks are not held.");
   const none = { state: 'no-meter', detail: 'no meter reading' };
   assert.match(R.renderPace({ pace: none, now: NOW, paths: { home: '/h' }, kill: { on: false } }), /The next wake-up reads/);
   const stoppedNone = R.renderPace({ pace: none, now: NOW, paths: { home: '/h' }, kill: { on: true } });
@@ -257,6 +257,38 @@ test('review fixes: five-hour words from the reading, stopped wording, lock date
   const old = { state: 'ok', pace: { decision: 'run', used: 0.3, elapsed: 0.3, meterAgeMin: 600 } };
   assert.match(R.renderPace({ pace: old, now: NOW, paths: { home: '/h' }, kill: { on: false } }), /10 hours old; the next wake-up reads a new one\./);
   assert.match(R.renderPace({ pace: old, now: NOW, paths: { home: '/h' }, kill: { on: true } }), /10 hours old; wake-ups are stopped now/);
+  // P2-295: the owner did not know what "Holding" or a "meter" was, and saw an old figure drawn as today's. The words say what waits
+  // and why; a figure older than six hours says its age; a detail written before 3.10 is shown in today's words.
+  assert.match(R.renderPace({ pace: old, now: NOW, paths: { home: '/h' }, kill: { on: false } }), /of this week's plan used, as read 10 hours ago<\/span>/);
+  const freshCard = R.renderPace({ pace: { state: 'ok', pace: { decision: 'run', used: 0.3, elapsed: 0.3, meterAgeMin: 30 } }, now: NOW, paths: { home: '/h' }, kill: { on: false } });
+  assert.match(freshCard, /of this week's plan used<\/span>/); assert.match(freshCard, /Usage read 30 min ago\./);
+  assert.equal(hold.word, 'Wake-ups wait');
+  assert.equal(R.status(ok({ decision: 'slow', reason: 'ahead' })).word, 'Wake-ups slowed');
+  assert.deepEqual(R.status({ pace: none }), { key: 'holding', word: 'Wake-ups wait', note: 'Watchkeeper has no reading of your Claude plan usage yet, so only its own wake-ups wait. Tasks are not held.' });
+  assert.deepEqual(R.status({ pace: { state: 'no-meter', detail: 'no usage reading yet' } }), R.status({ pace: none }), 'the old and the new plain detail read the same');
+  const stale = { state: 'no-meter', detail: 'the meter reading is 150 h old (limit 12 h)' };
+  assert.equal(R.status({ pace: stale }).note, "Watchkeeper's reading of your Claude plan usage is out of date, so only its own wake-ups wait. Tasks are not held.");
+  const staleCard = R.renderPace({ pace: stale, now: NOW, paths: { home: '/h' }, kill: { on: false } });
+  assert.match(staleCard, /The usage reading is out of date\./);
+  assert.match(staleCard, /Why: the usage reading is 150 h old \(limit 12 h\)\./);
+  // a reading with no weekly value is not called old: it says what is missing (the older plugin's words and today's)
+  for (const detail of ['the meter has no weekly value', 'the usage reading has no weekly value']) {
+    const noWeek = { state: 'no-meter', detail };
+    assert.equal(R.status({ pace: noWeek }).note, "Watchkeeper's reading of your Claude plan usage has no weekly figure, so only its own wake-ups wait. Tasks are not held.");
+    const card = R.renderPace({ pace: noWeek, now: NOW, paths: { home: '/h' }, kill: { on: false } });
+    assert.match(card, /<p class="empty">The usage reading has no weekly figure\.<\/p>/);
+    assert.match(card, /Why: the usage reading has no weekly value\./);
+    assert.doesNotMatch(card, /\bmeter\b|out of date/);
+  }
+  for (const detail of ['the meter belongs to a week that has ended', 'the usage reading is from a week that has ended']) {
+    const card = R.renderPace({ pace: { state: 'no-meter', detail }, now: NOW, paths: { home: '/h' }, kill: { on: false } });
+    assert.match(card, /<p class="empty">The usage reading is out of date\.<\/p>/);
+    assert.doesNotMatch(card, /\bmeter\b/);
+  }
+  const seen = [staleCard, stoppedNone, freshCard, R.renderPace({ pace: none, now: NOW, paths: { home: '/h' }, kill: { on: false } }),
+    R.renderOrchestrator({ carbon: { claudeExhausted: true }, pace: none }), R.renderOrchestrator({ carbon: {}, pace: none }),
+    ...[hold, R.status({ pace: none }), R.status({ pace: stale }), R.status(ok({ decision: 'slow', reason: 'ahead' }))].map(s => `${s.word} ${s.note}`)];
+  for (const html of seen) assert.doesNotMatch(html, /\bmeter\b|Holding/i, 'no "meter" and no "Holding" in what the owner reads');
   const today = new Date(NOW), y = new Date(NOW - 2 * 86400000);
   const local = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} 09:05`;
   assert.equal(R.lockSince(local(today), NOW), 'today 09:05');

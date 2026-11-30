@@ -8,6 +8,7 @@
 //   wk-remote enable · disable      -> phone control on or off (on is never possible from the phone)
 //   wk-remote login panel|passkey   -> the panel's own sign-in is the only one (no Face ID), or Face ID on every command (default); only here
 //   wk-remote status [--json] · install · uninstall      -> the launchd agent org.nexodyne.wk-remote
+//   wk-remote push-test             -> one test reminder to every phone; says how many it reached (exit 1 when none)
 // Exit: 0 done, 1 refused or failed, 2 bad input. Files: ~/.wk/remote*.json(l) (or $WK_HOME). docs/REMOTE.md has the whole story.
 // Every command from the phone: signature and allowlist checked (remote-lib), then the same code as the Antigravity panel runs it
 // (panel/src/actions.js, wk-job). Everything pushed goes through the secret scan, with the home folder as "~".
@@ -20,13 +21,18 @@ import { createRequire } from 'node:module';
 import { wkHome, FILES, readRemote, writeRemote, readKeys, writeKeys, readPending, writePending, logLine, Seen, checkEnvelope,
   CRED_ID, JOB_ID, p256Key, scrub, cleanCut, readJsonFile, writePrivate, INTERRUPTED, questionHash, serverProblem, serverPatch, SET_COMMAND, COMMAND_RE } from './remote-lib.mjs';
 import { sshArgv, openLink, keepLinked } from './bridge-link.mjs';
+import { addSubscription, removeSubscription, pushSummary, sendAll, vapidKeys, readPush, failingLine } from './push-lib.mjs';
+import { decide as remindDecide, needsFromModel, unsentState } from './remind-lib.mjs';
 import { freeMb } from './wk-job.mjs';
 
 const SELF = new URL(import.meta.url).pathname;
+// C-S4: the full command the failing line names (sends one test reminder to every phone and says how it went)
+export const PUSH_TEST_CMD = `node "${SELF}" push-test`;
 const ROOT = path.resolve(path.dirname(SELF), '..');
 const require = createRequire(import.meta.url);
 const D = require(path.join(ROOT, 'panel', 'src', 'data.js'));
 const A = require(path.join(ROOT, 'panel', 'src', 'actions.js'));
+const WD = require(path.join(ROOT, 'panel', 'src', 'watchdog-bridge.js'));
 export const LABEL = 'org.nexodyne.wk-remote';
 export const MAX_MODEL = 1.5 * 1024 * 1024;
 const RATE = { minute: 30, day: 300 };
@@ -54,7 +60,10 @@ export function orchestrationDir(remote) {
 export const MAC_LABEL = 'this Mac';
 export const QUESTION_CHANGED = 'That question has changed. Open it again.';
 // The question's text as the push sends it (the same scrub), hashed: the push and the check before acting both use this.
-export const pushedQuestionHash = (text, home) => questionHash(scrub(String(text ?? ''), { home }));
+export const pushedQuestionHash = (text, home, rec) => questionHash(scrub(String(text ?? ''), { home }), typeof rec === 'string' && rec ? scrub(rec, { home }) : '');
+// P2-295: a suggestion's hash over its title and detail as pushed (both already scrubbed in the model)
+export const suggestionHash = (title, detail) => questionHash(String(title ?? '') + '\n' + String(detail || ''));
+export const pushedSuggestionHash = (s, home) => suggestionHash(scrub(String(s && s.title || ''), { home }), scrub(String(s && s.detail || ''), { home }));
 export const panelPaths = remote => ({ pluginPath: ROOT, dataDir: wkHome(), claudeDir: path.join(home(), '.claude'), orchestrationDir: orchestrationDir(remote), home: home() });
 const taskRepo = remote => (remote.task_repo ? path.resolve(expand(remote.task_repo)) : orchestrationDir(remote) ? path.dirname(orchestrationDir(remote)) : '');
 export const OLD_LABEL = 'org.nexodyne.wk-bridge';   // P2-277: the phone link's label until 3.3.0 (wk-bridge is now the task Bridge)
@@ -107,7 +116,13 @@ export async function buildModel(remote, now = Date.now(), { freeMbFn = freeMb }
   const clean = scrub(m, { home: p.home, counter });
   if (counter.hidden) logLine({ ev: 'model-hidden', count: counter.hidden });
   // each question carries the hash of its text exactly as pushed; an answer must send it back (args.q)
-  if (clean.questions && Array.isArray(clean.questions.items)) for (const q of clean.questions.items) if (isObj(q) && typeof q.text === 'string') q.h = questionHash(q.text);
+  if (clean.questions && Array.isArray(clean.questions.items)) for (const q of clean.questions.items) if (isObj(q) && typeof q.text === 'string') q.h = questionHash(q.text, typeof q.rec === 'string' ? q.rec : '');
+  // P2-295: each suggestion carries the hash of its title and detail as pushed; Go-ahead to all from the phone sends it back
+  if (clean.suggestions && Array.isArray(clean.suggestions.items)) for (const s of clean.suggestions.items) if (isObj(s) && typeof s.title === 'string') s.h = suggestionHash(s.title, s.detail);
+  // P2-295: phone reminders, on or off and how many phones (never an endpoint or a key); the public VAPID key the phone subscribes with.
+  // Added after the scrub: the public key is long random text the scrub would hide, and it is public by design.
+  // C-N3: only read here: the key is made by `wk-remote setup` and when the service starts, never by building a model.
+  if (isObj(clean.phone)) clean.phone.push = pushSummary();
   return fitModel(clean, MAX_MODEL, logLine);
 }
 
@@ -159,14 +174,17 @@ export function reject(id) {
 // ---------------------------------------------------------------- the protocol
 // P2-272: ~/.wk/KILL (or $WK_HOME/KILL, or the file gates.json names) halts every remote action except these
 export const STOP_SWITCH_ON = 'Stop switch is on; the Mac did nothing. Turn it off on the Mac or from the phone first.';
-const KILL_ALLOWED = new Set(['ping', 'stop-on', 'stop-off', 'job-stop']);
+// P2-295: the phone's reminder switch (push-on, push-off, push-test) also works while the Stop switch is on: it changes nothing in the
+// work, and the owner may want reminders most while everything is stopped. approve-all is NOT here: it acts on the work.
+const KILL_ALLOWED = new Set(['ping', 'stop-on', 'stop-off', 'job-stop', 'push-on', 'push-off', 'push-test']);
 export const stopSwitchOn = p => {
   try { if (fs.existsSync(path.join(wkHome(), 'KILL'))) return true; } catch { return true; }
   try { return fs.existsSync(D.killFilePath(p.pluginPath, p.home)); } catch { return false; }
 };
 export class Bridge {
-  constructor({ send, now = () => Date.now(), freeMbFn = freeMb } = {}) {
+  constructor({ send, now = () => Date.now(), freeMbFn = freeMb, pushRequest } = {}) {
     this.send = send; this.now = now; this.freeMbFn = freeMbFn;
+    this.pushRequest = pushRequest;   // P2-295: tests pass a fake; undefined uses push-lib's https request
     this.seen = new Seen();
     this.lastHash = null; this.lastPushAt = 0; this.pushing = false; this.dirty = false;
     this.keysHash = null; this.queue = Promise.resolve(); this.hits = [];
@@ -241,12 +259,30 @@ export class Bridge {
       case 'ping': return { ok: true, text: `pong ${MAC_LABEL} ${hhmm(new Date(this.now()))}` };
       case 'answer': {
         // bound to the question the phone showed: gone, or its text changed since (a late or reordered delivery), means no
-        const same = q => !!q && typeof a.q === 'string' && pushedQuestionHash(q.text, p.home) === a.q;
+        const same = q => !!q && typeof a.q === 'string' && pushedQuestionHash(q.text, p.home, q.rec) === a.q;
         if (!same(D.findOpenQuestion(p.orchestrationDir, String(a.n)))) return { ok: false, text: QUESTION_CHANGED };
         const base = { cmd: 'answerQuestion', n: String(a.n), confirmed: a.confirmed === true, expect: same, changedText: QUESTION_CHANGED };
         return A.question(p, a.use_recommended === true ? { ...base, useRecommended: true } : { ...base, useRecommended: false, text: a.text });
       }
       case 'later': return A.question(p, { cmd: 'laterQuestion', n: String(a.n) });
+      // P2-295: Go-ahead to all, from the phone: only the listed cards whose text still matches the hash the phone saw; never a removal
+      case 'approve-all': {
+        const same = (t, obj, h) => !!obj && typeof h === 'string'
+          && (t === 'q' ? pushedQuestionHash(obj.text, p.home, obj.rec) === h : t === 's' ? pushedSuggestionHash(obj, p.home) === h : false);
+        return A.approveAll(p, { only: a.items, same, now: this.now() });
+      }
+      case 'push-on': {
+        const r = addSubscription({ endpoint: a.endpoint, keys: { p256dh: a.p256dh, auth: a.auth } }, { now: this.now() });
+        logLine({ ev: 'push-on', ok: r.ok });
+        return r;
+      }
+      case 'push-off': { const r = removeSubscription(); logLine({ ev: 'push-off' }); return r; }
+      case 'push-test': {
+        const r = await sendAll({ title: 'Watchkeeper', body: 'Test reminder from your Mac.', tag: 'wk-test' }, { subject: remote.origin || undefined, request: this.pushRequest, now: this.now() });
+        logLine({ ev: 'push-test', sent: r.sent, failed: r.failed, removed: r.removed });
+        if (r.sent) return { ok: true, text: `Test reminder sent to ${r.sent} phone${r.sent === 1 ? '' : 's'}.` };
+        return { ok: false, text: r.failed || r.removed ? 'The test reminder did not arrive at the push service. Turn phone reminders off and on again on the phone.' : 'No phone has reminders on. Press "Turn on phone reminders" on the phone first.' };
+      }
       case 'suggestion': return A.suggestion(p, { id: a.id, choice: a.choice, confirmed: a.confirmed === true });
       case 'task': {
         const repo = taskRepo(remote);
@@ -272,6 +308,7 @@ export class Bridge {
     try {
       const remote = readRemote();
       const model = await buildModel(remote, now, { freeMbFn: this.freeMbFn });
+      await this.remind(model, now);
       const h = modelHash(model);
       if (!force && h === this.lastHash && now - this.lastPushAt < HEARTBEAT()) return false;
       if (this.send({ t: 'state', model }) === false) return false;
@@ -279,6 +316,32 @@ export class Bridge {
       setStatus({ last_push_at: now });
       return true;
     } catch (e) { logLine({ ev: 'push-error', why: cleanCut(e.message, 200) }); return false; } finally { this.pushing = false; }
+  }
+  // P2-295: phone reminders. Runs on every model build, also when nothing changed for the web page and while the Stop switch is
+  // on (a reminder changes nothing). Counts only; the text is scrubbed and cut to 160 characters. Never breaks pushState.
+  async remind(model, now) {
+    try {
+      const settings = readJsonFile(FILES.remote(), {}).reminders;
+      if (isObj(settings) && settings.on === false) return null;
+      if (!pushSummary().on) return null;
+      const file = path.join(wkHome(), 'remote-remind.json');
+      // C-S5: worktree removals waiting on the Mac are the owner's to decide too (they are not in the pushed model)
+      let removals = []; try { removals = WD.readPendingRemovals(wkHome(), now); } catch { removals = []; }
+      const prior = readJsonFile(file, null);
+      const out = remindDecide({ needs: needsFromModel(model, removals), state: prior, now, settings });
+      let keep = out.state;
+      if (out.send) {
+        const body = cleanCut(scrub(String(out.send.body || '')), 160);
+        const title = cleanCut(scrub(String(out.send.title || 'Watchkeeper')), 60);
+        const remote = readRemote();
+        const r = await sendAll({ title, body, tag: out.send.tag }, { subject: remote.origin || undefined, request: this.pushRequest, now });
+        logLine({ ev: 'remind', kind: out.send.kind, count: out.send.count, sent: r.sent, failed: r.failed, removed: r.removed });
+        // C-S3: reminded and counted only when a phone really got it; otherwise only a retry time is kept
+        if (!r.sent) keep = unsentState({ state: prior, out, now });
+      }
+      writePrivate(file, JSON.stringify(keep) + '\n');
+      return out;
+    } catch (e) { logLine({ ev: 'remind-error', why: cleanCut(e.message, 200) }); return null; }
   }
   // Job events: the new ones since the last push, batched (one message per job per second at most).
   pushJobs() {
@@ -326,6 +389,8 @@ export async function run({ once = false, transportCmd = null } = {}) {
   const quit = () => { stopping = true; if (link) link.close(); };
   process.on('SIGTERM', quit); process.on('SIGINT', quit);
   setStatus({ pid: process.pid, started_at: Date.now(), connected: false });
+  // C-N3: the push key pair is made here and in setup, never while building the model
+  try { vapidKeys(); } catch (e) { logLine({ ev: 'push-key-error', why: cleanCut(e.message, 120) }); }
   const connect = async () => {
     const remote = readRemote();
     let file, args;
@@ -388,6 +453,7 @@ export function setup(out) {
   if (k.status !== 0) out(`The server's host key is not in ~/.ssh/known_hosts yet. Connect once by hand (ssh ${remote.user}@${remote.host}) and check the fingerprint, or the link will refuse it.`);
   out(`The public line for the server (it is not a secret; add it to ~${remote.user}/.ssh/authorized_keys there):`);
   out(pubLine(remote.server_command, m[1]));
+  try { vapidKeys(); } catch (e) { out(`The phone reminder key was not made: ${cleanCut(e.message, 120)}. Run wk-remote setup again.`); }
   return 0;
 }
 
@@ -490,12 +556,19 @@ export function statusLines() {
     running: alive, connected: alive && s.connected === true, connected_at: s.connected_at || null, last_push_at: s.last_push_at || null, last_error: s.last_error || null };
   const noServer = serverProblem(r);
   o.server = !noServer;
+  const ps = pushSummary(), rs = readJsonFile(FILES.remote(), {}).reminders;
+  o.push = { on: ps.on && !(isObj(rs) && rs.on === false), phones: ps.phones };
   const lines = [
     `Server: ${noServer ? `not set (run wk-remote config --origin https://... --host ...)` : `${r.origin}, ssh ${r.user ? `${r.user}@` : ''}${r.host}${r.port === 22 ? '' : ` port ${r.port}`}`}.`,
     `Phone control: ${o.enabled ? 'on' : 'off'}. Login: ${o.login === 'panel' ? 'the panel\'s own sign-in (no Face ID)' : 'Face ID'}. Trusted phone keys: ${o.trusted}; waiting for Trust: ${o.pending}.`,
     `Key: ${o.key ? tilde(key) : 'none yet (run wk-remote setup)'}. Service: ${o.installed ? 'installed' : 'not installed (run wk-remote install)'}.`,
     `Link: ${o.connected ? `connected since ${when(o.connected_at)}` : o.running ? 'connecting' : 'not running'}${o.last_push_at ? `; last push ${when(o.last_push_at)}` : ''}${o.last_error && !o.connected ? `; last problem: ${o.last_error}` : ''}.`,
+    `Phone reminders: ${o.push.on ? 'on' : 'off'}; phones: ${o.push.phones}.`,
   ];
+  // C-S4: after repeated failed sends, one line that says since when, why, and the command that tests it
+  const failing = o.push.phones ? failingLine(readPush(), PUSH_TEST_CMD) : '';
+  o.push.failing = failing || null;
+  if (failing) lines.push(failing);
   return { o, lines };
 }
 
@@ -556,10 +629,18 @@ export async function main(argv, out = s => process.stdout.write(s + '\n')) {
       return 0;
     }
     case 'status': { done(); const s = statusLines(); if (json) out(JSON.stringify(s.o)); else s.lines.forEach(l => out(l)); return 0; }
+    case 'push-test': {
+      done();
+      const r = await sendAll({ title: 'Watchkeeper', body: 'Test reminder from your Mac.', tag: 'wk-test' }, { subject: readRemote().origin || undefined });
+      if (!r.sent && !r.failed && !r.removed) { out('No phone is set up for reminders. Switch them on in the phone page first.'); return 1; }
+      out(`Test reminder: reached ${r.sent} phone(s); failed ${r.failed}; removed ${r.removed} that no longer exist.`);
+      if (!r.sent) { out(`No phone took it: ${readPush().last_error || 'the push service did not take it'}. Check the network connection, then run this again.`); return 1; }
+      return 0;
+    }
     case 'install': done(); return install(out);
     case 'uninstall': done(); return uninstall(out);
     case 'print-argv': { done(); const r = needServer(); out(JSON.stringify([process.env.WK_SSH_BIN || 'ssh', ...sshArgv(r, path.resolve(expand(r.key)))])); return 0; }
-    default: bad('usage: wk-remote config|setup|run|trust|reject|keys|enable|disable|login|status|install|uninstall (see the top of bin/wk-remote.mjs)');
+    default: bad('usage: wk-remote config|setup|run|trust|reject|keys|enable|disable|login|status|push-test|install|uninstall (see the top of bin/wk-remote.mjs)');
   }
 }
 

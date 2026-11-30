@@ -681,11 +681,47 @@ def task_heartbeat_ms(home: Path, tid: str) -> int | None:
 # requeues the owner decides again (pending removal), as before.
 AUTO_REQUEUE_CAP = 3
 DIRTY_WAIT_FACTOR = 3
-# P2-276 review: an automatic requeue counts only quiet time the watcher itself saw. Passes more
-# than QUIET_PASS_GAP_MS apart (a sleeping Mac, a stopped watcher) reset the count, so wall-clock
-# idle alone never requeues a task. Clean tasks need 2 x the stale window, tasks with changes 3 x.
+# P2-276 review: an automatic requeue counts only quiet time the watcher itself saw. Clean tasks
+# need 2 x the stale window, tasks with changes 3 x.
+# P2-295: the observed quiet time adds up pass by pass. Each pass adds the time since the previous
+# pass when that gap is between 0 and the pass-gap limit; a longer gap (a sleeping Mac, a stopped
+# watcher) or a clock going back adds nothing and no longer resets the count, so wall-clock idle
+# alone still never requeues a task. A sign of life or a new attempt sets the count to zero. The
+# limit is DEFAULT_PASS_GAP_MS, or with the caller's cadence max(DEFAULT, 2 x cadence + 60 s),
+# capped at MAX_PASS_GAP_MS.
 CLEAN_WAIT_FACTOR = 2
-QUIET_PASS_GAP_MS = 120_000
+DEFAULT_PASS_GAP_MS = 10 * 60 * 1000
+MAX_PASS_GAP_MS = 2 * 60 * 60 * 1000
+QUIET_PASS_GAP_MS = DEFAULT_PASS_GAP_MS   # kept for callers that read the old name
+# P2-295: a taken task that never started (no heartbeat since the take, a clean worktree, no live
+# process) returns to the queue after this many minutes of observed quiet (env WK_NEVER_STARTED_MIN).
+# It does not count towards AUTO_REQUEUE_CAP; it has its own cap per task, then the normal rule applies.
+NEVER_STARTED_MIN = 20
+NEVER_STARTED_CAP = 5
+
+
+def _pass_gap_limit(pass_gap_ms: int | None = None, cadence_ms: int | None = None) -> int:
+    """The longest gap between two recover passes that still counts as observed quiet time."""
+    limit = DEFAULT_PASS_GAP_MS
+    try:
+        if pass_gap_ms and int(pass_gap_ms) > 0:
+            limit = max(limit, int(pass_gap_ms))
+        if cadence_ms and int(cadence_ms) > 0:
+            limit = max(limit, 2 * int(cadence_ms) + 60_000)
+    except (TypeError, ValueError):
+        limit = DEFAULT_PASS_GAP_MS
+    return min(limit, MAX_PASS_GAP_MS)
+
+
+def _never_started_ms() -> int:
+    raw = str(os.environ.get("WK_NEVER_STARTED_MIN") or "").strip()
+    minutes = NEVER_STARTED_MIN
+    if raw:
+        try:
+            minutes = max(1, int(float(raw)))
+        except ValueError:
+            minutes = NEVER_STARTED_MIN
+    return minutes * 60_000
 # P2-276 round 2: a failed automatic backup is tried again no sooner than this, and after this many
 # failures Watchkeeper stops trying and the owner decides (one notice). A good backup clears the count.
 BACKUP_RETRY_MS = 60 * 60 * 1000
@@ -781,13 +817,17 @@ def _task_quiet_file(home: Path) -> Path:
     return home / "watchdog" / "task-quiet.json"
 
 
-def _update_task_quiet(home: Path, items: list[dict[str, Any]], now: int) -> dict[str, int]:
-    """Track per task how long the watcher has seen it quiet (quiet_since, quiet_ms).
+def _update_task_quiet(home: Path, items: list[dict[str, Any]], now: int, gap_limit_ms: int | None = None) -> dict[str, int]:
+    """Track per task how long the watcher has seen it quiet (quiet_ms; P2-295 summing clock).
 
-    A pass more than QUIET_PASS_GAP_MS after the previous one (or the first pass, or a clock going
-    back) restarts every count at now: only quiet time seen pass by pass counts. A new attempt restarts
-    the count too. Returns {task_id: quiet_ms}.
+    Each pass adds the time since the previous pass when that gap is between 0 and gap_limit_ms
+    (default DEFAULT_PASS_GAP_MS). A longer gap or a clock going back adds nothing and keeps the
+    count. A sign of life since the previous pass (active owner, live pid, CPU, or a heartbeat,
+    worktree change or activity seen through idle_ms) restarts the count at the time since that
+    sign; so does a new attempt (at 0). A state file in an older shape is read as empty counts.
+    Returns {task_id: quiet_ms}.
     """
+    limit = int(gap_limit_ms) if gap_limit_ms and int(gap_limit_ms) > 0 else DEFAULT_PASS_GAP_MS
     raw = read_json_safe(_task_quiet_file(home), None)
     raw = raw if isinstance(raw, dict) else {}
     try:
@@ -796,7 +836,7 @@ def _update_task_quiet(home: Path, items: list[dict[str, Any]], now: int) -> dic
         last_pass = 0
     prev = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
     gap = now - last_pass if last_pass else None
-    continuous = gap is not None and 0 <= gap <= QUIET_PASS_GAP_MS
+    gap_ok = gap is not None and 0 <= gap <= limit
     tasks: dict[str, Any] = {}
     out: dict[str, int] = {}
     for it in items:
@@ -805,25 +845,55 @@ def _update_task_quiet(home: Path, items: list[dict[str, Any]], now: int) -> dic
         tid = str(it.get("id") or "")
         if not tid:
             continue
-        attempt = int(it.get("attempt") or 1)
-        if it.get("active_owner") or it.get("pid_alive") or float(it.get("cpu_pct") or 0.0) >= ACTIVE_CPU_THRESHOLD:
+        try:
+            attempt = int(it.get("attempt") or 1)
+        except (TypeError, ValueError):
+            attempt = 1
+        try:
+            cpu = float(it.get("cpu_pct") or 0.0)
+        except (TypeError, ValueError):
+            cpu = 0.0
+        if it.get("active_owner") or it.get("pid_alive") or cpu >= ACTIVE_CPU_THRESHOLD:
             sign = now
         else:
-            sign = now - int(it.get("idle_ms") or 0)
-        old = prev.get(tid) if isinstance(prev.get(tid), dict) else None
-        if continuous and old is not None and int(old.get("attempt") or 1) == attempt:
             try:
-                since = max(int(old.get("quiet_since") or now), sign)
+                sign = now - max(0, int(it.get("idle_ms") or 0))
             except (TypeError, ValueError):
-                since = now
+                sign = now
+        old = prev.get(tid) if isinstance(prev.get(tid), dict) else None
+        old_quiet: int | None = None
+        old_attempt: int | None = None
+        if old is not None:
+            try:
+                old_attempt = int(old.get("attempt") or 1)
+            except (TypeError, ValueError):
+                old_attempt = None
+            q = old.get("quiet_ms")
+            if isinstance(q, (int, float)) and not isinstance(q, bool) and q >= 0:
+                old_quiet = int(q)
+        if gap is None or old_quiet is None or old_attempt != attempt:
+            quiet = 0                                   # first pass, new task, new attempt, old shape
+        elif sign > last_pass:
+            quiet = max(0, now - sign) if gap_ok else 0  # a sign of life since the previous pass
         else:
-            since = now
-        since = min(since, now)
-        tasks[tid] = {"quiet_since": since, "attempt": attempt}
-        out[tid] = max(0, now - since)
+            quiet = old_quiet + gap if gap_ok else old_quiet
+        quiet = max(0, int(quiet))
+        tasks[tid] = {"quiet_ms": quiet, "attempt": attempt, "quiet_since": now - quiet}
+        out[tid] = quiet
     _ensure_private_dir(home / "watchdog")
-    atomic_write_json(_task_quiet_file(home), {"last_pass_ms": now, "tasks": tasks})
+    atomic_write_json(_task_quiet_file(home), {"last_pass_ms": now, "gap_limit_ms": limit, "tasks": tasks})
     return out
+
+
+def _prune_task_quiet(home: Path, keep_ids: set[str]) -> None:
+    """Drop quiet counts of tasks that are no longer taken (P2-295); keeps last_pass_ms."""
+    raw = read_json_safe(_task_quiet_file(home), None)
+    if not isinstance(raw, dict) or not isinstance(raw.get("tasks"), dict):
+        return
+    tasks = {k: v for k, v in raw["tasks"].items() if k in keep_ids}
+    if len(tasks) != len(raw["tasks"]):
+        raw["tasks"] = tasks
+        atomic_write_json(_task_quiet_file(home), raw)
 
 
 def _pid_cpu_pct(pid: int | None) -> float:
@@ -994,8 +1064,13 @@ def decide_pending_removal(
     wk_home: str | Path | None = None,
     now_ms: int | float | None = None,
     stale_ms: int | None = None,
+    idle_return: bool = False,
 ) -> dict[str, Any]:
     """Owner decision on a pending removal: approve-remove | later | keep.
+
+    P2-295: idle_return=True is the never-started path (Watchkeeper, not the owner). It also refuses
+    when the task has a heartbeat since its take or its worktree is dirty, and it raises the task's
+    idle_returns instead of requeue_count.
 
     approve-remove re-checks every sign of life and refuses ("still working") on any; otherwise it
     backs up (git diff HEAD patch + tar of untracked files) to WK_HOME/backups/worktrees/<id>-<stamp>/,
@@ -1092,6 +1167,17 @@ def decide_pending_removal(
             life = _alive_now()
             if life["alive"]:
                 return out(False, None, "Still working (" + ", ".join(life["signs"]) + "); nothing was removed.", signs=life["signs"])
+            if idle_return:
+                # P2-295 never started: re-check under the task lock that it truly never began.
+                if str(meta.get("status") or "") != "taken":
+                    return out(False, None, "The task is no longer taken; nothing was removed.", busy=True)
+                taken_ms = _parse_ts_ms(meta.get("taken_at")) or 0
+                hb = task_heartbeat_ms(home, tid)
+                act = _parse_ts_ms(meta.get("last_activity_at"))
+                if (hb is not None and hb >= taken_ms) or (act is not None and act >= taken_ms):
+                    return out(False, None, "It started (heartbeat since the take); nothing was removed.", signs=["heartbeat"])
+                if wt.is_dir() and not wt.is_symlink() and _scan_worktree_state(wt, str(meta.get("base") or "") or None).get("dirty"):
+                    return out(False, None, "Its worktree has changes; nothing was removed.", signs=["dirty"])
 
             if wt.is_dir() and not wt.is_symlink():
                 if not (wt / ".git").exists():
@@ -1181,6 +1267,8 @@ def decide_pending_removal(
             if meta:
                 meta["removing"] = True
                 meta["removal_backup_pending"] = str(backup_dir) if backup_dir else None
+                if idle_return:
+                    meta["removal_idle_return"] = True   # a resumed removal still counts as an idle return
                 atomic_write_json(mpath, meta)
             with file_lock(_pending_removals_lock(home)):
                 d3 = load_pending_removals(home)
@@ -1236,7 +1324,11 @@ def decide_pending_removal(
                 meta["removal_backup"] = str(backup_dir) if backup_dir else None
                 meta["stalled_suggestion_id"] = None
                 meta["last_activity_at"] = None
-                meta["requeue_count"] = int(meta.get("requeue_count") or 0) + 1
+                if idle_return or meta.get("removal_idle_return"):
+                    meta["idle_returns"] = int(meta.get("idle_returns") or 0) + 1   # P2-295: not an automatic requeue
+                    idle_return = True
+                else:
+                    meta["requeue_count"] = int(meta.get("requeue_count") or 0) + 1
                 # The next take works in a fresh folder (worktrees/<id>.a<n>); work from an earlier
                 # attempt can no longer be handed in as this one.
                 meta["attempt"] = int(meta.get("attempt") or 1) + 1
@@ -1244,6 +1336,7 @@ def decide_pending_removal(
                 requeued = True
             meta.pop("removing", None)
             meta.pop("removal_backup_pending", None)
+            meta.pop("removal_idle_return", None)
             atomic_write_json(mpath, meta)
 
         with file_lock(_pending_removals_lock(home)):
@@ -1646,6 +1739,110 @@ def _append_job_note(home: Path, job_id: str, meta: dict[str, Any], text: str, n
         os.close(fd)
 
 
+def _never_started_return(home: Path, it: dict[str, Any], quiet_ms: int, now: int) -> dict[str, Any] | None:
+    """P2-295: a taken task that never started (no heartbeat or activity since the take, a clean
+    worktree, nothing alive) goes back to the queue after _never_started_ms() of watched quiet,
+    without asking the owner. It does not count towards AUTO_REQUEUE_CAP; after NEVER_STARTED_CAP
+    such returns the normal rule applies. The owner's hold and any owner decision stop it.
+    Returns a recovered[] row when it acted, else None."""
+    tid = str(it.get("id") or "")
+    if not TASK_ID_RE.match(tid):
+        return None
+    if it.get("dirty") or it.get("pid_alive") or it.get("active_owner") or float(it.get("cpu_pct") or 0.0) >= ACTIVE_CPU_THRESHOLD:
+        return None
+    ns_ms = _never_started_ms()
+    if quiet_ms < ns_ms:
+        return None
+    tdir = home / "tasks" / tid
+    mpath = tdir / "meta.json"
+    meta0 = read_json_safe(mpath, None)
+    if not isinstance(meta0, dict) or str(meta0.get("status") or "") != "taken" or meta0.get("removing"):
+        return None
+    taken_ms = _parse_ts_ms(meta0.get("taken_at"))
+    if not taken_ms:
+        return None
+    hb = task_heartbeat_ms(home, tid)
+    act = _parse_ts_ms(meta0.get("last_activity_at"))
+    if (hb is not None and hb >= taken_ms) or (act is not None and act >= taken_ms):
+        return None
+    if int(meta0.get("idle_returns") or 0) >= NEVER_STARTED_CAP or int(meta0.get("requeue_count") or 0) >= AUTO_REQUEUE_CAP:
+        return None
+    if int(meta0.get("removal_backup_failures") or 0):
+        return None   # the backup rule (BACKUP_RETRY_MS, BACKUP_FAIL_CAP) handles it
+    pend0 = load_pending_removals(home)["items"].get(tid)
+    pend0 = pend0 if isinstance(pend0, dict) and not pend0.get("removed_at") else {}
+    if str(pend0.get("decision") or "") in ("kept", "later") or pend0.get("owner_decided"):
+        return None
+    if _task_held(tdir, now):
+        return None   # the hung loop reports the hold
+    title = str(meta0.get("title") or tid)[:120]
+    wt = _task_worktree(home, tid, meta0)
+    n_before = int(meta0.get("idle_returns") or 0)
+    backup = None
+    if wt.is_dir() and not wt.is_symlink():
+        created = not pend0
+        _record_pending_removal(home, it, now)   # no notice: this path never asks the owner
+        with file_lock(_pending_removals_lock(home)):
+            pdata = load_pending_removals(home)
+            pe = pdata["items"].get(tid)
+            if isinstance(pe, dict):
+                pe["auto"] = True
+                pe["never_started"] = True
+                _save_pending_removals(home, pdata)
+        res = decide_pending_removal(tid, "approve-remove", wk_home=home, now_ms=now, stale_ms=ns_ms, idle_return=True)
+        if not (res.get("ok") and res.get("requeued")):
+            if created and not res.get("ok"):
+                # Leave no silent entry behind: the normal rule records (and announces) it afresh.
+                with file_lock(_pending_removals_lock(home)):
+                    pdata = load_pending_removals(home)
+                    pe = pdata["items"].get(tid)
+                    if isinstance(pe, dict) and not pe.get("removed_at") and not pe.get("removing") and not pe.get("decision"):
+                        pdata["items"].pop(tid, None)
+                        _save_pending_removals(home, pdata)
+            return None
+        backup = res.get("backup")
+    else:
+        try:
+            with _task_lock(home, tid):
+                meta = read_json_safe(mpath, None)
+                if not isinstance(meta, dict) or str(meta.get("status") or "") != "taken":
+                    return None
+                hb = task_heartbeat_ms(home, tid)
+                act = _parse_ts_ms(meta.get("last_activity_at"))
+                if (hb is not None and hb >= taken_ms) or (act is not None and act >= taken_ms):
+                    return None
+                try:
+                    (tdir / "claim").unlink()
+                except OSError:
+                    pass
+                if wt.is_symlink():
+                    try:
+                        wt.unlink()
+                    except OSError:
+                        pass
+                for k in ("taken_at", "worktree", "base", "stalled_at", "stall_note", "stalled_suggestion_id", "last_activity_at", "claim_nonce"):
+                    meta[k] = None
+                meta["status"] = "queued"
+                meta["idle_returns"] = int(meta.get("idle_returns") or 0) + 1
+                meta["attempt"] = int(meta.get("attempt") or 1) + 1
+                meta["last_recovered_at"] = now
+                atomic_write_json(mpath, meta)
+        except TimeoutError:
+            return None
+    _bridge_crossing(home, tid, str(meta0.get("model_used") or "gemini"), "gemini", "requeued", title, now)
+    n = n_before + 1
+    info_id = _append_suggestion_line(
+        home,
+        title=f'Task "{title}" never started; back in the queue',
+        detail=(f"Task {tid} was taken but never started (no heartbeat, no changes, nothing running) for "
+                f"{round(quiet_ms / 60000.0, 1)} minutes, so Watchkeeper put it back in the queue "
+                f"(return {n} of {NEVER_STARTED_CAP}; not counted as an automatic requeue). Nothing to do."),
+        now_ms=now,
+    )
+    return {"surface": "task", "id": tid, "action": "never_started_requeued", "reason": "never_started",
+            "idle_returns": n, "backup": backup, "suggestion_id": info_id}
+
+
 def recover_hanging_tasks(
     wk_home: str | Path | None = None,
     *,
@@ -1659,9 +1856,14 @@ def recover_hanging_tasks(
     proc_stall_ms: int | None = None,
     surface: str | None = None,
     owner: bool = False,
+    pass_gap_ms: int | None = None,
+    cadence_ms: int | None = None,
     _locked: bool = False,
 ) -> dict[str, Any]:
     """Dynamically recover hanging Watchkeeper jobs, tasks, chat turns, and tracked processes safely.
+
+    P2-295: cadence_ms is how often the caller runs this pass (wk-watch: 300000); the quiet clock's
+    pass-gap limit is max(10 min, pass_gap_ms, 2 x cadence + 60 s), capped at 2 h.
 
     surface limits the pass to one kind ("task", "job", "chat_turn", "process"); wk-watch uses
     "task" so it never touches jobs or processes. owner=True is the owner's own path (wk heal):
@@ -1675,7 +1877,8 @@ def recover_hanging_tasks(
                 return recover_hanging_tasks(
                     home, now_ms=now_ms, dry_run=False, record_learning=record_learning, grace_ms=grace_ms,
                     job_stall_ms=job_stall_ms, task_stale_ms=task_stale_ms, chat_stall_ms=chat_stall_ms,
-                    proc_stall_ms=proc_stall_ms, surface=surface, owner=owner, _locked=True,
+                    proc_stall_ms=proc_stall_ms, surface=surface, owner=owner,
+                    pass_gap_ms=pass_gap_ms, cadence_ms=cadence_ms, _locked=True,
                 )
         except TimeoutError:
             return {"ok": False, "killed": False, "busy": True, "dry_run": False, "recovered": [],
@@ -1717,7 +1920,8 @@ def recover_hanging_tasks(
 
     quiet: dict[str, int] = {}
     if surface in (None, "task"):
-        quiet = _update_task_quiet(home, [it for it in scan.get("items") or [] if it.get("surface") == "task"], now)
+        quiet = _update_task_quiet(home, [it for it in scan.get("items") or [] if it.get("surface") == "task"], now,
+                                   gap_limit_ms=_pass_gap_limit(pass_gap_ms, cadence_ms))
         # P2-276 review: a removal cut short by a kill is finished first, with its recorded backup.
         tasks_dir = home / "tasks"
         if tasks_dir.is_dir():
@@ -1729,6 +1933,14 @@ def recover_hanging_tasks(
                         recovered.append({"surface": "task", "id": td.name, "action": "removal_resumed",
                                           "backup": res.get("backup"), "requeued": bool(res.get("requeued"))})
         done_ids = {r["id"] for r in recovered}
+        if not owner:
+            for it in scan.get("items") or []:
+                if it.get("surface") != "task" or str(it.get("id")) in done_ids:
+                    continue
+                r = _never_started_return(home, it, int(quiet.get(str(it.get("id")), 0)), now)
+                if r:
+                    recovered.append(r)
+            done_ids = {r["id"] for r in recovered if r.get("action") != "held"}
         hung_items = [it for it in hung_items if not (it.get("surface") == "task" and str(it.get("id")) in done_ids)]
 
     for it in hung_items:
@@ -1796,7 +2008,8 @@ def recover_hanging_tasks(
                 # P2-272: one notice per hung task, and never a removal by wall-clock alone.
                 # P2-276 review: a dead task is recovered automatically only after the watcher itself
                 # saw it quiet, pass after pass, for CLEAN_WAIT_FACTOR x the stale window (clean) or
-                # DIRTY_WAIT_FACTOR x (with changes); a sleeping Mac resets the count. Always through
+                # DIRTY_WAIT_FACTOR x (with changes); P2-295: the quiet time adds up pass after pass, and a
+                # long gap (a sleeping Mac) adds nothing but no longer resets it. Always through
                 # decide_pending_removal (it re-checks every sign of life, backs up and verifies before
                 # removing). After AUTO_REQUEUE_CAP automatic requeues, or once the owner answered,
                 # the owner decides. The owner's own paths (wk heal) keep the old rule.
@@ -2065,6 +2278,10 @@ def recover_hanging_tasks(
         proc_stall_ms=proc_stall_ms,
         write_summary=True,
     )
+    if surface in (None, "task"):
+        # P2-295: a task requeued (or otherwise no longer taken) in this pass loses its quiet count,
+        # so a later take of it starts from 0 even when its meta looks the same.
+        _prune_task_quiet(home, {str(i.get("id")) for i in after_scan.get("items") or [] if i.get("surface") == "task"})
     return {
         "ok": True,
         "killed": False,
@@ -2091,13 +2308,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="")
     parser.add_argument("--cwd", default="")
     parser.add_argument("--task-id", default="")
+    parser.add_argument("--cadence-ms", type=int, default=0, help="P2-295: how often the caller runs recover (wk-watch: 300000)")
+    parser.add_argument("--pass-gap-ms", type=int, default=0, help="P2-295: quiet-clock pass-gap limit (at least 10 min, at most 2 h)")
     ns, _ = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
     home = ns.wk_home or None
 
     if ns.action in ("scan", "status"):
         out = scan_hanging_tasks(home, write_summary=(ns.action == "scan"))
     elif ns.action == "recover":
-        out = recover_hanging_tasks(home, dry_run=ns.dry_run, surface=(ns.surface or None))
+        out = recover_hanging_tasks(home, dry_run=ns.dry_run, surface=(ns.surface or None),
+                                    pass_gap_ms=(ns.pass_gap_ms or None), cadence_ms=(ns.cadence_ms or None))
     elif ns.action == "register":
         out = register_process(ns.pid, pgid=ns.pgid or None, kind=ns.kind, label=ns.label, cwd=ns.cwd, task_id=ns.task_id, wk_home=home)
     elif ns.action == "heartbeat":

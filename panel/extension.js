@@ -66,9 +66,9 @@ const WORKSPACE_VIEW = 'watchkeeper.workspacePanel';
 const EVERY_MS = 30 * 1000;
 // P2-223: where a command's result shows (under the section it came from)
 const WHERE = {
-  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy',
+  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', undoTask: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy',
   // P2-227
-  jobStart: 'jobs', jobReply: 'jobs', jobStop: 'jobs', removal: 'waiting', watchdogScan: 'jobs', watchdogRecover: 'jobs', trustKey: 'phone', rejectKey: 'phone', remoteOn: 'phone', remoteOff: 'phone',
+  jobStart: 'jobs', jobReply: 'jobs', jobStop: 'jobs', removal: 'waiting', approveAll: 'waiting', watchdogScan: 'jobs', watchdogRecover: 'jobs', trustKey: 'phone', rejectKey: 'phone', remoteOn: 'phone', remoteOff: 'phone',
   // v0.8.0 + v2.1.0
   repromptRewrite: 'reprompt', repromptSend: 'reprompt', repromptCopy: 'reprompt', repromptToggleAuto: 'reprompt', orchestrateRun: 'orchestrator', skillsSync: 'skills', skillApprove: 'skills', skillReject: 'skills',
   chatDraft: 'reprompt', chatConfirm: 'reprompt', chatCancel: 'reprompt', chatSendToIde: 'reprompt', chatContinueFromClaude: 'reprompt', chatTakeTask: 'reprompt', chatHandoffToClaude: 'reprompt',
@@ -82,7 +82,7 @@ const WHERE = {
 
 // The commands that run a program (the plugin's scripts, nx, or Re-Prompt/Orchestrator CLI execution). While the window's folder is not trusted, none of them runs:
 // the panel says why, and the page shows these buttons as off.
-const RUNS = new Set(['bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
+const RUNS = new Set(['bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'undoTask', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'approveAll', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
   'repromptRewrite', 'repromptSend', 'orchestrateRun', 'skillsSync', 'skillApprove', 'skillReject', 'graphRefresh', 'chatDraft', 'chatConfirm', 'chatSendToIde', 'chatContinueFromClaude', 'chatTakeTask', 'chatHandoffToClaude', 'dagRun', 'dagStop', 'dagMerge', 'dagCheck',
   'apiKeySave', 'apiKeyCheck', 'apiKeyRemove']);
 const UNTRUSTED = 'This folder is not trusted, so Watchkeeper runs nothing from this window. Trust the folder (Manage Workspace Trust), then try again. Nothing was run.';
@@ -893,6 +893,25 @@ class Panel {
     return this.refresh();
   }
 
+  // P2-295: "Go-ahead to all" (actions.approveAll): the same code as each card's own button, money and legal cards left and named.
+  // Fix C-S1: items is the list the page drew; only those cards, unchanged since, go ahead. A missing or bad list approves nothing.
+  async onApproveAll(paths, items) {
+    if (!trusted()) { this.reply(false, UNTRUSTED, false, 'waiting'); return; }
+    if (!D.pluginInstalled(paths.pluginPath)) { this.reply(false, 'This needs the Watchkeeper plugin. Nothing was changed.', false, 'waiting'); return; }
+    if (!A.validDrawnItems(items)) { this.reply(false, 'The waiting list on this page is out of date. Nothing was approved. Press Refresh, then try again.', false, 'waiting'); return; }
+    const notes = this.removalNotes || (this.removalNotes = new Map());
+    const removals = readPendingRemovals(paths.dataDir);
+    const decideRemoval = async id => {
+      const row = removals.find(x => x.task_id === id);
+      const r = await runRemovalDecision(paths.dataDir, paths.pluginPath, 'approve', id, { trusted: trusted() });
+      notes.set(id, { message: r.message, ok: r.ok, at: Date.now(), worktree: row ? row.worktree : id });
+      return r;
+    };
+    const onMerging = (id, on) => { this.postAll({ type: 'merging', id, on }); };
+    return this.answer(await A.approveAll(paths, { removals, decideRemoval, merging: this.merging, onMerging,
+      only: items, drawn: true, same: (t, o, h) => D.cardHash(t, o) === h }));
+  }
+
   // P2-272: the Refresh button. Runs the same locked, AST-only update the Stop hook runs, through the Python runner (killed with the panel).
   async graphRefresh(paths) {
     const ws = this.repo();
@@ -906,6 +925,9 @@ class Panel {
   async onMessage(raw) {
     if (raw && raw.cmd === 'removal') {
       try { return await this.onRemoval(raw, D.resolvePaths(this.cfg())); } catch { this.reply(false, 'That did not work. Nothing was changed.', false, 'waiting'); return; }
+    }
+    if (raw && raw.cmd === 'approveAll') {
+      try { return await this.onApproveAll(D.resolvePaths(this.cfg()), raw.items); } catch { this.reply(false, 'That did not work. Nothing was changed.', false, 'waiting'); return; }
     }
     const v = D.validateMessage(raw);
     if (!v.ok) {
@@ -934,6 +956,7 @@ class Panel {
       if (m.cmd === 'installAsk') return this.answer(await A.installAsk(paths));
       if (m.cmd === 'answerQuestion' || m.cmd === 'laterQuestion') return await this.onQuestion(m, paths);
       if (m.cmd === 'decideSuggestion') return await this.onSuggestion(m, paths);
+      if (m.cmd === 'undoTask') return this.answer(await A.undoTask(paths, m));
       if (m.cmd === 'openTaskDiff') {
         const f = D.taskDiffFile(paths.dataDir, m.id);
         if (!f) { this.reply(false, 'That change is not there any more.', false, 'gemini'); return; }
@@ -958,7 +981,7 @@ class Panel {
         return;
       }
       if (m.cmd === 'copyAutomation') {
-        const g = D.readGeminiConfig(paths.pluginPath);
+        const g = D.readGeminiConfig(paths.pluginPath, paths.dataDir);
         if (!g.prompt) { this.reply(false, 'No automation prompt found in the plugin\'s config/gemini.json.', false, 'copy'); return; }
         let tz = 'UTC'; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { }
         const env = D.envSummary({ home: paths.home, wkHome: paths.dataDir, pluginPath: paths.pluginPath, platforms: D.readPlatforms(paths.pluginPath) });

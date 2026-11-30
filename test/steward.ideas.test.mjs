@@ -548,14 +548,14 @@ test('report: every field over a constructed week', () => {
   const r = S.report(cfg, NOW0);
   assert.deepEqual(r, {
     weekEnds: iso(WEEK_END_S * 1000), used: round2(1.35 / 20.94), elapsed: 0.5, source: 'ledger', visits: 4, byProject: { alpha: 3, beta: 1 }, held: { pace: 2, owner: 1 },
-    spendUsd: 0.35, ideasAdded: 5, yes: 1, no: 2, open: 1, paceError: 0.075, acceptShare: 0.33, costPerAccepted: 0.35, tokens: { calls: 2, inPerCall: null, outPerCall: null, briefEst: null }, pace: { decision: 'hold', reason: 'meter', detail: 'no meter reading', reprobe: true, code: 3 }, tuningChanges: [{ at: iso(NOW0 - DAY), kind: 'change', rule: 'R1' }],
+    spendUsd: 0.35, ideasAdded: 5, yes: 1, no: 2, open: 1, paceError: 0.075, acceptShare: 0.33, costPerAccepted: 0.35, tokens: { calls: 2, inPerCall: null, outPerCall: null, briefEst: null }, pace: { decision: 'hold', reason: 'meter', detail: 'no usage reading yet', reprobe: true, code: 3 }, tuningChanges: [{ at: iso(NOW0 - DAY), kind: 'change', rule: 'R1' }],
   });
 });
 const round2 = v => +v.toFixed(2);
 
 test('report: an empty week has zeros and nulls', () => {
   fresh(); const cfg = C();
-  assert.deepEqual(S.report(cfg, NOW0), { weekEnds: iso(WEEK_END_S * 1000), used: 0, elapsed: 0.5, source: 'ledger', visits: 0, byProject: {}, held: {}, spendUsd: 0, ideasAdded: 0, yes: 0, no: 0, open: 0, paceError: null, acceptShare: null, costPerAccepted: null, tokens: { calls: 0, inPerCall: null, outPerCall: null, briefEst: null }, pace: { decision: 'hold', reason: 'meter', detail: 'no meter reading', reprobe: true, code: 3 }, tuningChanges: [] });   // pace: the one pace line's fields (P2-178); no meter in this world
+  assert.deepEqual(S.report(cfg, NOW0), { weekEnds: iso(WEEK_END_S * 1000), used: 0, elapsed: 0.5, source: 'ledger', visits: 0, byProject: {}, held: {}, spendUsd: 0, ideasAdded: 0, yes: 0, no: 0, open: 0, paceError: null, acceptShare: null, costPerAccepted: null, tokens: { calls: 0, inPerCall: null, outPerCall: null, briefEst: null }, pace: { decision: 'hold', reason: 'meter', detail: 'no usage reading yet', reprobe: true, code: 3 }, tuningChanges: [] });   // pace: the one pace line's fields (P2-178); no meter in this world
 });
 
 // ---------------------------------------------------------------- 8. setPhase

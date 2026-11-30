@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +57,9 @@ class BridgeHookTests(_TempHome):
         self.assertEqual(claims[0].stat().st_mode & 0o777, 0o600)
 
     def test_chain_cap_three_an_hour_per_session(self) -> None:
+        # P2-295 D: the cap is chain_cap_per_hour from config (default 12); set to 3 here.
+        p = mock.patch.object(hook_bus, "_gemini_config", return_value={"chain_cap_per_hour": 3})
+        p.start(); self.addCleanup(p.stop)
         self._handoffs(5)
         got = [hook_bus._bridge_stop_reason("s1") for _ in range(5)]
         self.assertEqual(sum(1 for g in got if g), 3, got)
@@ -157,6 +161,9 @@ class BridgeReviewFixTests(_TempHome):
         self.assertTrue(hook_bus._bridge_stop_reason("s1").endswith("Run /wk-take-task --handoff to take it."))
 
     def test_a_lost_claim_spends_no_chain_slot_and_the_cap_gives_the_claim_back(self) -> None:
+        # P2-295 D: chain_cap_per_hour set to 3 here (default 12).
+        p = mock.patch.object(hook_bus, "_gemini_config", return_value={"chain_cap_per_hour": 3})
+        p.start(); self.addCleanup(p.stop)
         self._handoffs(["/repo/a"])
         # A handoff already claimed by someone else gives nothing and spends no slot.
         for it in hook_bus._bridge_waiting_for_claude():

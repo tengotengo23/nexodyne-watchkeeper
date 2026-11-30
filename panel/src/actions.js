@@ -58,6 +58,78 @@ async function suggestion(paths, m, { merging = new Set(), onMerging = () => {} 
   return res(true, r.out ? `${said} ${r.out}` : said, { where: 'waiting' });
 }
 
+// P2-295: "Go-ahead to all". One press approves every waiting card the single-card buttons could approve with one press:
+// a suggestion with OK, a question with its recommended answer, a worktree removal with OK. Each goes through the same code
+// as its own button (question, suggestion, the removal decision), so every check those make still holds. Money and legal
+// cards, questions that wait for the owner and questions with no recommended answer are left, and named.
+// The cards are read again here, never taken from the page. opts:
+//   now; removals (pending rows; the panel passes them) and decideRemoval(id) -> {ok, message};
+//   only: [{t:'s'|'q'|'r', id, h}] from the phone, with same(t, card, h): only listed cards whose hash still matches go ahead;
+//   drawn: true when the list is the one the panel drew (P2-295 fix C-S1): every card still left is named, a card that arrived
+//     after the page was drawn is left as "new since you looked", and a listed removal may go ahead (the panel is on the Mac);
+//   merging, onMerging: as for suggestion(). A card already being merged counts as on its way (C-N4), not as a failure.
+async function approveAll(paths, opts = {}) {
+  const R = require('./render');
+  const now = Number.isFinite(opts.now) ? opts.now : Date.now();
+  let questions = [], suggestions = [];
+  try {
+    const orch = D.questionsDir(paths.dataDir, paths.home);
+    questions = orch ? D.readQuestions(orch, now, D.readPanelState(paths.dataDir).later).items : [];
+  } catch { questions = []; }
+  try { suggestions = D.readSuggestions(paths.dataDir, now).items; } catch { suggestions = []; }
+  const removals = Array.isArray(opts.removals) && typeof opts.decideRemoval === 'function' ? opts.removals : [];
+  const split = R.goAheadSplit({ questions, suggestions, removals });
+  let todo = split.ok;
+  let left = split.left.slice();
+  if (Array.isArray(opts.only)) {
+    const drawn = opts.drawn === true;
+    const want = new Map(opts.only.map(x => [`${x.t}:${x.id}`, x]));
+    // the phone's answer names only the cards the phone sent; the panel's names every card still left
+    if (!drawn) left = left.filter(x => want.has(`${x.t}:${x.id}`));
+    const same = typeof opts.same === 'function' ? opts.same : () => false;
+    todo = [];
+    for (const x of split.ok) {
+      const w = want.get(`${x.t}:${x.id}`);
+      if (!w) { if (drawn) left.push({ t: x.t, id: x.id, reason: 'new since you looked' }); continue; }
+      want.delete(`${x.t}:${x.id}`);
+      if (x.t === 'r' && !drawn) left.push({ t: x.t, id: x.id, reason: 'removal, only on the Mac' });
+      else if (same(x.t, x.obj, w.h)) todo.push(x);
+      else left.push({ t: x.t, id: x.id, reason: 'changed, not approved' });
+    }
+    // asked for but no longer approvable here: gone or decided (a card that turned into money or legal keeps that reason)
+    const named = new Set(left.map(x => `${x.t}:${x.id}`));
+    for (const [k, w] of want) if (!named.has(k)) left.push({ t: w.t, id: String(w.id), reason: w.t === 'r' ? 'removal, only on the Mac' : 'changed, not approved' });
+  }
+  let approved = 0, onWay = 0;
+  const merging = opts.merging instanceof Set ? opts.merging : new Set();
+  const order = { s: 0, r: 1, q: 2 };
+  todo.sort((a, b) => order[a.t] - order[b.t]);
+  for (const x of todo) {
+    let r;
+    // already being merged (its own OK was pressed a moment ago): on its way, not a failure
+    if (x.t === 's' && merging.has(x.id)) { onWay++; continue; }
+    try {
+      if (x.t === 's') r = await suggestion(paths, { id: x.id, choice: 'ok' }, { merging, onMerging: opts.onMerging });
+      else if (x.t === 'q') r = await question(paths, { cmd: 'answerQuestion', n: x.id, useRecommended: true });
+      else { const d = await opts.decideRemoval(x.id); r = { ok: !!(d && d.ok) }; }
+    } catch { r = { ok: false }; }
+    if (r && r.ok) approved++;
+    else if (r && /still being merged/.test(r.text || '')) onWay++;
+    else left.push({ t: x.t, id: x.id, reason: 'did not work' });
+  }
+  const reasons = R.leftReasons(left);
+  return res(true, `Approved ${approved}.${onWay ? ` Already on its way: ${onWay}.` : ''} Left for you: ${left.length}${left.length ? ` (${reasons})` : ''}.`,
+    { where: 'waiting', cleared: approved > 0, extra: { approved, onWay, left: left.length, reasons: left.map(x => ({ t: x.t, id: x.id, reason: x.reason })) } });
+}
+
+// P2-295 fix C-S1: the list the panel's page sends with "Go-ahead to all" (the cards it drew, each with its hash).
+const DRAWN_ID = { s: /^S-\d{8}-\d{6}-[0-9a-f]{4}$/, q: /^[1-9]\d{0,5}$/, r: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/ };
+function validDrawnItems(items) {
+  if (!Array.isArray(items) || items.length < 1 || items.length > 200) return false;
+  return items.every(x => x && typeof x === 'object' && Object.prototype.hasOwnProperty.call(DRAWN_ID, x.t) && typeof x.id === 'string'
+    && DRAWN_ID[x.t].test(x.id) && typeof x.h === 'string' && /^[0-9a-f]{16}$/.test(x.h));
+}
+
 // m: { kind: 'recommendation' | 'rule', text }
 function send(paths, m) {
   D.appendInbox(paths.dataDir, m.kind, m.text);
@@ -71,6 +143,14 @@ async function task(paths, m, repo) {
   const r = await D.addTask(paths.pluginPath, paths.dataDir, { repo, title: m.title, text: m.text, kind: m.kind, test: m.test });
   if (!r.ok) return res(false, `The task was not added: ${r.err || 'the task command did not work'}.`, { where: 'task', refresh: false });
   return res(true, 'Added to Gemini\'s queue. Gemini takes it when you type /wk-take-task in Antigravity, or at the next automation run.', { cleared: true, where: 'task' });
+}
+
+// P2-295: Undo for a merge Watchkeeper made by itself. The program's own sentence is shown under the row, on success and on refusal.
+async function undoTask(paths, m) {
+  const r = await D.undoTask(paths.pluginPath, paths.dataDir, m.id);
+  const said = (r.out || r.err || '').trim().split('\n').filter(Boolean).slice(0, 2).join(' ');
+  if (!r.ok) return res(false, said ? `Not undone: ${said}` : 'Not undone: the undo command did not work. Nothing was changed.', { where: 'gemini' });
+  return res(true, said || 'Undone.', { where: 'gemini' });
 }
 
 // The stop switch (the kill file). Asking first is the host's job (a modal in the panel, a fresh passkey on the phone).
@@ -177,4 +257,4 @@ async function apiKey(paths, m) {
   return res(false, 'Unknown action.', { where, refresh: false, extra });
 }
 
-module.exports = { apiKey, bridgeOpen, MONEY_NOTE, question, suggestion, send, task, stopSwitch, installAsk, jobStart, jobReply, jobStop, phoneKey, phoneControl, skillsSync, skillApprove, skillReject };
+module.exports = { approveAll, validDrawnItems, apiKey, bridgeOpen, MONEY_NOTE, question, suggestion, undoTask, send, task, stopSwitch, installAsk, jobStart, jobReply, jobStop, phoneKey, phoneControl, skillsSync, skillApprove, skillReject };

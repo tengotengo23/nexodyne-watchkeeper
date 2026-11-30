@@ -26,13 +26,20 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gates, glob2re, touchTaskHeartbeat } from './lib.mjs';
 import { keyGuard } from './api-drive-lib.mjs';
-import { detectPass } from './antigravity-lib.mjs';
+import { detectPass, commandGrantFor, readCommand, nodeChange, GRANT_TABLE, matchSub, forbiddenFlag } from './antigravity-lib.mjs';
 
 const HERE_FILE = fileURLToPath(import.meta.url);
 const BIN = path.dirname(HERE_FILE);
 const say = o => { process.stdout.write(JSON.stringify(o) + '\n'); };
 const deny = reason => say({ decision: 'deny', reason: String(reason).trim().slice(0, 1000) || 'Watchkeeper refused this call.' });
 const GIT_PUSH = /\bgit\b[^;&|\n]*\spush\b/;
+// P2-295: the owner's steps are never the worker's. Answering a card (wk-suggest decide, also through the wk.mjs front)
+// can merge a task that the merge policy keeps for the owner (legal work); merge, undo, automerge and approve-remove are
+// Watchkeeper's or the owner's. Checked on the command text, like GIT_PUSH: a plain refusal instead of an Allow card.
+// P2-295 fix B-M2: discard joins them (throwing a task away is the owner's step), with hold, release and sweep, which the
+// grants never held either. Both patterns are tried on the raw text and on the text with quotes and backslashes taken
+// out (fix B-S2), so 'mer''ge' or g\it p\ush is read as the shell reads it.
+export const OWNER_STEP = /\bwk-suggest\.mjs["']?\s+["']?decide\b|\bwk-task\.mjs["']?\s+["']?(?:merge|undo|automerge|approve-remove|discard|hold|release|sweep)\b|\bwk\.mjs["']?\s+["']?(?:wk-)?suggest["']?\s+["']?decide\b/;
 const pick = (o, keys) => { for (const k of keys) if (typeof o[k] === 'string' && o[k]) return o[k]; return undefined; };
 export const KNOWN = ['run_command', 'view_file', 'read_file', 'write_to_file', 'write_file', 'replace_file_content', 'edit_file', 'multi_replace_file_content', 'list_dir', 'grep_search', 'find_by_name'];
 // path arguments of Antigravity's tools (hooks docs and agy-facts), plus the usual spellings
@@ -112,6 +119,23 @@ export function passDecision(name) {
   try { const d = JSON.parse(fs.readFileSync(path.join(BIN, '..', 'config', 'gemini.json'), 'utf8')).hook_pass_decision; if (['allow', 'ask', 'force_ask'].includes(d)) return d; } catch {}
   return 'ask';
 }
+
+// P2-295: on "allow", one of Watchkeeper's own table commands (wk-task take, done, ...) also carries
+// permissionOverrides: ["command(<the table grant>)"], so Antigravity's own permission layer does not stop it with an
+// Allow card. Only one plain command, this machine's node, a program in bin/ and a table subcommand; never on deny or ask.
+// config/gemini.json hook_permission_overrides: false switches it off.
+export function overridesOn() {
+  try { return JSON.parse(fs.readFileSync(path.join(BIN, '..', 'config', 'gemini.json'), 'utf8')).hook_permission_overrides !== false; } catch { return true; }
+}
+export function permissionOverride(call, decision) {
+  if (decision !== 'allow' || !call || !isCommandTool(call.name) || !overridesOn()) return null;
+  const args = call.args && typeof call.args === 'object' ? call.args : {};
+  const line = pick(args, ['CommandLine', 'commandLine', 'Command', 'command', 'cmd']) ?? (call.name === 'run_command' ? undefined : commandText(args));
+  if (typeof line !== 'string') return null;
+  const entry = commandGrantFor(line.trim(), { root: path.resolve(BIN, '..') });
+  return entry ? [entry] : null;
+}
+const pass = (decision, call) => { const o = permissionOverride(call, decision); return o ? { decision, permissionOverrides: o } : { decision }; };
 
 // The data folder (~/.wk or $WK_HOME) holds the tasks, the suggestions and the kill switch: no file tool writes there, except
 // in worktrees/, where Gemini works. Symlinks are resolved first, so a link cannot lead around this.
@@ -200,6 +224,118 @@ export function mark(conv, now = new Date()) {
   fs.writeFileSync(tmp, lines.slice(-500).join('\n') + '\n', { mode: 0o600 }); fs.chmodSync(tmp, 0o600); fs.renameSync(tmp, f);
 }
 
+// P2-295 fix B-S2 and B-M1: the stricter reading of Gemini's shell commands. Returns the refusal, or null.
+const PLAIN_MSG = 'watchkeeper blocked (gemini): Write this as one plain command: values in single quotes, on one line, no shell characters. Nothing stands before the node path, and no apostrophe inside a value (write "do not" for "don\'t").';
+const NODE_EVAL = /(?:^|\s)(?:-e|--eval|-p|--print|-r|--require|--import)(?:[\s=]|$)/;
+const WK_PROGRAM = /\bwk[-\w]*\.mjs\b|\bwk-[a-z-]+\b/;
+const WRITE_OP = />|\b(?:tee|cp|mv|rm|truncate|ln|dd|install|rsync)\b|\bsed\b[^;&|\n]*\s-i/;
+const esc = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// P2-295 (director's fix after the review round). Where node and one of Watchkeeper's granted programs stand in one part
+// of a line: { ni, pi, name }, or null. A granted command has node as its first word and the program as its second
+// (ni 0, pi 1). Node's own flags stand between the two, and then pi is not 1.
+const isNodeWord = w => /^node(?:\.exe)?$/.test(path.basename(String(w ?? '')));
+const ownProgramName = w => {
+  if (typeof w !== 'string' || !w || w.startsWith('-')) return null;
+  const p = path.resolve(w), n = path.basename(p);
+  return path.dirname(p) === BIN && Object.hasOwn(GRANT_TABLE.commands, n) ? n : null;
+};
+function ownRun(words) {
+  if (!Array.isArray(words)) return null;
+  const ni = words.findIndex(isNodeWord);
+  if (ni < 0) return null;
+  for (let pi = ni + 1; pi < words.length; pi++) { const name = ownProgramName(words[pi]); if (name) return { ni, pi, name }; }
+  return null;
+}
+// One plain command that runs a granted program with node: every word after the program is the program's own
+// (a note, a title, a detail), never node's flag and never a shell step.
+export function ownPlainCommand(cmd) {
+  const r = readCommand(String(cmd ?? ''));
+  const o = r.plain && r.parts.length === 1 ? ownRun(r.parts[0]) : null;
+  return !!o && o.ni === 0 && o.pi === 1;
+}
+// P2-295 (director): the line dataWrite draws for the file tools, for the shell. A line that writes (>, tee, cp, mv, rm,
+// touch, sed -i ...) or runs an inline script (python -c, node -e, perl -e ...) never also names a place in the data folder
+// outside worktrees/, by any path this check can read (absolute, ~, $HOME, $WK_HOME, $PWD, relative to the folder the line
+// stands in, after cd or pushd, through a link), and never runs while it stands there. worktrees/ itself is a place to
+// stand, never a thing to write to. A text check, not a wall: a script file, a path glued to an option, a variable or a
+// path built at run time is not seen.
+const DATA_MSG = "watchkeeper blocked (gemini): the shell never writes into Watchkeeper's data folder (tasks, suggestions, bridge, evidence). This line writes or runs an inline script (>, tee, cp, mv, rm, touch, sed -i, python -c, node -e) and names a place there or runs inside it. Read there in a line of its own; write only in your worktree; for the queue and the cards use wk-task and wk-suggest.";
+const WRITE_MORE = /\b(?:touch|mkdir|rmdir|unlink|chmod|chown|patch|ditto|tar|unzip)\b|\s-(?:delete|exec|execdir)\b/;
+const INLINE_SCRIPT = /\b(?:python[\d.]*|perl|ruby|node(?:js)?|deno|bun|php|osascript)\b[^;&|\n]*?\s-(?:[A-Za-z]*[cerEp]|-eval|-print)(?![\w-])/;
+const noNullWrites = t => t.replace(/\d*&?>>?\s*\/dev\/null/g, '').replace(/\d*>&\d/g, '');
+const lineWrites = u => WRITE_OP.test(u) || WRITE_MORE.test(u) || INLINE_SCRIPT.test(u);
+const CD_LEAD = /^(?:\{|then|do|else|builtin|command|time|!)$/;
+export function shellWritesData(cmd, cwd) {
+  const u = noNullWrites(String(cmd ?? ''));
+  if (!lineWrites(u)) return false;
+  const home = realish(wkHome()), trees = path.join(home, 'worktrees'), treesOk = realish(trees) === trees;
+  // in the data folder and outside worktrees/; worktrees/ itself counts too, except as a place the line goes to stand in
+  const inData = (p, stand) => { const q = realish(p); return under(q, home) && !(treesOk && under(q, trees) && (stand || q !== trees)); };
+  const expand = (w, cur) => w.replace(/^~(?=\/|$)/, os.homedir()).replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir())
+    .replace(/^\$\{?WK_HOME\}?(?=\/|$)/, wkHome()).replace(/^\$\{?PWD\}?(?=\/|$)/, cur || '$PWD');
+  // every word is read as a path: an absolute one as it is, any other against the folder the line stands in, when known
+  const place = (w, cur) => { const t = expand(w, cur); return path.isAbsolute(t) ? t : cur && !/^[-$]/.test(t) ? path.resolve(cur, t) : null; };
+  let cur = typeof cwd === 'string' && path.isAbsolute(cwd) ? cwd : null;
+  if (cur && inData(cur, true)) return true;
+  for (const part of u.split(/[;&|\n()`]+/)) {
+    const words = part.split(/[\s<>='"]+/).filter(w => w && w.length <= 1024);
+    const k = words.findIndex(w => w === 'cd' || w === 'pushd');
+    const moves = k === 0 || (k === 1 && CD_LEAD.test(words[0]));
+    for (const w of moves ? words.slice(0, k) : words) { const q = place(w, cur); if (q && inData(q, false)) return true; }
+    if (!moves) continue;
+    // cd and pushd move the folder the rest of the line stands in; a target this check cannot read leaves it where it was
+    const args = words.slice(k + 1).filter(w => !/^-[A-Za-z]+$/.test(w) && w !== '--');
+    const t = args.length ? expand(args[0], cur) : null;
+    const next = t === null ? (words[k] === 'cd' ? os.homedir() : null) : t === '-' || /[$*?[]/.test(t) ? null : place(t, cur);
+    if (!next) continue;
+    if (inData(next, true)) return true;
+    cur = next;
+  }
+  return false;
+}
+export function geminiCommandRule(cmd, cwd) {
+  const text = String(cmd ?? ''), bare = text.replace(/['"\\]/g, '');
+  const forms = [text, bare];
+  const r = readCommand(text);
+  if (!ownPlainCommand(text)) {
+    // a line that starts as a granted command but is not one plain command: the refusal names the fix
+    const o0 = ownRun(r.parts[0]);
+    if (o0 && o0.ni === 0 && o0.pi === 1) return PLAIN_MSG;
+    // node -e and friends that name a Watchkeeper program run it with no grant's check
+    if (forms.some(t => /\bnode(?:\.exe)?\b/.test(t) && NODE_EVAL.test(t) && (t.includes(BIN) || WK_PROGRAM.test(t))))
+      return 'watchkeeper blocked (gemini): node -e, -p, -r and --import never run Watchkeeper\'s programs. Run the program itself as one plain command.';
+    // shell writes into the queue, the suggestions, the bridge or the evidence (only Watchkeeper's programs write there)
+    const homes = [...new Set([wkHome(), path.join(os.homedir(), '.wk')])].map(esc).join('|');
+    const homeRe = new RegExp(`(?:${homes}|~/\\.wk|\\$\\{?HOME\\}?/\\.wk|\\$\\{?WK_HOME\\}?)/(?:tasks|suggestions\\.jsonl|bridge|evidence)(?![\\w.-])`);
+    if (forms.some(t => { const u = noNullWrites(t); return lineWrites(u) && homeRe.test(u); })) return DATA_MSG;
+    if (forms.some(t => shellWritesData(t, cwd))) return DATA_MSG;
+  }
+  for (const w of r.parts) {
+    const o = ownRun(w);
+    if (!o) continue;
+    // node and a granted program, but something stands before node, between the two, or the line is not plain
+    if (!(o.ni === 0 && o.pi === 1 && r.plain)) return PLAIN_MSG;
+    const name = o.name, rest = w.slice(2), sub = matchSub(name, rest);
+    if (name === 'wk-task.mjs' && rest[0] === 'add' && sub !== 'add --from gemini') return 'watchkeeper blocked (gemini): Gemini queues work only as its own: add --from gemini.';
+    const bad = sub === null ? null : forbiddenFlag(name, sub, rest.slice(sub ? sub.split(' ').length : 0));
+    if (bad && name === 'wk-takeover.mjs') return 'watchkeeper blocked (gemini): run wk-takeover from the workspace folder, without --cwd.';
+    if (bad) return `watchkeeper blocked (gemini): ${name.replace(/\.mjs$/, '')} ${sub} never takes ${bad.split('=')[0]} from Gemini.`;
+  }
+  return null;
+}
+// P2-295 fix B-N1: the node Antigravity runs is not the one the grants were written for. One line in guarded.jsonl per
+// value per day; wk status shows it. The record's node never makes a grant (commandGrantFor uses findNode()).
+export function logNodeChange(now = new Date()) {
+  const ch = nodeChange(); if (!ch) return;
+  const f = guardedFile(), day = now.toISOString().slice(0, 10);
+  let lines = []; try { lines = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean); } catch {}
+  if (lines.some(l => { try { const j = JSON.parse(l); return j.node_changed && String(j.at).slice(0, 10) === day && j.node_changed.was === ch.was && j.node_changed.now === ch.now; } catch { return false; } })) return;
+  fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+  lines.push(JSON.stringify({ at: now.toISOString(), node_changed: ch }));
+  const tmp = `${f}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, lines.slice(-500).join('\n') + '\n', { mode: 0o600 }); fs.renameSync(tmp, f); } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch {} throw e; }
+}
+
 export function main(raw) {
   let ev;
   try { ev = JSON.parse(raw || '{}'); } catch { return deny('Watchkeeper could not read the hook input, so it refused the call.'); }
@@ -220,8 +356,9 @@ export function main(raw) {
         guarded = true;
       }
     }
-    if (!guarded) return say({ decision: machinePass() || detectPass().pass });   // your own chat: no Watchkeeper rule at all
+    if (!guarded) return say(pass(machinePass() || detectPass().pass, call));   // your own chat: no Watchkeeper rule at all
   }
+  try { logNodeChange(); } catch {}   // a note only: never blocks, never grants
   if (!g.tool_name) return deny('Watchkeeper got a tool call without a name, so it refused it.');
   const call = callOf(ev);
   const hit = dataWrite(call.name, call.args, g.cwd);
@@ -242,9 +379,18 @@ export function main(raw) {
   const r = spawnSync(process.execPath, [path.join(BIN, 'wk-guard.mjs')], { input: JSON.stringify(g), encoding: 'utf8', timeout: 8000,   // well inside the hook's 30 s, so a slow guard is a deny, never a skipped hook
     env: { ...process.env, CLAUDE_PROJECT_DIR: proj, CLAUDE_PLUGIN_ROOT: path.resolve(BIN, '..') } });
   if (r.status === 0) {
-    // Gemini's own lane is stricter than Claude's: it works in a worktree and never pushes, so any git push stops here.
-    if (g.tool_name === 'Bash' && GIT_PUSH.test(String(g.tool_input.command))) return deny('watchkeeper blocked (gemini): Gemini never pushes. Finish with wk-task done; the owner merges, and pushing stays with the owner.');
-    return say({ decision: passDecision(call.name) });
+    // The shared guard answers first, as before P2-295 (its refusal is the one written to blocked.log); Gemini's own,
+    // stricter rules follow for what it let through.
+    if (g.tool_name === 'Bash') {
+      const cmd = String(g.tool_input.command ?? ''), forms = [cmd, cmd.replace(/['"\\]/g, '')];
+      // Gemini's own lane is stricter than Claude's: it works in a worktree and never pushes, so any git push stops here.
+      // P2-295 (director): in one plain command that runs a granted Watchkeeper program, "git ... push" can only be words of a note or a title
+      if (!ownPlainCommand(cmd) && forms.some(t => GIT_PUSH.test(t))) return deny('watchkeeper blocked (gemini): Gemini never pushes. Finish with wk-task done: Watchkeeper merges verified work by itself, and pushing stays with the owner.');
+      if (forms.some(t => OWNER_STEP.test(t))) return deny("watchkeeper blocked (gemini): Gemini never merges, undoes, discards or answers the owner's cards. Finish with wk-task done: Watchkeeper merges verified work by itself, and the owner answers in the W panel, on the phone or in a terminal.");
+      const rule = geminiCommandRule(cmd, g.cwd);
+      if (rule) return deny(rule);
+    }
+    return say(pass(passDecision(call.name), call));
   }
   const why = String(r.stderr || '').trim().split('\n').filter(Boolean).pop() || (r.error ? `the guard did not run (${r.error.message})` : 'the guard refused it');
   return deny(why);

@@ -53,6 +53,27 @@ test('readUsageWindows: present, missing, expired, old-style and hostile windows
   assert.equal(D.readUsageWindows(bad, now).found, false);
 });
 
+test('P2-295 renderUsage: a reading older than six hours is never drawn as today\'s figure', () => {
+  const now = Date.now();
+  const model = ageMs => ({ now, usage: { found: true, fetchedAt: now - ageMs, windows: { seven_day: { pct: 9, resetsAt: now + 86400e3 }, five_hour: { pct: 40, resetsAt: now + 3600e3 } } } });
+  const fresh = R.renderUsage(model(5 * 3600e3));
+  assert.match(fresh, /Weekly \(7 day\)<\/span><span class="usage-v">9%<\/span><meter /);
+  assert.match(fresh, /5-hour window: 40%/); assert.match(fresh, /<p class="hint">Read 5 h ago\.<\/p>/);
+  assert.doesNotMatch(fresh, /not today's figures/);
+  const old = R.renderUsage(model(7 * 3600e3));
+  assert.match(old, /Weekly \(7 day\)<\/span><span class="usage-v">was 9% · read 7 hours ago<\/span><span class="usage-reset">/);
+  assert.doesNotMatch(old, /<meter /, 'no bar for an old reading');
+  assert.doesNotMatch(old, /5-hour window/, 'no five-hour line from an old reading');
+  assert.match(old, /Watchkeeper last read your Claude plan usage 7 hours ago, so these are not today's figures\. A new reading comes when Claude Code next reports it\./);
+  assert.doesNotMatch(old, /<p class="hint">Read /, 'a small "Read ... ago" hint is not all an old reading gets');
+  assert.equal((old.match(/no reading yet/g) || []).length, 3, 'the three windows with no reading keep their own words');
+  // the case the owner met: read on 23 November, looked at on the 30th, shown as today's 9 %
+  assert.match(R.renderUsage(model(6 * 86400e3 + 5 * 3600e3)), /was 9% · read 6 days ago/);
+  assert.match(R.renderUsage(model(47 * 3600e3)), /was 9% · read 47 hours ago/);
+  // exactly six hours is still current
+  assert.match(R.renderUsage(model(360 * 60e3)), /<span class="usage-v">9%<\/span><meter /);
+});
+
 test('renderUsage: missing windows say "no reading yet"; no 5-hour line without a reading; no meter says so', () => {
   const now = Date.now();
   const one = R.renderUsage({ now, usage: { found: true, fetchedAt: now - 13 * 60e3, windows: { seven_day: { pct: 38, resetsAt: now + 86400e3 } } }, account: { state: 'ok', email: 'owner@example.test' } });
@@ -65,7 +86,7 @@ test('renderUsage: missing windows say "no reading yet"; no 5-hour line without 
   // P2-272 P3 fixes (M3): no weekly Gemini figure exists, so the Gemini weekly line is gone; the four Claude lines stay
   assert.equal((none.match(/no reading yet/g) || []).length, 4, 'four Claude lines; no Gemini weekly line');
   assert.match(none, /Nothing counted yet\./); assert.doesNotMatch(none, /Ready/);
-  assert.match(none, /No meter reading yet\./);
+  assert.match(none, /No usage reading yet\./);
   assert.match(none, /Email:<\/span> <span class="usage-v usage-missing">Not known yet/);
   for (const [state, words] of [['signed-out', 'Not signed in'], ['error', 'Could not be read'], ['stopped', 'Not read: the Stop switch is on'], ['off', 'Not read']]) {
     assert.match(R.renderUsage({ now, account: { state, email: 'leak@example.test' } }), new RegExp(words), state);

@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { earlierWorkLines } from './lib.mjs';
 import { recordCrossing } from './wk-bridge.mjs';
 import { briefFrame } from './wk-task.mjs';
+import { workerNode } from './antigravity-lib.mjs';
 
 const BIN = path.dirname(new URL(import.meta.url).pathname);
 const TASK_ID_RE = /^\d{8}-\d{6}-[a-z0-9-]+$/;
@@ -356,7 +357,9 @@ export function publishHandoff({
 function buildTaskBrief(meta, dataDir) {
   let taskMd = '';
   try { taskMd = fs.readFileSync(path.join(dataDir, 'tasks', meta.id, 'task.md'), 'utf8').trim(); } catch {}
-  const doneBin = path.join(BIN, 'wk-task.mjs');
+  // P2-295: the node the installed Antigravity grants name, and wk-task.mjs for both commands: wk.mjs is never granted,
+  // so a "take-task" hint made Antigravity ask the owner in the middle of an unattended run.
+  const doneBin = path.join(BIN, 'wk-task.mjs'), node = workerNode({ root: path.resolve(BIN, '..') });
   // P2-282: the run line first and the "take --run <id> again" line last in an automation run; the queue after a plain take
   const { head, tail } = briefFrame(meta);
   const runId = meta.run && meta.run.id;
@@ -375,11 +378,11 @@ function buildTaskBrief(meta, dataDir) {
     '- Work ONLY inside the Worktree path above. Never modify the main repository directly on a queued task.',
     '- When `graphify-out/graph.json` exists in the worktree, query it first and run `graphify update .` after edits.',
     '- Do not commit or push. Verify all tests/checks pass, then finish with:',
-    `  "${process.execPath}" "${doneBin}" done ${meta.id} --model-used "${meta.model_used || meta.model || 'claude'}" --note "<concise summary of changes and test results>"`,
+    `  "${node}" "${doneBin}" done ${meta.id} --model-used "${meta.model_used || meta.model || 'claude'}" --note "<concise summary of changes and test results>"`,
     '',
     'Task Specification:',
     taskMd || `# ${meta.title}`,
-    ...tail.map(l => (runId && l.startsWith('Next: ') ? `${l} (command: "${process.execPath}" "${path.join(BIN, 'wk.mjs')}" take-task --run ${runId})` : l)),
+    ...tail.map(l => (runId && l.startsWith('Next: ') ? `${l} (command: "${node}" "${doneBin}" take --run ${runId})` : l)),
   ].join('\n');
 }
 
@@ -421,6 +424,19 @@ function buildHandoffBrief({ ws, snap, sharedEntry, claudeSess, wkSess, engine }
   return lines.join('\n');
 }
 
+// P2-295: what a failed `wk-task take` means here. Exit 7 (work already in flight: max_in_flight, or this run still holds
+// an unfinished task) is a plain "in flight" answer, never an error: no `error` field, kind 'in-flight', the exit code stays 7.
+export const TAKE_IN_FLIGHT = 7;
+export function takeFailed(err) {
+  const code = Number.isInteger(err && err.status) && err.status > 0 ? err.status : 1;
+  const msg = String((err && (err.stderr || err.stdout)) || (err && err.message) || err).trim().split('\n')[0];
+  if (code === TAKE_IN_FLIGHT) {
+    const message = msg || 'A task is already in flight. Finish it first with wk-task done; the next task is offered after done.';
+    return { ok: false, code, kind: 'in-flight', in_flight: true, message };
+  }
+  return { ok: false, code, error: msg || `wk-task take exited ${code}` };
+}
+
 export function getBrief({
   cwd = process.cwd(),
   engine = 'claude',
@@ -456,7 +472,7 @@ export function getBrief({
     return { ok: true, code: 0, kind: 'handoff', workspace: ws, shared: entry, brief };
   }
 
-  // P2-282 automation run: wk-task take --run decides (Stop switch 3, daily cap 4, run budget 6, nothing queued 5); no handoff fallback
+  // P2-282 automation run: wk-task take --run decides (Stop switch 3, daily cap 4, run budget 6, nothing queued 5, in flight 7 = a plain answer); no handoff fallback
   if (claim && run) {
     const takeArgs = [path.join(BIN, 'wk-task.mjs'), 'take', '--json', '--run', String(run)];
     if (run === 'new') {
@@ -470,9 +486,7 @@ export function getBrief({
       const out = execFileSync(process.execPath, takeArgs, { encoding: 'utf8', timeout: 20000, env: { ...process.env, WK_HOME: dataDir }, stdio: ['ignore', 'pipe', 'pipe'] });
       meta = JSON.parse(out.trim());
     } catch (err) {
-      const code = Number.isInteger(err && err.status) && err.status > 0 ? err.status : 1;
-      const msg = String((err && (err.stderr || err.stdout)) || (err && err.message) || err).trim().split('\n')[0];
-      return { ok: false, code, error: msg || `wk-task take exited ${code}` };
+      return takeFailed(err);
     }
     return { ok: true, code: 0, kind: 'task', task_id: meta.id, workspace: meta.repo, worktree: meta.worktree || '', run_id: meta.run ? meta.run.id : '', brief: buildTaskBrief(meta, dataDir) };
   }
@@ -499,9 +513,7 @@ export function getBrief({
         });
         meta = JSON.parse(out.trim());
       } catch (err) {
-        const code = Number.isInteger(err && err.status) && err.status > 0 ? err.status : 1;
-        const msg = String((err && (err.stderr || err.stdout)) || (err && err.message) || err).trim().split('\n')[0];
-        return { ok: false, code, error: msg || `wk-task take exited ${code}` };
+        return takeFailed(err);
       }
     }
     const brief = buildTaskBrief(meta, dataDir);
@@ -593,7 +605,7 @@ if (isMain) {
     } else if (o.cmd === 'brief') {
       const r = getBrief(o);
       if (o.json) console.log(JSON.stringify(r));
-      else console.log(r.ok ? r.brief : r.error);
+      else console.log(r.ok ? r.brief : r.kind === 'in-flight' ? `In flight: ${r.message}` : r.error);
       process.exitCode = r.code;
     } else if (o.cmd === 'status') {
       const r = getStatus(o);

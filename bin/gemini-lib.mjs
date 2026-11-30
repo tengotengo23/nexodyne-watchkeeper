@@ -30,8 +30,13 @@ export const MAX_TITLE = 200, MAX_NOTE = 4000, MAX_DETAIL = 4000, MAX_TEXT = 200
 // ---------------------------------------------------------------- config (defaults when a key is missing)
 const DEFAULTS = {
   default_kind: 'code',
-  max_tasks_per_day: 12,
+  max_tasks_per_day: 0, // 0 = no daily cap (P2-295)
+  max_in_flight: 3, // tasks with status 'taken' at once; 0 = off
+  merge_policy: { default: 'auto', no_test: 'review', test_change: 'review', kinds: { legal: 'ask' }, review_fallback_hours: 24 },
+  upkeep: { max_week_share: 0.1, week_minutes: 5040 },
   test_timeout_min: 10,
+  verify_links: ['node_modules', '.venv', 'venv'], // installed dependencies the check before a merge may borrow (P2-295)
+  verify_budget_s: 60, // one automerge call starts a further check only while it has run less than this; 0 = one check a call
   later_hours: 24,
   sessions_keep: 500,
   hook_pass_decision: 'ask',
@@ -45,13 +50,51 @@ export function config() {
   try { c = JSON.parse(fs.readFileSync(configFile(), 'utf8')); } catch {}
   const o = { ...DEFAULTS, ...(c && typeof c === 'object' ? c : {}) };
   const posInt = (v, d, max) => (Number.isInteger(v) && v > 0 && v <= max ? v : d);
-  o.max_tasks_per_day = posInt(o.max_tasks_per_day, DEFAULTS.max_tasks_per_day, 1000);
+  const nonNegInt = (v, d, max) => (Number.isInteger(v) && v >= 0 && v <= max ? v : d);
+  o.max_tasks_per_day = nonNegInt(o.max_tasks_per_day, DEFAULTS.max_tasks_per_day, 1000);
+  o.max_in_flight = nonNegInt(o.max_in_flight, DEFAULTS.max_in_flight, 100);
+  o.merge_policy = normalizeMergePolicy(o.merge_policy);
+  const u = o.upkeep && typeof o.upkeep === 'object' ? o.upkeep : {};
+  const share = typeof u.max_week_share === 'number' && u.max_week_share >= 0 && u.max_week_share <= 1 ? u.max_week_share : DEFAULTS.upkeep.max_week_share;
+  o.upkeep = { max_week_share: share, week_minutes: posInt(u.week_minutes, DEFAULTS.upkeep.week_minutes, 7 * 24 * 60) };
   o.test_timeout_min = posInt(o.test_timeout_min, DEFAULTS.test_timeout_min, 240);
+  o.verify_links = linkNames(o.verify_links, DEFAULTS.verify_links);
+  // at most 90 s: the checker ends an automerge call after the test timeout plus two minutes
+  o.verify_budget_s = nonNegInt(o.verify_budget_s, DEFAULTS.verify_budget_s, 90);
   o.later_hours = posInt(o.later_hours, DEFAULTS.later_hours, 24 * 30);
   o.sessions_keep = posInt(o.sessions_keep, DEFAULTS.sessions_keep, 100000);
   if (!['allow', 'ask', 'force_ask'].includes(o.hook_pass_decision)) o.hook_pass_decision = 'ask';
   if (!o.routes || typeof o.routes !== 'object' || !o.routes[o.default_kind]) { o.routes = { ...DEFAULTS.routes, ...(o.routes || {}) }; if (!o.routes[o.default_kind]) o.default_kind = 'code'; }
   return o;
+}
+// verify_links: plain top-level folder names only (no path, never .git), at most 20. Not a list: the default. An empty
+// list: the check borrows nothing.
+const plainName = n => typeof n === 'string' && n.length > 0 && n.length <= 64 && !/[\/\\\0]/.test(n) && n !== '.' && n !== '..' && n.toLowerCase() !== '.git';
+function linkNames(v, d) { return Array.isArray(v) ? [...new Set(v.filter(plainName))].slice(0, 20) : [...d]; }
+export const MERGE_POLICIES = ['auto', 'review', 'ask']; // weakest to strictest
+function normalizeMergePolicy(p) {
+  const d = DEFAULTS.merge_policy;
+  const m = p && typeof p === 'object' ? p : {};
+  const pol = (v, def) => (MERGE_POLICIES.includes(v) ? v : def);
+  const kinds = {};
+  const src = m.kinds && typeof m.kinds === 'object' ? m.kinds : d.kinds;
+  for (const [k, v] of Object.entries(src)) if (MERGE_POLICIES.includes(v)) kinds[k] = v;
+  const h = m.review_fallback_hours;
+  return {
+    default: pol(m.default, d.default),
+    no_test: pol(m.no_test, d.no_test),
+    // P2-295 fix A-M2: a change that edits, deletes or switches off existing tests, touches the test runner's settings,
+    // or changes another existing file the test command itself names
+    test_change: pol(m.test_change, d.test_change),
+    kinds,
+    review_fallback_hours: Number.isInteger(h) && h >= 1 && h <= 720 ? h : d.review_fallback_hours,
+  };
+}
+// The strictest of the given policies (ask > review > auto); unknown values are ignored.
+export function strictestPolicy(...ps) {
+  let best = 0;
+  for (const p of ps) { const i = MERGE_POLICIES.indexOf(p); if (i > best) best = i; }
+  return MERGE_POLICIES[best];
 }
 export const kinds = (c = config()) => Object.keys(c.routes);
 

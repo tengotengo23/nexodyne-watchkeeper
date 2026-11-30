@@ -1,4 +1,6 @@
 // P2-273: Watchkeeper's own upkeep may use at most 10% of the week; the steward skips upkeep projects over the cap and `wk status` shows it.
+// P2-295: the shipped scope is now "all" (every automatic visit counts; test/p2-295-upkeep-scope.test.mjs). This file keeps testing the P2-273 rule, which is
+// still there as maintenance.scope "own", so its world names that scope. No assertion changed.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { mkWorld, env, cleanup, NOW0, WEEK_START, HOUR, DAY, iso, ROOT } from './fixtures/world.mjs';
 
-const w0 = mkWorld({ projects: ['watchkeeper', 'alpha'] });
+const w0 = mkWorld({ projects: ['watchkeeper', 'alpha'], config: { maintenance: { scope: 'own' } } });
 for (const k of Object.keys(process.env)) if (/^ANTHROPIC_/.test(k) || /^CLAUDE_CODE_USE_/.test(k) || k === 'CLAUDE_PLUGIN_ROOT') delete process.env[k];
 Object.assign(process.env, env(w0));
 const S = await import('../bin/steward-lib.mjs');

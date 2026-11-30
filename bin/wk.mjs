@@ -43,7 +43,7 @@ const HELP = `Watchkeeper /wk command family
   /wk take-task --run new|<run id>      automation run: about 60 min, at most 6 tasks; exit 6 when it is used
   /wk watch [check|install|uninstall|status]   the 30 s checker: notifies, starts no agent
   /wk env [--json]          this computer (system, shell, node, python, folders) and the commands that suit it
-  /wk setup [--keep|--full] [--dry-run]   set Antigravity for unattended work (no permission prompts, no "Accept all"); reopen Antigravity after
+  /wk setup [--keep|--full] [--dry-run]   set Antigravity for unattended work (no permission prompts, no "Accept all"; routine Watchkeeper commands approved beforehand); reopen Antigravity after
 
 Old names still work: /wk-status, /wk-take-task, /wk-add-task, /wk-suggest, and the
 subcommands overview, heal, tasks, handoff, watchdog, learn, mode, brain, skills, doctor.
@@ -146,6 +146,8 @@ const table = {
   'wk-watch': () => script('wk-watch.mjs', rest),
   status: () => script('wk-status.mjs', rest),
   'wk-status': () => script('wk-status.mjs', rest),
+  notes: () => script('wk-notes.mjs', rest),
+  priorities: () => script('wk-priorities.mjs', rest),
   suggest: () => script('wk-suggest.mjs', rest),
   'wk-suggest': () => script('wk-suggest.mjs', rest),
   help: () => (rest.includes('--json') ? cli(['help', ...rest]) : (process.stdout.write(HELP), 0)),

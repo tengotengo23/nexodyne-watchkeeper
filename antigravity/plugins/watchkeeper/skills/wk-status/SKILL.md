@@ -12,6 +12,8 @@ Run the read-only unified status tool whenever the user asks what this plugin ca
 
 ## Run Status Check
 
+Routine commands are approved beforehand on this machine. Run each one alone and exactly as written: one command per call, no `cd ... &&`, no pipe, no redirect, nothing before the node path. Do not run `wk setup` and do not change permission or hook settings yourself. If Antigravity still refuses or asks, do not loop: unattended, say in one line which command was refused and stop; with the owner present, say so once.
+
 Prefer calling the `watchkeeper_status` MCP tool if available, or run:
 
 ```bash

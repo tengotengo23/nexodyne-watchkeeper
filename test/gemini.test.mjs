@@ -15,7 +15,19 @@ const realKill = path.join(os.homedir(), '.wk', 'KILL');
 const realKillBefore = fs.existsSync(realKill);
 const TASK_ID = /^\d{8}-\d{6}-[a-z0-9-]{1,40}$/, SUG_ID = /^S-\d{8}-\d{6}-[0-9a-f]{4}$/;
 
-function world() {
+// P2-295: a test that needs another config (the old merge card, a daily cap) gets its own plugin root:
+// every entry of the real one is linked, only config/gemini.json is a changed copy
+function pluginRoot(base, over) {
+  const pr = path.join(base, 'plugin'); fs.mkdirSync(path.join(pr, 'config'), { recursive: true });
+  for (const e of fs.readdirSync(root)) if (e !== 'config') fs.symlinkSync(path.join(root, e), path.join(pr, e));
+  for (const e of fs.readdirSync(path.join(root, 'config'))) if (e !== 'gemini.json') fs.symlinkSync(path.join(root, 'config', e), path.join(pr, 'config', e));
+  const c = JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8'));
+  fs.writeFileSync(path.join(pr, 'config', 'gemini.json'), JSON.stringify({ ...c, ...over }));
+  return pr;
+}
+// the owner's OK card and the merge command: merge_policy "ask" keeps them exactly as before P2-295
+const ASK = { config: { merge_policy: { default: 'ask', no_test: 'review', kinds: { legal: 'ask' }, review_fallback_hours: 24 } } };
+function world(opts = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-gem-'));
   const home = path.join(base, 'home'), wk = path.join(home, '.wk'), repo = path.join(base, 'repo'), origin = path.join(base, 'origin.git'), proj = path.join(base, 'proj');
   for (const d of [home, repo, proj]) fs.mkdirSync(d, { recursive: true });
@@ -23,6 +35,7 @@ function world() {
   fs.writeFileSync(gitcfg, '[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
   const env = { ...process.env, HOME: home, WK_HOME: wk, CLAUDE_PROJECT_DIR: proj, GIT_CONFIG_GLOBAL: gitcfg, GIT_CONFIG_NOSYSTEM: '1' };
   delete env.WK_ORCHESTRATION; delete env.CLAUDE_PLUGIN_ROOT; delete env.WK_LANE; delete env.WK_QUARANTINE; delete env.WK_POLICY_SHA256;
+  if (opts.config) env.CLAUDE_PLUGIN_ROOT = pluginRoot(base, opts.config);
   const g = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8', env }).trim();
   execFileSync('git', ['init', '-q', '--bare', origin], { env });
   g(repo, 'init', '-q');
@@ -74,7 +87,7 @@ test('add: id, files 0600 in folders 0700, the route, the guessed kind, and the 
 });
 
 test('the whole flow: take, done, a merge suggestion, OK merges, nothing is pushed', () => {
-  const w = world(), before = w.originRefs();
+  const w = world(ASK), before = w.originRefs();
   const id = w.add('Change the greeting', ['--allow', 'a.txt', '--test', 'grep -q two a.txt', '--kind', 'code']);
   const t = w.task(['take', '--model-used', 'gemini-4-hydrogen-high']);
   assert.equal(t.status, 0, t.stderr);
@@ -113,7 +126,7 @@ test('the whole flow: take, done, a merge suggestion, OK merges, nothing is push
 });
 
 test('the kill switch stops take, done and merge', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Something to do');
   fs.mkdirSync(w.wk, { recursive: true }); fs.writeFileSync(path.join(w.wk, 'KILL'), '');
   const t = w.task(['take']); assert.equal(t.status, 3); assert.match(t.stdout, /Stop switch is on/); assert.equal(w.meta(id).status, 'queued');
@@ -131,7 +144,8 @@ test('the kill switch stops take, done and merge', () => {
 });
 
 test('the daily cap: the 13th take of the day is refused', () => {
-  const w = world();
+  // P2-295: the cap is off by default and at most 3 tasks may be in flight, so this test sets a cap of 12 and no in-flight limit
+  const w = world({ config: { max_tasks_per_day: 12, max_in_flight: 0 } });
   for (let i = 0; i < 13; i++) w.add(`Task number ${i}`);
   for (let i = 0; i < 12; i++) { const r = w.task(['take']); assert.equal(r.status, 0, `take ${i}: ${r.stdout}${r.stderr}`); }
   const r = w.task(['take']); assert.equal(r.status, 4); assert.match(r.stdout, /cap of 12 tasks/);
@@ -161,11 +175,13 @@ test('scope globs: "**" covers nested folders, "*" stays inside one folder name,
 });
 
 test('out of scope: a file outside the allowed globs, or one gates.json excludes, is not merged', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Fix the app', ['--allow', 'src/**']);
   w.task(['take']);
   fs.writeFileSync(path.join(w.wt(id), 'src', 'app.js'), 'export const x = 2;\n');
   fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'sneaky\n');
+  // P2-295: the first two failures keep the task taken (try N of 3); the third ends it
+  for (const n of [1, 2]) { const t = w.task(['done', id]); assert.equal(t.status, 1); assert.match(t.stderr, /Out of scope: a\.txt/); assert.match(t.stderr, new RegExp(`try ${n} of 3`)); assert.equal(w.meta(id).status, 'taken'); assert.equal(w.openSug().length, 0); }
   const d = w.task(['done', id]); assert.equal(d.status, 1); assert.match(d.stderr, /Out of scope: a\.txt/);
   assert.equal(w.meta(id).status, 'out-of-scope');
   const v = JSON.parse(fs.readFileSync(path.join(w.wk, 'tasks', id, 'verify.json'), 'utf8')); assert.deepEqual(v.out_of_scope, ['a.txt']); assert.deepEqual(v.files.sort(), ['a.txt', 'src/app.js']);
@@ -177,14 +193,16 @@ test('out of scope: a file outside the allowed globs, or one gates.json excludes
   const id2 = w.add('Anything goes');
   w.task(['take']);
   fs.writeFileSync(path.join(w.wt(id2), '.env'), 'X=1\n');
-  assert.equal(w.task(['done', id2]).status, 1); assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.wk, 'tasks', id2, 'verify.json'), 'utf8')).out_of_scope, ['.env']);
+  assert.equal(w.task(['done', id2]).status, 1); assert.equal(w.meta(id2).status, 'taken'); assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.wk, 'tasks', id2, 'verify.json'), 'utf8')).out_of_scope, ['.env']);
 });
 
 test('a failed test: status failed, a plain suggestion, nothing committed; a fix passes', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Make the check pass', ['--test', 'grep -q fixed a.txt || { echo "not fixed yet"; exit 3; }']);
   w.task(['take']);
   fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'still broken\n');
+  // P2-295: the first two failures keep the task taken (try N of 3); the third ends it
+  for (const n of [1, 2]) { const t = w.task(['done', id]); assert.equal(t.status, 1); assert.match(t.stderr, /exited 3/); assert.match(t.stderr, new RegExp(`try ${n} of 3`)); assert.equal(w.meta(id).status, 'taken'); assert.equal(w.openSug().length, 0); }
   const d = w.task(['done', id]); assert.equal(d.status, 1); assert.match(d.stderr, /exited 3/); assert.match(d.stderr, /not fixed yet/);
   const m = w.meta(id); assert.equal(m.status, 'failed'); assert.equal(m.commit, null);
   assert.equal(w.g(w.wt(id), 'rev-parse', 'HEAD'), m.base, 'nothing committed');
@@ -211,7 +229,7 @@ test('no change: status no-change, the worktree is removed', () => {
 });
 
 test('merge refuses while the repository has uncommitted changes to a touched file', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Edit a', ['--allow', 'a.txt']);
   w.task(['take']); fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'gemini\n'); assert.equal(w.task(['done', id]).status, 0);
   fs.writeFileSync(path.join(w.repo, 'a.txt'), 'owner was editing\n');
@@ -227,7 +245,7 @@ test('merge refuses while the repository has uncommitted changes to a touched fi
 });
 
 test('a conflict is undone cleanly and reported', () => {
-  const w = world(), before = w.originRefs();
+  const w = world(ASK), before = w.originRefs();
   const id = w.add('Edit a too', ['--allow', 'a.txt']);
   w.task(['take']); fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'gemini\n'); assert.equal(w.task(['done', id]).status, 0);
   fs.writeFileSync(path.join(w.repo, 'a.txt'), 'owner\n'); w.g(w.repo, 'commit', '-q', '-am', 'owner change');
@@ -246,7 +264,7 @@ test('a conflict is undone cleanly and reported', () => {
 });
 
 test('discard keeps change.diff; No on a merge suggestion discards', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Half done');
   w.task(['take']); fs.writeFileSync(path.join(w.wt(id), 'new.txt'), 'draft\n');
   const d = w.task(['discard', id]); assert.equal(d.status, 0); assert.match(d.stdout, /kept in its change\.diff/);
@@ -412,13 +430,13 @@ const refusedUnchanged = (w, id, sid, head, re) => {
 };
 
 test('M1: a rename out of src/ into an allowed folder is out of scope (the deletion of src/core.js counts)', () => {
-  const w = world();
+  const w = world(ASK);
   fs.writeFileSync(path.join(w.repo, 'src', 'core.js'), 'export const core = 1;\n'); w.g(w.repo, 'add', '-A'); w.g(w.repo, 'commit', '-q', '-m', 'core');
   const id = w.add('Move docs', ['--allow', 'docs/**']);
   w.task(['take']);
   fs.mkdirSync(path.join(w.wt(id), 'docs')); w.g(w.wt(id), 'mv', 'src/core.js', 'docs/core.js');
   const d = w.task(['done', id]); assert.equal(d.status, 1); assert.match(d.stderr, /Out of scope: .*src\/core\.js/);
-  assert.equal(w.meta(id).status, 'out-of-scope');
+  assert.match(d.stderr, /try 1 of 3/); assert.equal(w.meta(id).status, 'taken', 'P2-295: the first failure keeps the task taken');
   const v = JSON.parse(fs.readFileSync(path.join(w.wk, 'tasks', id, 'verify.json'), 'utf8'));
   assert.deepEqual(v.out_of_scope, ['src/core.js']); assert.deepEqual(v.files.sort(), ['docs/core.js', 'src/core.js']);
   assert.match(fs.readFileSync(path.join(w.wk, 'tasks', id, 'change.diff'), 'utf8'), /^deleted file mode/m, 'the diff shows the deletion, not a rename');
@@ -426,7 +444,7 @@ test('M1: a rename out of src/ into an allowed folder is out of scope (the delet
 });
 
 test('M2: merge refuses a tampered meta.commit, a commit on a planted base, and a tampered change.diff; it changes nothing', () => {
-  const w = world();
+  const w = world(ASK);
   const { id, sid, head } = verifiedDocsTask(w);
   const wt = w.wt(id), m = w.meta(id), diff = path.join(w.wk, 'tasks', id, 'change.diff'), saw = fs.readFileSync(diff);
   // the reviewer's rv-tamper: a src commit on top of the verified one, its sha written into meta.json
@@ -471,7 +489,7 @@ test('M2: change.diff is exactly the committed diff, even when Gemini committed 
 });
 
 test('M2: a meta.worktree pointing at another linked worktree is never used; that worktree stays untouched', () => {
-  const w = world();
+  const w = world(ASK);
   const other = path.join(w.base, 'owner-wt'); w.g(w.repo, 'worktree', 'add', '-q', '--detach', other);
   fs.writeFileSync(path.join(other, 'unsaved.txt'), 'the owner\'s work in progress\n');
   const untouched = () => { assert.ok(fs.existsSync(other)); assert.equal(fs.readFileSync(path.join(other, 'unsaved.txt'), 'utf8'), 'the owner\'s work in progress\n'); assert.ok(w.g(w.repo, 'worktree', 'list').includes(other)); };
@@ -511,7 +529,7 @@ test('S3: git hook folders (.husky, .githooks, core.hooksPath) are out of scope 
 });
 
 test('S4: staged changes in the repository: a plain refusal, nothing changes; after unstaging, OK merges', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Edit a', ['--allow', 'a.txt']);
   w.task(['take']); fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'gemini\n'); assert.equal(w.task(['done', id]).status, 0);
   fs.writeFileSync(path.join(w.repo, 'other.txt'), 'staged\n'); w.g(w.repo, 'add', 'other.txt');
@@ -525,7 +543,7 @@ test('S4: staged changes in the repository: a plain refusal, nothing changes; af
 });
 
 test('S8: OK on a task merged elsewhere records the answer, replies "Already merged." and clears the suggestion', () => {
-  const w = world();
+  const w = world(ASK);
   const id = w.add('Edit a', ['--allow', 'a.txt']);
   w.task(['take']); fs.writeFileSync(path.join(w.wt(id), 'a.txt'), 'two\n'); assert.equal(w.task(['done', id]).status, 0);
   const sid = w.openSug()[0].id;

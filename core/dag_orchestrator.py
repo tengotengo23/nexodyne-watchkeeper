@@ -852,7 +852,9 @@ class DagRunner:
         # P2-272 4B: --from names the real source; the panel sets WK_DAG_FROM=owner when the owner clicked "Run these steps".
         src = self.env.get("WK_DAG_FROM", "claude")
         src = src if src in ("claude", "owner") else "claude"
-        cmd += ["--test", n["verifyCmd"], "--from", src, "--text", text]
+        # P2-295 A-M3: a step is never merged by the queue on its own; the run's own gate ("only a passed run can be
+        # merged") decides, so the step is queued with --merge ask (the behaviour before P2-295).
+        cmd += ["--test", n["verifyCmd"], "--from", src, "--merge", "ask", "--text", text]
         r = self._proc(cmd, run_id=run_id, what=f"{nid}:queue", timeout=60)
         tid = (r.stdout or "").strip().splitlines()[-1].strip() if (r.stdout or "").strip() else ""
         if r.returncode != 0 or not tid or not TASK_ID_RE.match(tid):

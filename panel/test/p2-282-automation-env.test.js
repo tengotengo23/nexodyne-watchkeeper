@@ -23,18 +23,54 @@ test('automationText fills <budget>, <ABS> and the schedule from the config', ()
   assert.ok(t.includes('Watchkeeper never installs or switches on an automation: you do, and you can stop it at any time.'));
   // P2-289: no hand run to collect permissions; the install sets Antigravity, and the fix names this folder
   assert.ok(!t.includes('once by hand'));
-  assert.ok(t.includes('does not ask for permission or "Accept all"') && t.includes('node /opt/wk/bin/wk.mjs setup'));
+  assert.ok(t.includes("Watchkeeper's setup approves its own routine commands in Antigravity beforehand") && t.includes('Antigravity\'s own safety check can still ask now and then; Watchkeeper leaves that check alone.') && t.includes('node /opt/wk/bin/wk.mjs setup'));
   assert.ok(t.includes('uses quota even when the queue is empty'));
   assert.ok(t.includes('about 45 minutes: several small ones or one big one, at most 5.'));
   assert.ok(t.includes('What stays: 9 tasks a day (config/gemini.json max_tasks_per_day), the Stop switch (~/.wk/KILL: with it'));
-  assert.ok(t.trimEnd().endsWith('and your review and merge in this panel.'));
+  assert.ok(t.trimEnd().endsWith('an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).'));
+  assert.ok(!t.includes('your review and merge'));
+  assert.ok(t.includes('Another way: in one Antigravity conversation, type /schedule /wk-take-task. That timer checks the queue for as long as the conversation stays open.'));
+});
+
+test('automationText: a cap of 0 or none says no number of tasks a day', () => {
+  for (const extra of [{ max_tasks_per_day: 0 }, { max_tasks_per_day: undefined }]) {
+    const t = D.automationText(g(extra), '/opt/wk', 'UTC');
+    assert.ok(!/tasks a day/.test(t));
+    assert.ok(t.includes('What stays: the Stop switch ('));
+  }
+  const t12 = D.automationText(g({ max_tasks_per_day: 12 }), '/opt/wk', 'UTC');
+  assert.ok(t12.includes('What stays: 12 tasks a day (config/gemini.json max_tasks_per_day), the Stop switch ('));
+});
+
+test('automationText: <NODE> becomes the node path in the grants record, else plain node', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-node-'));
+  const plug = path.join(tmp, 'plug'); fs.mkdirSync(path.join(plug, 'config'), { recursive: true });
+  fs.writeFileSync(path.join(plug, 'config', 'gemini.json'), '{}');
+  const data = path.join(tmp, 'data'); fs.mkdirSync(data);
+  const prompt = 'Run `<NODE> <ABS>/bin/wk-task.mjs inbox --brief`. <desk_rules>.';
+  const rec = (o) => fs.writeFileSync(path.join(data, 'antigravity-grants.json'), typeof o === 'string' ? o : JSON.stringify(o));
+  const text = () => D.automationText({ ...D.readGeminiConfig(plug, data), prompt, desk_rules: 'r' }, plug, 'UTC');
+  assert.equal(D.readGeminiConfig(plug, data).node, '');
+  assert.ok(text().includes('Run `node ' + plug + '/bin/wk-task.mjs inbox --brief`.'));
+  rec({ added: [], root: plug, node: '/opt/n/bin/node', updated_at: 'x' });
+  assert.equal(D.readGeminiConfig(plug, data).node, '/opt/n/bin/node');
+  assert.ok(text().includes('Run `/opt/n/bin/node ' + plug + '/bin/wk-task.mjs'));
+  rec({ root: plug, node: '/opt/my node/bin/node' });
+  assert.ok(text().includes("Run `'/opt/my node/bin/node' " + plug));
+  for (const bad of ['{not json', { root: plug, node: 'node' }, { root: plug, node: '/a\n/b' }, { root: path.join(tmp, 'other'), node: '/opt/n/bin/node' }, { node: '/opt/n/bin/node' }]) {
+    rec(bad);
+    assert.equal(D.readGeminiConfig(plug, data).node, '', JSON.stringify(bad));
+    assert.ok(text().includes('Run `node ' + plug + '/bin/wk-task.mjs'));
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
 });
 
 test('automationText with the shipped config keeps no placeholder and the numbers come from the file', () => {
   const c = D.readGeminiConfig(root);
   const t = D.automationText(c, '/opt/wk', 'UTC');
   assert.ok(!/<budget>|<ABS>|<desk_rules>/.test(t));
-  assert.ok(t.includes(`${real.max_tasks_per_day} tasks a day`));
+  assert.ok(real.max_tasks_per_day ? t.includes(`${real.max_tasks_per_day} tasks a day`) : !t.includes('tasks a day'));
+  assert.ok(!t.includes('<NODE>'));
   assert.ok(t.includes(real.automation_schedule.default) && t.includes(real.automation_schedule.quiet));
 });
 

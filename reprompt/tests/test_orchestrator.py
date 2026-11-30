@@ -556,7 +556,7 @@ class DecisionWordsFollowTheChannelTests(unittest.TestCase):
         pace = self._decide("gemini_api", False, watchkeeper_pace={"available": True, "claude_limit_exhausted": True})
         self.assertEqual(
             pace["reason_summary"],
-            "Claude Code limits exhausted (Watchkeeper meter); the task is sent to Gemini with your own API key.",
+            "Claude Code limits exhausted (Watchkeeper usage reading); the task is sent to Gemini with your own API key.",
         )
 
     def test_under_claude_code_and_on_the_queue_channel_the_words_say_queued(self) -> None:
@@ -571,7 +571,7 @@ class DecisionWordsFollowTheChannelTests(unittest.TestCase):
                 pace = self._decide(channel, under_claude, watchkeeper_pace={"available": True, "claude_limit_exhausted": True})
                 self.assertEqual(
                     pace["reason_summary"],
-                    "Claude Code limits exhausted (Watchkeeper meter); the task is queued for Antigravity (wk-task), never run here.",
+                    "Claude Code limits exhausted (Watchkeeper usage reading); the task is queued for Antigravity (wk-task), never run here.",
                 )
 
     def test_gemini_api_under_claude_code_is_queued_and_never_sent(self) -> None:

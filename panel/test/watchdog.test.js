@@ -165,12 +165,21 @@ test('wk-task doneTask kills entire hung test process group including grandchild
     });
     const taken = takeTask({ id: meta.id });
     fs.writeFileSync(path.join(taken.worktree, 'a.txt'), 'v2\n');
+    // P2-295: a failed done keeps the task for the first two tries (taken, counter 1 and 2); the third ends it
     const res = doneTask({ id: meta.id });
     assert.equal(res.code, 1);
-    assert.equal(res.m.status, 'failed');
+    assert.equal(res.m.status, 'taken');
+    assert.equal(res.m.done_tries, 1);
     await new Promise(r => setTimeout(r, 120));
     const gcPid = Number(fs.readFileSync(gcPidFile, 'utf8').trim());
     assert.equal(pidAlive(gcPid), false, 'hung test grandchild process must be terminated');
+    const res2 = doneTask({ id: meta.id });
+    assert.equal(res2.code, 1);
+    assert.equal(res2.m.status, 'taken');
+    assert.equal(res2.m.done_tries, 2);
+    const res3 = doneTask({ id: meta.id });
+    assert.equal(res3.code, 1);
+    assert.equal(res3.m.status, 'failed');
   } finally {
     if (prevEnv.WK_HOME === undefined) delete process.env.WK_HOME;
     else process.env.WK_HOME = prevEnv.WK_HOME;

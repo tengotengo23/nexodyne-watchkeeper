@@ -189,7 +189,8 @@ export class Seen {
 }
 
 // ------------------------------------------------------------------ the allowlist (v1)
-export const DECIDE_KINDS = ['ping', 'answer', 'later', 'suggestion', 'task', 'send', 'stop-on', 'remote-off', 'job-stop'];
+export const DECIDE_KINDS = ['ping', 'answer', 'later', 'suggestion', 'task', 'send', 'stop-on', 'remote-off', 'job-stop',
+  'approve-all', 'push-on', 'push-off', 'push-test'];   // P2-295
 export const PROMPT_KINDS = ['job-start', 'job-reply', 'stop-off'];
 export const MODELS = ['sonnet', 'opus', 'fable', 'haiku'];
 export const MODES = ['auto', 'acceptEdits', 'plan'];
@@ -200,9 +201,16 @@ export const CRED_ID = /^[A-Za-z0-9_-]{16,1400}$/;
 const SUGGESTION_ID = /^S-\d{8}-\d{6}-[0-9a-f]{4}$/;
 const QUESTION_N = /^[1-9]\d{0,5}$/;
 const QUESTION_HASH = /^[0-9a-f]{16}$/;
+const REMOVAL_ID = /^[A-Za-z0-9._-]{1,80}$/;
+const B64U_KEY = /^[A-Za-z0-9_-]{16,100}$/;
 // A question's fingerprint: the first 16 lowercase hex characters of SHA-256 over the UTF-8 bytes of its text exactly as pushed
 // (after the scrub). The push puts it on questions.items[i].h; the phone sends it back as args.q; the Mac compares before acting.
-export function questionHash(text) { return crypto.createHash('sha256').update(Buffer.from(String(text ?? ''), 'utf8')).digest('hex').slice(0, 16); }
+// P2-295 (C-N5): with a recommended answer, the hash covers "<text>\nRecommended: <rec>", the same as the panel's cardHash, so a
+// changed recommendation is a changed question. Without one it is the text alone (old hashes stay valid).
+export function questionHash(text, rec) {
+  const t = String(text ?? '') + (typeof rec === 'string' && rec ? '\nRecommended: ' + rec : '');
+  return crypto.createHash('sha256').update(Buffer.from(t, 'utf8')).digest('hex').slice(0, 16);
+}
 const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]/;
 
 const str = (v, max, { oneLine = false, empty = false } = {}) => typeof v === 'string' && v.length <= max && (empty || v.trim().length > 0)
@@ -214,7 +222,26 @@ const qn = v => (typeof v === 'string' || isInt(v)) && QUESTION_N.test(String(v)
 export function checkArgs(kind, a) {
   if (!isObj(a)) return false;
   switch (kind) {
-    case 'ping': case 'stop-on': case 'stop-off': case 'remote-off': return Object.keys(a).length === 0;
+    case 'ping': case 'stop-on': case 'stop-off': case 'remote-off': case 'push-off': case 'push-test': return Object.keys(a).length === 0;
+    // P2-295: Go-ahead to all from the phone: 1 to 50 cards, each bound to its text by its hash; no card twice
+    case 'approve-all': {
+      if (!onlyKeys(a, ['items']) || !Array.isArray(a.items) || a.items.length < 1 || a.items.length > 50) return false;
+      const seen = new Set();
+      for (const x of a.items) {
+        if (!isObj(x) || Object.keys(x).length !== 3 || !onlyKeys(x, ['t', 'id', 'h'])) return false;
+        if (typeof x.h !== 'string' || !QUESTION_HASH.test(x.h) || typeof x.id !== 'string') return false;
+        if (x.t === 'q' ? !qn(x.id) : x.t === 's' ? !SUGGESTION_ID.test(x.id) : x.t === 'r' ? !REMOVAL_ID.test(x.id) : true) return false;
+        const k = `${x.t}:${x.id}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+      }
+      return true;
+    }
+    // P2-295: a phone's Web Push subscription (the browser's endpoint and its two public keys)
+    case 'push-on': return onlyKeys(a, ['endpoint', 'p256dh', 'auth']) && typeof a.endpoint === 'string' && a.endpoint.length <= 2048
+      && a.endpoint.startsWith('https://') && str(a.endpoint, 2048, { oneLine: true })
+      && typeof a.p256dh === 'string' && a.p256dh.length <= 100 && B64U_KEY.test(a.p256dh)
+      && typeof a.auth === 'string' && a.auth.length <= 40 && B64U_KEY.test(a.auth);
     case 'answer': {
       if (!onlyKeys(a, ['n', 'q', 'text', 'use_recommended', 'confirmed']) || !qn(a.n)) return false;
       if (typeof a.q !== 'string' || !QUESTION_HASH.test(a.q)) return false;   // bound to the question's text, not only its number

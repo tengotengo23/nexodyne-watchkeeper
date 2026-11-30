@@ -128,17 +128,23 @@ class GeminiChainTests(_ChainBase):
         self.assertIn("(20261125-090100-held)", hook_bus._bridge_stop_reason_ag(_payload()))
 
     def test_day_cap(self) -> None:
+        # P2-295 G: the cap is max_tasks_per_day from config (0 = no cap, the default); set to 12 here.
+        cfg = dict(hook_bus._gemini_config(), max_tasks_per_day=12)
         now = dt.datetime.now().astimezone().isoformat()
         for i in range(12):
             self.task(f"20261125-08{i:02d}00-taken", status="done", taken_at=now)
         self.task("20261125-090000-next")
-        self.assertEmpty()
+        with mock.patch.object(hook_bus, "_gemini_config", return_value=cfg):
+            self.assertEmpty()
 
     def test_chain_cap_three_an_hour_per_conversation(self) -> None:
+        # P2-295 D: the cap is chain_cap_per_hour from config (default 12); set to 3 here.
+        cfg = dict(hook_bus._gemini_config(), chain_cap_per_hour=3)
         self.task("20261125-090000-only")
-        got = [hook_bus._bridge_stop_reason_ag(_payload()) for _ in range(4)]
-        self.assertEqual([bool(g) for g in got], [True, True, True, False])
-        self.assertTrue(hook_bus._bridge_stop_reason_ag(_payload(conversationId="conv-2")))
+        with mock.patch.object(hook_bus, "_gemini_config", return_value=cfg):
+            got = [hook_bus._bridge_stop_reason_ag(_payload()) for _ in range(4)]
+            self.assertEqual([bool(g) for g in got], [True, True, True, False])
+            self.assertTrue(hook_bus._bridge_stop_reason_ag(_payload(conversationId="conv-2")))
         self.assertEqual(len(self.crossings()), 4)
 
     def test_empty_rules_and_errors_fail_closed(self) -> None:

@@ -15,22 +15,28 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.learning_engine import (  # noqa: E402
-    build_learning_context,
-    detect_and_record_correction,
-    infer_language,
-    ingest_correction,
-    promote_session_snippets_on_test_pass,
-    scan_workspace_for_corrections,
-    track_agent_edit,
-)
-from core.snippet_store import (  # noqa: E402
-    SnippetStore,
-    is_kill_switch_active,
-    resolve_db_path,
-    resolve_learning_dir,
-)
-from core.state_store import read_json_safe, atomic_write_json  # noqa: E402
+try:  # P2-295: a broken import must still give Antigravity a JSON object.
+    from core.learning_engine import (  # noqa: E402
+        build_learning_context,
+        detect_and_record_correction,
+        infer_language,
+        ingest_correction,
+        promote_session_snippets_on_test_pass,
+        scan_workspace_for_corrections,
+        track_agent_edit,
+    )
+    from core.snippet_store import (  # noqa: E402
+        SnippetStore,
+        is_kill_switch_active,
+        resolve_db_path,
+        resolve_learning_dir,
+    )
+    from core.state_store import read_json_safe, atomic_write_json  # noqa: E402
+except Exception:  # pragma: no cover - exercised by the shape test
+    if __name__ == "__main__" and (sys.argv[1:2] or [""])[0] in ("PostToolUse", "PreInvocation", "Stop"):
+        print("{}")
+        raise SystemExit(0)
+    raise
 
 TRIVIAL_ACK_RE = re.compile(r"^\s*(?:ok|okay|yes|no|y|n|thanks|thank you|cool|great|done|continue|go|1|2)\s*[.!]?\s*$", re.IGNORECASE)
 WRITE_TOOL_NAMES = {
@@ -132,20 +138,22 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
 
     atomic_write_json(dedup_path, {"last_prompt_hash": prompt_hash})
-    s_cnt = len(ctx.get("snippets") or [])
-    h_cnt = len(ctx.get("heuristics") or [])
-    return {
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": ctx["markdown"],
-                    "metadata": {
-                        "user_markdown": f"🧠 Watchkeeper Memory: {s_cnt} verified snippet(s) · {h_cnt} learned heuristic(s) ({ctx['latency_ms']:.1f}ms)"
-                    },
-                }
-            }
-        ]
-    }
+    return pre_invocation_output(ctx.get("markdown"))
+
+
+def pre_invocation_output(text: Any) -> dict[str, Any]:
+    """P2-295: the PreInvocation answer Antigravity can read.
+
+    Antigravity's hook caller scrubs the answer as a protobuf message and, in
+    the builds logged from 22 to 29 Nov, panics on any map field whose values
+    are strings ("type mismatch: cannot convert string to message"). The
+    `metadata` map (`user_markdown`) is such a field, so the step carries only
+    the nested systemMessage text, always a string, and nothing else.
+    """
+    text = "" if text is None else str(text)
+    if not text.strip():
+        return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}], "terminationBehavior": ""}
 
 
 def _handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
@@ -240,13 +248,15 @@ def main() -> int:
             payload = {}
 
         if mode == "PostToolUse":
-            print(json.dumps(_handle_post_tool_use(payload), ensure_ascii=False))
+            out = _handle_post_tool_use(payload)
         elif mode == "PreInvocation":
-            print(json.dumps(_handle_pre_invocation(payload), ensure_ascii=False))
+            out = _handle_pre_invocation(payload)
         elif mode == "Stop":
-            print(json.dumps(_handle_stop(payload), ensure_ascii=False))
+            out = _handle_stop(payload)
         else:
-            print("{}")
+            out = {}
+        # P2-295: one JSON object on stdout, ASCII only, never a bare string.
+        print(json.dumps(out if isinstance(out, dict) else {}, ensure_ascii=True))
         return 0
     except Exception as exc:
         if is_cli_action:

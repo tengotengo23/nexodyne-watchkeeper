@@ -604,7 +604,7 @@ function decideRoute({
   }
   if (gHealthy && !cHealthy) {
     if (watchkeeperLimitExhausted) {
-      return buildDecision("gemini", "fallback_rate_limited", `Claude Code limits reached (Watchkeeper meter); ${gVerb.toLowerCase()} ${gWhere}.`, null, false, null, true);
+      return buildDecision("gemini", "fallback_rate_limited", `Claude Code limits reached (Watchkeeper usage reading); ${gVerb.toLowerCase()} ${gWhere}.`, null, false, null, true);
     }
     const code = cSnap.in_cooldown || cSnap.is_saturated ? "fallback_rate_limited" : "fallback_unavailable";
     return buildDecision("gemini", code, `${gVerb} ${gDirect ? gWhere : "for Antigravity"} because Claude is ${code === "fallback_rate_limited" ? "in cooldown or at its quota cap" : "not configured"}.`, null, false, null, code === "fallback_rate_limited");

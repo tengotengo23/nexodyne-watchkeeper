@@ -63,7 +63,7 @@ test('the view: strict CSP, data on ready, inbox and kill switch', async t => {
   assert.equal(view.webview.options.enableScripts, true);
   await until(() => view.posted.some(m => m.type === 'data'));
   const first = view.posted.find(m => m.type === 'data');
-  assert.match(first.sections.pace, /No meter reading yet/);
+  assert.match(first.sections.pace, /No usage reading yet/);
   assert.match(first.sections.sessions, /No Claude sessions folder found/);
 
   await view.send({ cmd: 'send', kind: 'rule', text: 'Use Haiku for log reading' });
@@ -282,7 +282,7 @@ function hostileFixture(prefix) {
   return { w, ws, orch, plugin, data, runs };
 }
 const RUN_MESSAGES = [{ cmd: 'answerQuestion', n: '3', useRecommended: true }, { cmd: 'answerQuestion', n: '3', text: 'yes' }, { cmd: 'decideSuggestion', id: 'S-20261114-100000-abcd', choice: 'ok' },
-  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
+  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'undoTask', id: '20261130-120001-aaaa', confirmed: true }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
   { cmd: 'jobReply', job: 'J-20261114-1000-abcd', prompt: 'hi' }, { cmd: 'jobStop', job: 'J-20261114-1000-abcd' }, { cmd: 'trustKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'rejectKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'remoteOn' }, { cmd: 'remoteOff' },
   { cmd: 'repromptRewrite', draft: 'fix bug', target: 'antigravity', mode: 'balanced', skills: '' }, { cmd: 'repromptSend', text: 'fix bug', target: 'antigravity' }, { cmd: 'orchestrateRun', prompt: 'check logs', prefer: 'auto' }, { cmd: 'skillsSync' },
   { cmd: 'chatDraft', prompt: 'fix bug', confirmBeforeGo: true }, { cmd: 'chatConfirm', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' }, { cmd: 'chatSendToIde', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' },
@@ -292,7 +292,9 @@ const RUN_MESSAGES = [{ cmd: 'answerQuestion', n: '3', useRecommended: true }, {
   { cmd: 'dagRun', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456' }, { cmd: 'dagStop', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456' },
   { cmd: 'dagMerge', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456' }, { cmd: 'dagCheck', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456' },
   // P2-278: the API keys box (save, check, remove) runs something too, so an untrusted folder refuses it
-  { cmd: 'apiKeySave', provider: 'gemini', key: 'AIza' + 'FAKE' + 'x'.repeat(31) }, { cmd: 'apiKeyCheck', provider: 'claude' }, { cmd: 'apiKeyRemove', provider: 'gemini' }];
+  { cmd: 'apiKeySave', provider: 'gemini', key: 'AIza' + 'FAKE' + 'x'.repeat(31) }, { cmd: 'apiKeyCheck', provider: 'claude' }, { cmd: 'apiKeyRemove', provider: 'gemini' },
+  // P2-295: Go-ahead to all approves cards, so an untrusted folder refuses it
+  { cmd: 'approveAll' }];
 
 // Copy review must 7: a workspace's own orchestration/nx is never run, and its questions are not listed; only remote.json names that folder.
 test('a workspace that ships orchestration/nx: its questions are not listed and its nx never runs', async () => {

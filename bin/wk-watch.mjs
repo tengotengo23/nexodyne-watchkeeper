@@ -3,6 +3,9 @@
 //   check [--json]       one pass: count queued tasks for Gemini and unread handoffs, write watch.json, notify new items once,
 //                        and about every 5 minutes run the watchdog's recover pass for tasks only (`recover --surface task`,
 //                        at most 10 minutes, then SIGTERM): a task the checker itself saw quiet long enough is requeued.
+//                        P2-295: then the merge pass (`wk-task automerge --all --json`, same limit), the stuck alert, the
+//                        merge-wait cards (settings in config/gemini.json: stuck_after_min, stuck_repeat_h, quiet_hours,
+//                        notify_new_tasks, merge_wait_alert_h; the cards it made are kept in bridge/watch-cards.json).
 //   install | uninstall  the scheduler that runs `check` every 30 s: a LaunchAgent on macOS, a systemd user timer on Linux;
 //                        on Windows a Task Scheduler task (WatchkeeperWatch) every 60 s, its shortest step. install --print
 //                        shows the Windows command without running it.
@@ -10,13 +13,15 @@
 // It never starts or drives agy, Antigravity, claude, gemini or any model: the owner (or an automation the owner set up in
 // the agent itself) types /wk-take-task. With the Stop switch (KILL) on, `check` does nothing at all.
 // Env (tests): WK_HOME, WK_LAUNCH_AGENTS, WK_LAUNCHCTL, WK_SYSTEMD_USER_DIR, WK_SYSTEMCTL, WK_SCHTASKS, WK_WATCH_PLATFORM (darwin|linux|win32),
-//   WK_WATCH_RECOVER_S (300; 0 turns the recover pass off), WK_WATCH_NOTIFY=0 (no notifications).
+//   WK_WATCH_RECOVER_S (300; 0 turns the recover and merge passes off), WK_WATCH_NOTIFY=0 (no notifications),
+//   WK_WATCH_WATCHDOG_MODULE and WK_WATCH_TASK_SCRIPT (P2-295: a fake watchdog module and a fake wk-task for tests),
+//   WK_WATCH_CONFIG (P2-295: a JSON file read instead of config/gemini.json, for tests).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { holdOf, heldTasks, pruneBridge, readCrossings, waitRoute, isOn, geminiChainOn, offered1h } from './wk-bridge.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { holdOf, heldTasks, pruneBridge, readCrossings, waitRoute, isOn, geminiChainOn, offered1h, gemConfig } from './wk-bridge.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'wk-watch.mjs');
@@ -153,8 +158,13 @@ export const words = {
 export const RECOVER_ARGS = ['recover', '--surface', 'task', '--json'];
 export const RECOVER_OPTS = { timeoutMs: 10 * 60 * 1000, killSignal: 'SIGTERM' };
 export const NOTIFY_MAX = 3;
+// P2-295: the watcher tells the watchdog how often it runs this pass (--cadence-ms), so the quiet clock never counts the
+// time between two passes as silence. RECOVER_ARGS stays as it was for older callers.
+export const recoverArgs = (ms = recoverEveryMs()) => [...RECOVER_ARGS, '--cadence-ms', String(Math.max(0, Math.round(ms)))];
+// WK_WATCH_WATCHDOG_MODULE is the tests' seam: a module with the same runWatchdogCli(argv, opts).
+const watchdogModule = () => process.env.WK_WATCH_WATCHDOG_MODULE ? pathToFileURL(path.resolve(process.env.WK_WATCH_WATCHDOG_MODULE)).href : './wk-watchdog.mjs';
 async function recover() {
-  const { runWatchdogCli } = await import('./wk-watchdog.mjs');
+  const { runWatchdogCli } = await import(watchdogModule());
   const w = process.stdout.write, e = process.stderr.write;
   let out = '';
   process.stdout.write = c => { out += c; return true; };
@@ -162,20 +172,659 @@ async function recover() {
   let code;
   // P2-276 review: tasks only (jobs and processes are left to the owner's own commands); up to 10 minutes, as a
   // backup can take a while, then SIGTERM; WK_WATCHDOG_CLI_TIMEOUT_MS overrides the limit.
-  try { code = runWatchdogCli(RECOVER_ARGS, RECOVER_OPTS); } finally { process.stdout.write = w; process.stderr.write = e; }
+  try { code = runWatchdogCli(recoverArgs(), RECOVER_OPTS); } finally { process.stdout.write = w; process.stderr.write = e; }
   let parsed = null;
   try { parsed = JSON.parse(out); } catch {}
   const recovered = Array.isArray(parsed?.recovered) ? parsed.recovered : [];
   return { code: typeof code === 'number' ? code : null, actions: recovered.map(r => `${r.action}:${r.id}`).slice(0, 20) };
 }
 
+// ---------------------------------------------------------------- the merge pass (P2-295)
+// After each recover pass: wk-task automerge --all --json, in its own process, for test_timeout_min + 2 minutes (one call
+// always runs the first check it meets and starts a further one only inside its time budget, contract (d); W3), then
+// SIGTERM. Its output
+// is captured, so `check --json` still prints one JSON object. It never throws: a failure is kept as the result.
+export const AUTOMERGE_ARGS = ['automerge', '--all', '--json'];
+export const AUTOMERGE_OPTS = { timeoutMs: 10 * 60 * 1000, killSignal: 'SIGTERM' };
+const taskScript = () => path.resolve(process.env.WK_WATCH_TASK_SCRIPT || path.join(HERE, 'wk-task.mjs'));
+// W3: the child's time limit, test_timeout_min (config/gemini.json, through watchCfg) plus 2 minutes.
+export const mergeTimeoutMs = cfg => ((intIn(cfg?.test_timeout_min, 1, 240, 10)) + 2) * 60e3;
+export function automerge(timeoutMs = AUTOMERGE_OPTS.timeoutMs) {
+  return new Promise(res => {
+    let child;
+    try {
+      child = execFile(process.execPath, [taskScript(), ...AUTOMERGE_ARGS], { timeout: timeoutMs, killSignal: AUTOMERGE_OPTS.killSignal,
+        maxBuffer: 8 * 1024 * 1024, windowsHide: true, encoding: 'utf8' }, (err, stdout) => {
+        let code = 0;
+        if (err) code = err.killed || err.signal ? 124 : (typeof err.code === 'number' ? err.code : 1);
+        let results = [];
+        try { const p = JSON.parse(String(stdout || '').trim().split('\n').pop() || '[]'); if (Array.isArray(p)) results = p; } catch {}
+        const counts = {};
+        for (const r of results) { const a = oneLine(r?.action) || 'unknown'; counts[a] = (counts[a] || 0) + 1; }
+        const actions = results.filter(r => r && r.action !== 'skip').map(r => `${oneLine(r.action)}:${oneLine(r.id)}`).slice(0, 20);
+        res({ code, counts, actions });
+      });
+    } catch { res({ code: 1, counts: {}, actions: [] }); return; }
+    child.on?.('error', () => {});
+  });
+}
+
+// ---------------------------------------------------------------- settings (P2-295)
+// The watcher's keys in config/gemini.json, each checked; a bad value falls back to its default.
+const intIn = (v, lo, hi, d) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
+export function watchCfg(c = {}) {
+  c = c && typeof c === 'object' ? c : {};
+  const q = c.quiet_hours;
+  const quiet = Array.isArray(q) && q.length === 2 && q.every(h => Number.isInteger(h) && h >= 0 && h <= 23) ? [q[0], q[1]] : [22, 8];
+  const after = c.stuck_after_min === 0 ? 0 : intIn(c.stuck_after_min, 5, 1440, 45);
+  return {
+    stuck_after_min: after,
+    stuck_repeat_h: intIn(c.stuck_repeat_h, 0, 8760, 24),
+    quiet_hours: quiet,
+    notify_new_tasks: ['auto', 'on', 'off'].includes(c.notify_new_tasks) ? c.notify_new_tasks : 'auto',
+    merge_wait_alert_h: intIn(c.merge_wait_alert_h, 0, 168, 6),
+    test_timeout_min: intIn(c.test_timeout_min, 1, 240, 10),
+  };
+}
+// Quiet hours in local time: [22, 8] is 22:00 to 07:59; [s, s] (for example [0, 0]) is none.
+export function inQuiet(now, [s, e] = [22, 8]) {
+  if (s === e) return false;
+  const h = new Date(now).getHours();
+  return s < e ? h >= s && h < e : h >= s || h < e;
+}
+export function fmtWait(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+export function fmtClock(at, now) {
+  const d = new Date(at), n = new Date(now);
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return d.toDateString() === n.toDateString() ? hm : `${hm} on ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+}
+const CHECKIN_FRESH_MS = 2 * 3600 * 1000;
+const checkinFile = () => path.join(wkHome(), 'bridge', 'automation-last');
+
+// ---------------------------------------------------------------- the stuck alert (P2-295)
+// Pure: no file reads, the clock comes in. Stuck means all three hold: a task has waited longer than afterMin, the
+// Antigravity schedule has not checked in for afterMin (or never), and no taken task is alive.
+// waiting: [{ id, since (ms) }]; checkinAt: ms or 0; alive: a count; prev: the incident in watch.json or null.
+// Returns { stuck: the incident to keep (or null), alert: true when this pass alerts, closed: the incident that ended (or null),
+//   waitMs: the longest wait, count: the tasks that wait }.
+export function decideStuck({ now, afterMin = 45, repeatH = 24, quiet = [22, 8], waiting = [], checkinAt = 0, alive = 0, prev = null, expectSince = 0, gapMs = 0 }) {
+  const t = new Date(now).getTime();
+  const since0 = waiting.length ? Math.min(...waiting.map(w => w.since)) : t;
+  const waitMs = waiting.length ? t - since0 : 0, count = waiting.length;
+  const base = { waitMs, count };
+  let open = prev && typeof prev === 'object' && Date.parse(prev.since) ? prev : null;
+  let closed = null;
+  if (afterMin === 0) return { ...base, stuck: null, alert: false, closed: open };
+  if (open && ((checkinAt && checkinAt > Date.parse(open.since)) || !count)) { closed = open; open = null; }
+  const lim = afterMin * 60000;
+  // Follow-up 2: no check-in was due before expectSince (the schedule's hours, the checker's own running time), and a
+  // schedule that runs every gapMs gets 1.5 gaps. With both at 0 this is the old rule.
+  const from = Math.max(checkinAt || 0, expectSince || 0);
+  const limS = Math.max(lim, 1.5 * (Number(gapMs) || 0));
+  const isStuck = count > 0 && waitMs > lim && alive === 0 && (from ? t - from > limS : true);
+  const hush = inQuiet(t, quiet);
+  const checkin_at = checkinAt ? new Date(checkinAt).toISOString() : null;
+  if (open) {
+    if (!isStuck) return { ...base, stuck: { ...open, waiting: count, checkin_at }, alert: false, closed };
+    const last = Date.parse(open.alerted_at || '') || 0;
+    const alert = !hush && (!last || (repeatH > 0 && t - last >= repeatH * 3600e3));
+    return { ...base, stuck: { ...open, waiting: count, checkin_at, ...(alert ? { alerted_at: new Date(t).toISOString(), alerts: (Number(open.alerts) || 0) + 1 } : {}) }, alert, closed };
+  }
+  if (!isStuck) return { ...base, stuck: null, alert: false, closed };
+  const alert = !hush;
+  return { ...base, stuck: { since: new Date(t).toISOString(), alerted_at: alert ? new Date(t).toISOString() : null, alerts: alert ? 1 : 0, waiting: count, checkin_at }, alert, closed };
+}
+export function stuckWords({ waitMs, count, checkinAt, now }) {
+  const title = `Gemini has not picked up work for ${fmtWait(waitMs)}`;
+  const seen = checkinAt ? `last checked in at ${fmtClock(checkinAt, now)}` : 'has never checked in';
+  const text = `${count} task${count === 1 ? ' waits' : 's wait'}. The Antigravity schedule ${seen}. Open Antigravity. If the schedule is gone, start it again there: /schedule /wk-take-task. Watchkeeper cannot start it for you.`;
+  return { title, text };
+}
+// A time stored as milliseconds (core/watchdog.py writes last_recovered_at so) or as ISO text; anything else is 0.
+export const msOf = v => (typeof v === 'number' && Number.isFinite(v) ? v : (typeof v === 'string' ? (Date.parse(v) || 0) : 0));
+// Unheld queued tasks and since when each waits: the later of queued_at (or created_at) and last_recovered_at.
+// A task's wait starts at its queue time, its last recovery, or the end of a hold that has run out (F2): a task held for
+// two hours has not waited those two hours.
+export function waitingTasks(dir = path.join(wkHome(), 'tasks'), now = Date.now()) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out = [];
+  for (const id of names) {
+    if (!TASK_ID.test(id) || holdOf(id, now)) continue;
+    const m = readJson(path.join(dir, id, 'meta.json'), null);
+    if (!m || m.id !== id || m.status !== 'queued') continue;
+    const h = readJson(path.join(dir, id, 'hold'), null);
+    const ended = h && typeof h === 'object' ? msOf(h.until) : 0;
+    const since = Math.max(msOf(m.queued_at || m.created_at), msOf(m.last_recovered_at), ended > 0 && ended <= now ? ended : 0);
+    if (since) out.push({ id, since });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- the watcher's cards (P2-295)
+// <data folder>/bridge/watch-cards.json remembers each card the watcher made, so one key never makes two cards. The key is
+// reserved under the lock before the card is added (two passes at once make one card), and the card id is written after.
+export const cardsFile = () => path.join(wkHome(), 'bridge', 'watch-cards.json');
+const CARD_KEEP_MS = 30 * 24 * 3600 * 1000;
+async function lib() { return import('./gemini-lib.mjs'); }
+async function cardsTx(fn, now) {
+  const g = await lib();
+  return g.withLock(cardsFile() + '.lock', () => {
+    const raw = readJson(cardsFile(), null);
+    const cards = raw && raw.cards && typeof raw.cards === 'object' && !Array.isArray(raw.cards) ? raw.cards : {};
+    for (const [k, c] of Object.entries(cards)) if (!c || now - (Date.parse(c.at) || 0) > CARD_KEEP_MS) delete cards[k];
+    const out = fn(cards);
+    g.writeFile(cardsFile(), JSON.stringify({ cards }, null, 2) + '\n');
+    return out;
+  }, { waitMs: 5000 });
+}
+// Makes one card for this key (or nothing, when the key was used): returns the card id, null when it was used already.
+export async function cardOnce(key, { title, detail }, now = new Date()) {
+  const t = now.getTime();
+  const fresh = await cardsTx(cards => (cards[key] ? false : ((cards[key] = { id: null, at: new Date(t).toISOString() }), true)), t);
+  if (!fresh) return null;
+  const g = await lib();
+  let id = null, error = null;
+  try { id = g.addSuggestion({ from: 'watchkeeper', title: g.oneLine(title).slice(0, g.MAX_TITLE), detail: String(detail).slice(0, g.MAX_DETAIL), action: { type: 'none' } }, now).id; }
+  catch (e) { error = oneLine(e?.message || e).slice(0, 200); }
+  await cardsTx(cards => { cards[key] = { ...(cards[key] || { at: new Date(t).toISOString() }), id, ...(error ? { error } : {}) }; }, t);
+  return id;
+}
+// Closes the open cards whose key passes the test, with a short reason (wk-suggest decide; an answered card is left alone).
+export async function closeCards(test, reasonOf, now = new Date()) {
+  const t = now.getTime();
+  const todo = await cardsTx(cards => Object.entries(cards).filter(([k, c]) => c.id && !c.closed_at && test(k)).map(([k, c]) => ({ key: k, id: c.id })), t);
+  if (!todo.length) return [];
+  let decide = null;
+  try { ({ decide } = await import('./wk-suggest.mjs')); } catch {}
+  const done = [];
+  for (const c of todo) {
+    try { decide?.(c.id, 'ok', reasonOf(c.key), now); } catch {}   // already answered (Stop 1) or gone: closed all the same
+    done.push(c.key);
+  }
+  await cardsTx(cards => { for (const k of done) if (cards[k]) cards[k].closed_at = new Date(t).toISOString(); }, t);
+  return done;
+}
+
+async function stuckStep({ now, cfg, prev, alive, expectSince = 0, gapMs = 0 }) {
+  const t = now.getTime();
+  const waiting = waitingTasks(undefined, t);
+  const checkinAt = mtime(checkinFile());
+  const d = decideStuck({ now: t, afterMin: cfg.stuck_after_min, repeatH: cfg.stuck_repeat_h, quiet: cfg.quiet_hours, waiting, checkinAt, alive, prev, expectSince, gapMs });
+  const out = { stuck: d.stuck, alert: d.alert, notification: null, card: null, closed: [] };
+  if (d.closed) {
+    const why = !d.count ? 'resolved: no task waits any more' : 'resolved by a check-in';
+    out.closed = await closeCards(k => k.startsWith(`stuck:${d.closed.since}#`), () => why, now);
+  }
+  if (d.alert) {
+    const w = stuckWords({ waitMs: d.waitMs, count: d.count, checkinAt, now: t });
+    out.notification = await notify(w.text, w.title);
+    // A repeat alert replaces the incident's earlier card, so one card shows the current wait.
+    const n = Number(d.stuck.alerts) || 1;
+    if (n > 1) await closeCards(k => k.startsWith(`stuck:${d.stuck.since}#`) && k !== `stuck:${d.stuck.since}#${n}`, () => 'replaced by a newer alert', now);
+    out.card = await cardOnce(`stuck:${d.stuck.since}#${n}`, { title: w.title, detail: w.text }, now);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- the schedule runs but hands nothing out (P2-295 fix W1)
+// Pure, like decideStuck. It holds when all of this holds: afterMin is not 0; an unheld queued task has waited longer than
+// afterMin; no taken task is alive; the last check-in is fresh (follow-up 3, in the function) and came after the longest-waiting task was
+// queued; its outcome is 'error' or 'empty', or 'seen' (the inbox check-in, contract (a2)) at least the grace time old.
+// 'handed', 'busy', 'stopped', 'idle' and an unknown outcome (an old file) never raise it. A 'seen' younger than the grace
+// time (min(10 minutes, afterMin / 2)) is undecided: the Desk's take follows it within seconds, so an open incident stays
+// exactly as it is (only its count is updated; only "no task waits any more" closes it) and no new incident opens.
+// Returns { no_handout: the incident to keep (or null), alert, closed: the incident that ended (or null), closeWhy, waitMs, count }.
+const NH_OUTCOMES = new Set(['error', 'empty', 'seen']);
+export const SEEN_GRACE_MS = 10 * 60000;
+// Why an incident ended although its last answer was a problem: the check-ins themselves stopped (the stuck alert follows).
+export const NH_ENDED = 'ended: the schedule has stopped checking in';
+export function decideNoHandout({ now, afterMin = 45, repeatH = 24, quiet = [22, 8], waiting = [], checkinAt = 0, outcome = null, alive = 0, prev = null, seenSince = 0, awakeSince = 0, expectSince = 0, gapMs = 0 }) {
+  const t = new Date(now).getTime();
+  const since0 = waiting.length ? Math.min(...waiting.map(w => w.since)) : t;
+  const waitMs = waiting.length ? t - since0 : 0, count = waiting.length;
+  // The unbroken run of 'seen' check-ins: its start is kept while 'seen' repeats; any other outcome ends the run.
+  const seen_since = outcome === 'seen' && checkinAt ? (seenSince > 0 && seenSince <= checkinAt ? seenSince : checkinAt) : null;
+  const base = { waitMs, count, seen_since };
+  let open = prev && typeof prev === 'object' && Date.parse(prev.since) ? prev : null;
+  if (afterMin === 0) return { ...base, no_handout: null, alert: false, closed: open, closeWhy: open ? 'resolved: the alert is switched off' : null };
+  const lim = afterMin * 60000;
+  const young = outcome === 'seen' && !!checkinAt && t - Math.max(seen_since || 0, Number(awakeSince) || 0) < Math.min(SEEN_GRACE_MS, lim / 2);
+  // Follow-up 3: a check-in stays fresh for the stuck rule's own time (1.5 of the schedule's intervals, afterMin at least),
+  // so an hourly schedule keeps one incident instead of a new alert at every run. An open incident is also kept while no
+  // check-in was due (expectSince: outside the schedule's hours, or the checker itself did not run); it alerts again only
+  // on a fresh check-in. Once the schedule is overdue the incident ends, and decideStuck holds from that same moment.
+  // With expectSince and gapMs at 0 this is the rule as it was.
+  const limS = Math.max(lim, 1.5 * (Number(gapMs) || 0));
+  const core = count > 0 && waitMs > lim && alive === 0 && !!checkinAt && checkinAt > since0 && NH_OUTCOMES.has(outcome) && !young;
+  const holds = core && t - checkinAt <= limS;
+  const keeps = core && t - Math.max(checkinAt, Number(expectSince) || 0) <= limS;
+  const hush = inQuiet(t, quiet);
+  const checkin_at = checkinAt ? new Date(checkinAt).toISOString() : null;
+  if (open) {
+    let why = null;
+    if (!count) why = 'resolved: no task waits any more';
+    else if (young) return { ...base, no_handout: { ...open, waiting: count }, alert: false, closed: null, closeWhy: null };
+    else if (outcome === 'handed' && checkinAt > Date.parse(open.since)) why = 'resolved: the schedule handed out a task';
+    else if (!keeps) why = core ? NH_ENDED : 'resolved: the schedule no longer reports a problem';
+    if (why) return { ...base, no_handout: null, alert: false, closed: open, closeWhy: why };
+    const last = Date.parse(open.alerted_at || '') || 0;
+    const alert = holds && !hush && (!last || (repeatH > 0 && t - last >= repeatH * 3600e3));
+    return { ...base, no_handout: { ...open, waiting: count, checkin_at, outcome, ...(alert ? { alerted_at: new Date(t).toISOString(), alerts: (Number(open.alerts) || 0) + 1 } : {}) }, alert, closed: null, closeWhy: null };
+  }
+  if (!holds) return { ...base, no_handout: null, alert: false, closed: null, closeWhy: null };
+  const alert = !hush;
+  return { ...base, no_handout: { since: new Date(t).toISOString(), alerted_at: alert ? new Date(t).toISOString() : null, alerts: alert ? 1 : 0, waiting: count, checkin_at, outcome }, alert, closed: null, closeWhy: null };
+}
+export function noHandoutWords({ waitMs, count, checkinAt, outcome, reason, now }) {
+  const title = "Gemini's schedule runs but takes no work";
+  let why = oneLine(reason).slice(0, 200);
+  if (why) { if (!/[.!?]$/.test(why)) why += '.'; }
+  else why = outcome === 'error' ? 'taking a task failed.'
+    : outcome === 'seen' ? 'it saw the waiting tasks but took none. A question from Antigravity may be waiting for your answer there.'
+    : 'it found nothing to take although tasks wait.';
+  const text = `${count} task${count === 1 ? ' waits' : 's wait'}, the longest for ${fmtWait(waitMs)}. The Antigravity schedule last checked in at ${fmtClock(checkinAt, now)} and answered: ${why} See the tasks and their state: node bin/wk-task.mjs list`;
+  return { title, text };
+}
+// The check-in file: its time is the file's mtime; outcome and reason come from the JSON (contract (a)). A file without them,
+// or one that cannot be read, gives outcome null ("unknown"), which never raises the new alert.
+export function readCheckin(file = checkinFile()) {
+  const at = mtime(file);
+  const d = at ? readJson(file, null) : null;
+  const o = d && typeof d === 'object' ? d : {};
+  const str = v => (typeof v === 'string' ? v : null);
+  return { at, outcome: str(o.outcome), reason: str(o.reason), command: str(o.command), run: str(o.run) };
+}
+
+// ---------------------------------------------------------------- the schedule's rhythm (P2-295 follow-up 2)
+// The checker remembers the schedule's starts it saw: rhythm = { starts: [ms, oldest first, 16 at most], hours: { "<0-23>":
+// ms of the last start seen in that local hour }, run: the run id of the last take check-in }. All pure; none throws.
+const RHYTHM_KEEP = 16, START_APART_MS = 2 * 60000, HOURS_KEEP_MS = 7 * 24 * 3600e3;
+const finiteMs = v => typeof v === 'number' && Number.isFinite(v) && v > 0;
+function cleanRhythm(r) {
+  const o = r && typeof r === 'object' && !Array.isArray(r) ? r : {};
+  const starts = Array.isArray(o.starts) ? o.starts.filter(finiteMs).slice(-RHYTHM_KEEP) : [];
+  const hours = {};
+  if (o.hours && typeof o.hours === 'object' && !Array.isArray(o.hours)) {
+    for (const [h, v] of Object.entries(o.hours)) if (/^(?:[0-9]|1[0-9]|2[0-3])$/.test(h) && finiteMs(v)) hours[h] = v;
+  }
+  return { starts, hours, run: typeof o.run === 'string' ? o.run : null };
+}
+// A check-in is a start when its command is 'inbox', or 'take' with no run or a run other than the last one seen. A start is
+// recorded when it is at least 2 minutes after the last recorded one and not later than now.
+export function noteStart(rhythm, ck, now) {
+  const t = new Date(now).getTime();
+  const r = cleanRhythm(rhythm);
+  const c = ck && typeof ck === 'object' ? ck : {};
+  const at = finiteMs(c.at) ? c.at : 0;
+  const run = typeof c.run === 'string' && c.run ? c.run : null;
+  const isStart = at > 0 && (c.command === 'inbox' || (c.command === 'take' && (!run || run !== r.run)));
+  const last = r.starts.length ? r.starts[r.starts.length - 1] : 0;
+  if (isStart && at <= t && at - last >= START_APART_MS) {
+    r.starts = [...r.starts, at].slice(-RHYTHM_KEEP);
+    r.hours[String(new Date(at).getHours())] = at;
+  }
+  if (run) r.run = run;
+  for (const [h, v] of Object.entries(r.hours)) if (t - v > HOURS_KEEP_MS) delete r.hours[h];
+  return r;
+}
+// ---------------------------------------------------------------- what the settings say about the schedule (the first-day rule)
+// One cron field ("*", "5", "9-21", "*/30", "8-22/2", "5/15", lists with commas) as a sorted list of whole numbers from lo to
+// hi; null when it cannot be read (names such as MON, "?", a number out of range).
+function cronField(text, lo, hi) {
+  if (typeof text !== 'string' || !text || text.length > 80) return null;
+  const out = new Set();
+  for (const part of text.split(',')) {
+    const m = /^(\*|\d{1,2}(?:-\d{1,2})?)(?:\/(\d{1,2}))?$/.exec(part);
+    if (!m) return null;
+    const step = m[2] === undefined ? 1 : Number(m[2]);
+    if (step < 1) return null;
+    let a = lo, b = hi;
+    if (m[1] !== '*') {
+      const [x, y] = m[1].split('-').map(Number);
+      a = x; b = y === undefined ? (m[2] === undefined ? x : hi) : y;
+    }
+    if (a < lo || b > hi || a > b) return null;
+    for (let v = a; v <= b; v += step) out.add(v);
+  }
+  return out.size ? [...out].sort((p, q) => p - q) : null;
+}
+// A cron line's local hours and its longest interval inside them: { hours: [...], gapMs }. null when the line cannot be read,
+// when it carries a time zone (its hours might not be this machine's), or when it names days (day of month, month or day of
+// week other than "*"): its hours would not hold on every day. gapMs is 0 when the line runs once in an hour that has no
+// neighbour (the interval is then not known from the line).
+export function cronShape(line) {
+  if (typeof line !== 'string' || line.length > 200) return null;
+  const f = line.trim().split(/\s+/);
+  if (f.length !== 5 || f[2] !== '*' || f[3] !== '*' || f[4] !== '*') return null;
+  const mins = cronField(f[0], 0, 59), hours = cronField(f[1], 0, 23);
+  if (!mins || !hours) return null;
+  let gap = 0;
+  for (let i = 1; i < mins.length; i++) gap = Math.max(gap, mins[i] - mins[i - 1]);
+  if (hours.some(h => hours.includes((h + 1) % 24))) gap = Math.max(gap, 60 - mins[mins.length - 1] + mins[0]);
+  return { hours, gapMs: gap * 60000 };
+}
+// What the settings say (config automation_schedule: the "default" and "quiet" cron lines the set-up text offers; the owner
+// picks one of them, or the timer inside a conversation, which runs in every hour). hours: the hours both lines name (with
+// one readable line: its hours) as a Set: in these the schedule is due whichever was picked; null when no line can be read
+// or they share no hour. gapMs: the longest interval of the two; 0 when not known.
+export function schedulePriorOf(as) {
+  const o = as && typeof as === 'object' && !Array.isArray(as) ? as : {};
+  const shapes = [cronShape(o.default), cronShape(o.quiet)].filter(Boolean);
+  if (!shapes.length) return { hours: null, gapMs: 0 };
+  let hours = shapes[0].hours;
+  for (const sh of shapes.slice(1)) hours = hours.filter(h => sh.hours.includes(h));
+  return { hours: hours.length ? new Set(hours) : null, gapMs: Math.max(...shapes.map(sh => sh.gapMs)) };
+}
+// gapMs: the median of the last 12 gaps between starts that are 5 minutes to 6 hours long. With fewer than 4 such gaps the
+// interval is not learned yet: once a start was seen it is the longest one the settings offer (prior.gapMs, so an hourly
+// schedule raises no false alert in its first hours); else 0.
+// hours: the Set of local hours in which the schedule is due: the hours the settings name (prior.hours) joined with every
+// hour in which a start was seen in the last 7 days. An hour without a seen start never takes a settings hour away: silence
+// there may be the very fault to report (a schedule that stopped, Antigravity closed). null (every hour counts) when the
+// settings name no hours: hours seen alone are never taken for the whole schedule, because a first day, a Mac that slept or
+// Antigravity opened late would teach too few and a stop outside them would go unreported.
+export function rhythmOf(rhythm, now, prior = null) {
+  void now;
+  const r = cleanRhythm(rhythm);
+  const gaps = [];
+  for (let i = 1; i < r.starts.length; i++) { const g = r.starts[i] - r.starts[i - 1]; if (g >= 5 * 60000 && g <= 6 * 3600e3) gaps.push(g); }
+  const last = gaps.slice(-12).sort((a, b) => a - b);
+  const n = last.length;
+  const p = prior && typeof prior === 'object' ? prior : {};
+  const learned = n < 4 ? 0 : (n % 2 ? last[(n - 1) / 2] : (last[n / 2 - 1] + last[n / 2]) / 2);
+  const gapMs = learned || (r.starts.length && finiteMs(p.gapMs) ? p.gapMs : 0);
+  const ph = p.hours instanceof Set && p.hours.size ? p.hours : null;
+  const hours = ph ? new Set([...ph, ...Object.keys(r.hours).map(Number)]) : null;
+  return { gapMs, hours };
+}
+// When the present run of the schedule's hours began: 0 with hours unknown, now outside them, else the start of the unbroken
+// run of hours that holds now (48 hours back at most).
+export function activeStart(now, hours) {
+  const t = new Date(now).getTime();
+  if (!hours) return 0;
+  if (!hours.has(new Date(t).getHours())) return t;
+  const d = new Date(t); d.setMinutes(0, 0, 0);
+  const floor = t - 48 * 3600e3;
+  for (;;) {
+    const p = new Date(d.getTime() - 3600e3);
+    if (p.getTime() < floor || !hours.has(p.getHours())) break;
+    d.setTime(p.getTime());
+  }
+  return d.getTime();
+}
+// No check-in was due before this time: the later of activeStart and the checker's own running time.
+export function expectSince({ now, hours = null, awakeSince = 0 } = {}) {
+  return Math.max(activeStart(now, hours), finiteMs(awakeSince) ? awakeSince : 0);
+}
+// The checker's running time: base = the later of the last pass's end and check; no base gives null; a base over 5 minutes
+// ago (sleep, the checker off, the Stop switch) starts it again now; else it carries over.
+const AWAKE_GAP_MS = 5 * 60000;
+export function awakeSinceOf(prev, now) {
+  const t = new Date(now).getTime();
+  const p = prev && typeof prev === 'object' ? prev : {};
+  const baseT = Math.max(msOf(p.ended_at), msOf(p.checked_at));
+  if (!baseT) return null;
+  if (t - baseT > AWAKE_GAP_MS) return new Date(t).toISOString();
+  return msOf(p.awake_since) ? new Date(msOf(p.awake_since)).toISOString() : null;
+}
+async function noHandoutStep({ now, cfg, prev, alive, stuckAlerted = false, seenSince = 0, awakeSince = 0, expectSince = 0, gapMs = 0 }) {
+  const t = now.getTime();
+  const ck = readCheckin();
+  const d = decideNoHandout({ now: t, afterMin: cfg.stuck_after_min, repeatH: cfg.stuck_repeat_h, quiet: cfg.quiet_hours, waiting: waitingTasks(undefined, t),
+    checkinAt: ck.at, outcome: ck.outcome, alive, prev, seenSince, awakeSince, expectSince, gapMs });
+  // The two alerts never go out in the same pass: the stuck alert wins, and this one waits for the next pass.
+  if (d.alert && stuckAlerted) {
+    d.alert = false;
+    d.no_handout = { ...d.no_handout, alerted_at: prev && Date.parse(prev.since) ? prev.alerted_at || null : null, alerts: prev && Date.parse(prev.since) ? Number(prev.alerts) || 0 : 0 };
+  }
+  const out = { no_handout: d.no_handout, alert: d.alert, notification: null, card: null, closed: [], seen_since: d.seen_since };
+  if (d.closed) out.closed = await closeCards(k => k.startsWith(`nohandout:${d.closed.since}#`), () => d.closeWhy, now);
+  if (d.alert) {
+    const w = noHandoutWords({ waitMs: d.waitMs, count: d.count, checkinAt: ck.at, outcome: ck.outcome, reason: ck.reason, now: t });
+    out.notification = await notify(w.text, w.title);
+    const n = Number(d.no_handout.alerts) || 1;
+    if (n > 1) await closeCards(k => k.startsWith(`nohandout:${d.no_handout.since}#`) && k !== `nohandout:${d.no_handout.since}#${n}`, () => 'replaced by a newer alert', now);
+    out.card = await cardOnce(`nohandout:${d.no_handout.since}#${n}`, { title: w.title, detail: w.text }, now);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- tasks that take put on hold (P2-295 fix W2)
+// Contract (b): take puts a task on hold for a lasting reason (hold with by: 'take') and raises the card itself. The watcher
+// sends one Mac notice per pass for the take holds it has not told yet (once per task and reason), never a card, and never
+// touches the folder. The owner's holds (no `by`) never notify. Remembered in watch.json take_holds_told { id: reason }.
+export function takeHoldSentence(id, reason, folder) {
+  const f = folder ? tilde(oneLine(folder)).slice(0, 160) : 'its folder';
+  if (reason === 'repo-gone') return `the repository folder ${f} is gone. Put it back, or drop the task: wk-task discard ${id}.`;
+  if (reason === 'not-git') return `the folder ${f} is not a git repository any more. Restore it, or drop the task: wk-task discard ${id}.`;
+  if (reason === 'folder-exists') return `a leftover folder is in the way: ${f}. Look at it and move it away; the next take lifts the hold by itself.`;
+  return 'Watchkeeper could not start it. See the tasks and their state: node bin/wk-task.mjs list';
+}
+export function takeHolds(now = Date.now()) {
+  const out = [];
+  for (const q of queuedTasks()) {
+    const h = holdOf(q.id, now);
+    if (!h || h.by !== 'take') continue;
+    out.push({ id: q.id, title: q.title, reason: oneLine(h.reason).slice(0, 60) || 'unknown', folder: typeof h.folder === 'string' ? h.folder : '' });
+  }
+  return out;
+}
+async function takeHoldStep({ now, cfg, prev }) {
+  const t = now.getTime();
+  const told0 = prev && typeof prev === 'object' && !Array.isArray(prev) ? prev : {};
+  const list = takeHolds(t);
+  const untold = list.filter(h => told0[h.id] !== h.reason);
+  let notification = null, told = [];
+  if (untold.length && !inQuiet(t, cfg.quiet_hours)) {
+    const h = untold[0];
+    const more = untold.length > 1 ? ` And ${untold.length - 1} more.` : '';
+    notification = await notify(`"${short(h.title).slice(0, 80)}": ${takeHoldSentence(h.id, h.reason, h.folder)}${more}`, 'A task for Gemini is on hold');
+    told = untold.map(x => x.id);
+  }
+  const next = {};
+  for (const h of list) if (told.includes(h.id) || told0[h.id] === h.reason) next[h.id] = h.reason;
+  return { take_holds_told: next, notification, told };
+}
+
+// ---------------------------------------------------------------- finished work that waits to be merged (P2-295)
+// Verified tasks with merge_wait. wk-task writes merge_wait.at again on each try, so the watcher keeps the first time it
+// saw each wait (per task and attempt) in watch.json merge_waits.since.
+const REASONS = {
+  'repository busy': 'Another Watchkeeper command was working in your repository.',
+  'no branch': 'Your repository is on no branch right now (a detached HEAD).',
+  'check folder': 'Watchkeeper could not check the change in its own folder yet.',
+  'merge did not start': 'The merge did not start.',
+  'branch kept moving': 'Your branch kept moving while Watchkeeper checked the change.',
+};
+async function currentBranch(repo) {
+  try { const g = await lib(); const b = g.git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { allowFail: true }); return b ? oneLine(b).slice(0, 120) : null; } catch { return null; }
+}
+export async function reasonSentence(m) {
+  const r = oneLine(m?.merge_wait?.reason);
+  if (r === 'other branch') {
+    const cur = await currentBranch(m.repo);
+    const base = oneLine(m.base_branch).slice(0, 120);
+    return cur && base ? `Your repository is on the branch ${cur}, and Gemini started this task on ${base}.`
+      : `Your repository is on another branch than the one Gemini started this task on${base ? ` (${base})` : ''}.`;
+  }
+  const repo = typeof m?.repo === 'string' && m.repo ? tilde(oneLine(m.repo).slice(0, 300)) : 'your repository';
+  if (r === 'staged' || r === 'dirty') {
+    const files = (Array.isArray(m.merge_wait.files) ? m.merge_wait.files : []).filter(f => typeof f === 'string' && f).slice(0, 10).map(f => oneLine(f).slice(0, 120));
+    const what = r === 'staged' ? 'staged changes that are not committed' : 'changes that are not committed';
+    return `${repo === 'your repository' ? 'Your repository' : repo} has ${what}${files.length ? `: ${files.join(', ')}` : ''}. Commit or stash them there.`;
+  }
+  if (r === 'merge-in-progress') return `A merge is under way in ${repo}. Finish it or abort it there (git merge --abort).`;
+  // F3: wk-task also writes 'no branch' when Gemini took the task on a detached HEAD; then the meta has no base_branch.
+  if (r === 'no branch' && !oneLine(m?.base_branch)) return `Gemini started this task while ${repo} was on no branch, so Watchkeeper cannot tell where the change belongs.`;
+  // F4: wk-task's own 'environment' line already names what is missing and the step, so it is used as it is.
+  if (r === 'environment' && envOwnLine(m)) return envOwnLine(m);
+  if (r === 'checking') return 'Watchkeeper was checking this change and has not finished.';
+  const msg = oneLine(m?.merge_wait?.msg).slice(0, 300).replace(/\.$/, '');
+  if (r === 'environment') return `The check could not run because a tool or a module is missing${msg ? `: ${msg}` : ''}.`;
+  return REASONS[r] || (msg ? `${msg}.` : 'Watchkeeper is waiting to merge this change.');
+}
+export const mergeKey = m => `mergewait:${m.id}:a${Number(m.attempt) || 1}`;
+export function mergeWaiting(dir = path.join(wkHome(), 'tasks')) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return []; }
+  const out = [];
+  for (const id of names.sort()) {
+    if (!TASK_ID.test(id)) continue;
+    const m = readJson(path.join(dir, id, 'meta.json'), null);
+    if (m && m.id === id && m.status === 'verified' && m.merge_wait && Date.parse(m.merge_wait.at)) out.push(m);
+  }
+  return out;
+}
+async function mergeWaitStep({ now, cfg, prev }) {
+  const t = now.getTime();
+  const list = mergeWaiting();
+  const prevSince = prev && prev.since && typeof prev.since === 'object' ? prev.since : {};
+  const since = {};
+  for (const m of list) { const k = mergeKey(m); since[k] = new Date(Math.min(Date.parse(prevSince[k] || '') || Infinity, Date.parse(m.merge_wait.at))).toISOString(); }
+  const cards = [];
+  const lim = cfg.merge_wait_alert_h * 3600e3;
+  if (lim > 0 && !inQuiet(t, cfg.quiet_hours)) {
+    for (const m of list) {
+      const k = mergeKey(m), at = Date.parse(since[k]);
+      if (t - at <= lim) continue;
+      const title = `Finished work waits to be merged: "${short(m.title).slice(0, 100)}"`;
+      const ownLine = oneLine(m?.merge_wait?.reason) === 'environment' && envOwnLine(m);
+      const detail = `${await reasonSentence(m)} It has waited since ${fmtClock(at, t)} (${fmtWait(t - at)}).${ownLine ? '' : `\nTo merge it now: wk-task merge ${m.id}. To drop it: wk-task discard ${m.id}.`}`;
+      const id = await cardOnce(k, { title, detail }, now);
+      if (id) cards.push(id);
+    }
+  }
+  // A card closes once its task is merged, discarded or requeued (or its folder is gone).
+  const live = new Set(list.map(mergeKey));
+  const closed = await closeCards(k => k.startsWith('mergewait:') && !live.has(k), k => {
+    const id = k.split(':')[1];
+    const m = readJson(path.join(wkHome(), 'tasks', id, 'meta.json'), null);
+    return m?.status === 'merged' ? 'resolved: merged' : m?.status === 'discarded' ? 'resolved: discarded' : m ? `resolved: the task is ${oneLine(m.status)}` : 'resolved: the task is gone';
+  }, now);
+  // P2-295 W5: one Mac notice per task, attempt and reason. Waits that need the owner are told at first sight; passing
+  // ones only when the same wait is still there at a later pass, at least MERGE_PASSING_MS after it was first seen.
+  // At most one notice per pass; quiet hours defer it (nothing is marked told). told and seen are pruned with since.
+  const told0 = prev && prev.told && typeof prev.told === 'object' ? prev.told : {};
+  const seen0 = prev && prev.seen && typeof prev.seen === 'object' ? prev.seen : {};
+  const seen = {}, due = [];
+  for (const m of list) {
+    const k = mergeKey(m), r = oneLine(m.merge_wait.reason).slice(0, 60) || 'unknown';
+    const s0 = seen0[k], first = s0 && s0.reason === r && Date.parse(s0.at) ? Date.parse(s0.at) : t;
+    seen[k] = { reason: r, at: new Date(first).toISOString() };
+    if (told0[k] !== r && (MERGE_OWNER_CODES.has(r) || (first < t && t - first >= MERGE_PASSING_MS))) due.push(m);
+  }
+  let notification = null, told = [];
+  if (due.length && !inQuiet(t, cfg.quiet_hours)) {
+    const m = due[0];
+    const more = due.length > 1 ? ` And ${due.length - 1} more.` : '';
+    const step = mergeStep(m);
+    notification = await notify(`"${short(m.title).slice(0, 80)}": ${await reasonSentence(m)}${step ? ` ${step}` : ''}${more}`, 'Finished work waits to be merged');
+    told = due.map(x => x.id);
+  }
+  const toldNext = {};
+  for (const m of list) {
+    const k = mergeKey(m), r = seen[k].reason;
+    if (told.includes(m.id) || told0[k] === r) toldNext[k] = r;
+  }
+  const cap = o => Object.fromEntries(Object.entries(o).slice(0, 200));
+  return { merge_waits: { count: list.length, ids: list.slice(0, 20).map(m => m.id), since: cap(since), told: cap(toldNext), seen: cap(seen) }, cards, closed, notification, told };
+}
+// ---------------------------------------------------------------- the merge pass's time limit (P2-295 W3)
+// Pure: the clock comes in. `ran` is whether the merge pass ran this pass, `code` its exit code (124: killed at the limit).
+// Two timeouts in a row open a streak; one alert per streak; quiet hours hold it back until the first pass after them.
+export function decideMergeTimeout({ prev, ran, code, quiet = false, now }) {
+  const p = prev && typeof prev === 'object' ? prev : {};
+  let streak = Number.isInteger(p.streak) && p.streak > 0 ? p.streak : 0;
+  let alerted = p.alerted === true;
+  let since = typeof p.since === 'string' ? p.since : null;
+  let reset = false;
+  if (ran) {
+    if (code === 124) { streak += 1; if (streak === 1 || !since) since = new Date(now).toISOString(); }
+    else { reset = streak > 0; streak = 0; alerted = false; since = null; }
+  }
+  const alert = streak >= 2 && !alerted && !quiet;
+  if (alert) alerted = true;
+  return { merge_timeouts: { streak, alerted, since }, alert, reset };
+}
+async function mergeTimeoutStep({ now, cfg, prev, ran, code }) {
+  const t = now.getTime();
+  const d = decideMergeTimeout({ prev, ran, code, quiet: inQuiet(t, cfg.quiet_hours), now: t });
+  const out = { merge_timeouts: d.merge_timeouts, alert: d.alert, card: null, closed: [], notification: null };
+  if (d.reset) out.closed = await closeCards(k => k.startsWith('mergetimeout:'), () => 'resolved: the merge pass finished in time', now);
+  if (!d.alert) return out;
+  const n = intIn(cfg.test_timeout_min, 1, 240, 10) + 2;
+  const m = mergeWaiting().find(x => oneLine(x.merge_wait.reason) === 'checking');
+  const since = d.merge_timeouts.since || new Date(t).toISOString();
+  let key, text;
+  if (m) {
+    const repo = typeof m.repo === 'string' && m.repo ? tilde(oneLine(m.repo).slice(0, 300)) : 'its repository';
+    key = `mergetimeout:${m.id}:a${Number(m.attempt) || 1}:${since}`;
+    text = `The check of "${short(m.title).slice(0, 80)}" did not finish within ${n} minutes, twice. Run its test yourself in ${repo}, then merge it by hand (wk-task merge ${m.id}) or drop it (wk-task discard ${m.id}).`;
+  } else {
+    key = `mergetimeout:none:${since}`;
+    text = `The merge pass did not finish within ${n} minutes, twice, and no task was being checked. See the tasks and their state: node bin/wk-task.mjs list`;
+  }
+  const title = 'The merge check does not finish';
+  out.notification = await notify(text, title);
+  out.card = await cardOnce(key, { title, detail: text }, now);
+  return out;
+}
+// W5: the waits only the owner can clear, told at first sight; the rest pass by themselves most of the time.
+export const MERGE_OWNER_CODES = new Set(['staged', 'dirty', 'merge-in-progress', 'no branch', 'other branch', 'environment']);
+export const MERGE_PASSING_MS = 10 * 60e3;
+// The one step of a merge-wait notice. staged, dirty and merge-in-progress carry their step in reasonSentence already.
+// wk-task's own line for 'environment' (one line, at most 300 characters), or '' when it wrote none.
+function envOwnLine(m) { return oneLine(m?.merge_wait?.msg).slice(0, 300); }
+
+export function mergeStep(m) {
+  const r = oneLine(m?.merge_wait?.reason);
+  if (r === 'staged' || r === 'dirty' || r === 'merge-in-progress') return '';
+  if (r === 'environment' && envOwnLine(m)) return '';
+  const repo = typeof m?.repo === 'string' && m.repo ? tilde(oneLine(m.repo).slice(0, 300)) : 'your repository';
+  const base = oneLine(m?.base_branch).slice(0, 120);
+  if (r === 'no branch' && !base) return `Check out the branch you want there, then merge it yourself: wk-task merge ${m.id}.`;
+  if (r === 'no branch' || r === 'other branch') return `Switch ${repo} back to ${base ? `the branch ${base}` : 'its branch'}; Watchkeeper then merges it by itself.`;
+  if (r === 'environment') return 'Install what is missing; Watchkeeper then checks the change again by itself.';
+  return `To merge it now: wk-task merge ${m.id}. To drop it: wk-task discard ${m.id}.`;
+}
+
 // ---------------------------------------------------------------- check
-export async function check({ now = new Date() } = {}) {
+// The watcher's settings: an injected config, else the file WK_WATCH_CONFIG names (tests), else config/gemini.json.
+function loadCfg(config) {
+  if (config && typeof config === 'object') return watchCfg(config);
+  if (process.env.WK_WATCH_CONFIG) return watchCfg(readJson(path.resolve(process.env.WK_WATCH_CONFIG), {}));
+  try { return watchCfg(gemConfig()); } catch { return watchCfg({}); }
+}
+// What the settings say about the schedule, from the same source as the checker's own settings (loadCfg).
+function schedulePrior(config) {
+  let raw = null;
+  try {
+    if (config && typeof config === 'object') raw = config;
+    else if (process.env.WK_WATCH_CONFIG) raw = readJson(path.resolve(process.env.WK_WATCH_CONFIG), {});
+    else raw = gemConfig();
+  } catch { raw = null; }
+  return schedulePriorOf(raw && typeof raw === 'object' ? raw.automation_schedule : null);
+}
+export async function check({ now = new Date(), config } = {}) {
+  const cfg = loadCfg(config);
   const t0 = process.hrtime.bigint();
   // Markers first: one written after this line runs the check again.
   clearInbox();
   if (fs.existsSync(path.join(wkHome(), 'KILL'))) return { killed: true, took_ms: Number(process.hrtime.bigint() - t0) / 1e6 };
   const prev = readJson(watchFile(), {}) || {};
+  // Follow-up 2: the check-in is read once per pass; the schedule's rhythm and the checker's running time come from it.
+  const ckr = readCheckin();
+  const awakeSince = awakeSinceOf(prev, now);
+  const rhythm = noteStart(prev.rhythm, ckr, now.getTime());
+  const rh = rhythmOf(rhythm, now.getTime(), schedulePrior(config));
+  const expSince = expectSince({ now: now.getTime(), hours: rh.hours, awakeSince: msOf(awakeSince) });
   const all = queuedTasks();
   const tasks = all.filter(t => !t.held).map(({ held: _h, ...t }) => t);
   const held = heldTasks(now.getTime());   // every state, not only queued (review must-fix 4)
@@ -203,20 +852,82 @@ export async function check({ now = new Date() } = {}) {
     notified,
     last_recover_at: lastRecover ? new Date(lastRecover).toISOString() : null,
     last_recover: recovery,
+    last_automerge_at: prev.last_automerge_at || null,
+    last_automerge: prev.last_automerge || null,
+    stuck: prev.stuck || null,
+    no_handout: prev.no_handout || null,
+    take_holds_told: prev.take_holds_told && typeof prev.take_holds_told === 'object' ? prev.take_holds_told : {},
+    merge_waits: prev.merge_waits || { count: 0, ids: [], since: {}, told: {}, seen: {} },
+    merge_timeouts: prev.merge_timeouts && typeof prev.merge_timeouts === 'object' ? prev.merge_timeouts : { streak: 0, alerted: false, since: null },
+    awake_since: awakeSince,
+    rhythm,
+    seen_since: msOf(prev.seen_since) ? new Date(msOf(prev.seen_since)).toISOString() : null,
+    ended_at: msOf(prev.ended_at) ? new Date(msOf(prev.ended_at)).toISOString() : null,
   };
   // Written before the notifications, so a crash after it never tells the same item twice.
   writeWatch(state);
   // P2-276 review: at most NOTIFY_MAX notifications per pass; the rest are summed up in one "and N more".
-  const shown = fresh.slice(0, NOTIFY_MAX);
+  // P2-295 part C: "auto" stays quiet about new Gemini work while the Antigravity schedule checked in within 2 hours
+  // (it will take the work by itself); "on" always tells, "off" never. Claude's handoffs are told as before.
+  // Follow-up 2: the 2 hours count from the later of that check-in and the time a check-in was first due (expectSince).
+  const ck = mtime(checkinFile());
+  const tellGemini = cfg.notify_new_tasks === 'on' || (cfg.notify_new_tasks === 'auto' && !(ck && now.getTime() - Math.max(ck, expSince) < CHECKIN_FRESH_MS));
+  const tell = fresh.filter(i => i.kind !== 'gemini' || tellGemini);
+  const shown = tell.slice(0, NOTIFY_MAX);
   const sent = await Promise.all(shown.map(i => notify(words[i.kind](i.title))));
-  if (fresh.length > NOTIFY_MAX) sent.push(await notify(moreWords(fresh.length - NOTIFY_MAX)));
+  if (tell.length > NOTIFY_MAX) sent.push(await notify(moreWords(tell.length - NOTIFY_MAX)));
   const took = Number(process.hrtime.bigint() - t0) / 1e6;
+  let merging = prev.last_automerge || null, lastMerge = prev.last_automerge_at || null;
   if (due) {
-    recovery = await recover();
+    // P2-295: a failure of one pass never skips the other, and neither fails the check.
+    try { recovery = await recover(); } catch (e) { recovery = { code: null, actions: [], error: oneLine(e?.message || e).slice(0, 200) }; }
     lastRecover = now.getTime();
-    writeWatch({ ...state, last_recover_at: now.toISOString(), last_recover: recovery });
+    try { merging = await automerge(mergeTimeoutMs(cfg)); } catch (e) { merging = { code: null, counts: {}, actions: [], error: oneLine(e?.message || e).slice(0, 200) }; }
+    lastMerge = now.toISOString();
+    writeWatch({ ...state, last_recover_at: now.toISOString(), last_recover: recovery, last_automerge_at: lastMerge, last_automerge: merging });
   }
-  return { killed: false, ...state, last_recover_at: lastRecover ? new Date(lastRecover).toISOString() : null, last_recover: recovery,
+  // P2-295 parts B and H, after recover and automerge (they may requeue or merge tasks). A failure here never fails the check.
+  const alerts = { stuck: null, no_handout: null, take_holds: null, merge: null, merge_timeout: null };
+  let mergeTimeouts = state.merge_timeouts;
+  try {
+    const r = await mergeTimeoutStep({ now, cfg, prev: state.merge_timeouts, ran: due, code: merging?.code });
+    mergeTimeouts = r.merge_timeouts; alerts.merge_timeout = { alert: r.alert, card: r.card, closed: r.closed, notification: r.notification };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.merge_timeout = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  let stuck = state.stuck, noHandout = state.no_handout, takeHoldsTold = state.take_holds_told, mergeWaits = state.merge_waits;
+  let seenSince = state.seen_since;
+  let alive = 0;
+  try {
+    const b = bridgeState({ now, queued: forGemini.length, forClaude: forClaude.length });
+    alive = Math.max(0, (Number(b.counts?.in_flight) || 0) - (Number(b.counts?.stalled) || 0));
+  } catch {}
+  try {
+    const r = await stuckStep({ now, cfg, prev: prev.stuck || null, alive, expectSince: expSince, gapMs: rh.gapMs });
+    stuck = r.stuck; alerts.stuck = { alert: r.alert, card: r.card, closed: r.closed, notification: r.notification };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.stuck = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  try {
+    const r = await noHandoutStep({ now, cfg, prev: prev.no_handout || null, alive, stuckAlerted: !!alerts.stuck?.alert, seenSince: msOf(state.seen_since), awakeSince: msOf(awakeSince), expectSince: expSince, gapMs: rh.gapMs });
+    seenSince = r.seen_since ? new Date(r.seen_since).toISOString() : null;
+    noHandout = r.no_handout; alerts.no_handout = { alert: r.alert, card: r.card, closed: r.closed, notification: r.notification };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.no_handout = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  try {
+    const r = await takeHoldStep({ now, cfg, prev: state.take_holds_told });
+    takeHoldsTold = r.take_holds_told; alerts.take_holds = { notification: r.notification, told: r.told };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.take_holds = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  try {
+    const r = await mergeWaitStep({ now, cfg, prev: prev.merge_waits || null });
+    mergeWaits = r.merge_waits; alerts.merge = { cards: r.cards, closed: r.closed, notification: r.notification, told: r.told };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.merge = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  const fin = readJson(watchFile(), null);
+  // ended_at runs on the pass's own clock (now plus the time the pass took), so an injected clock stays consistent.
+  const endedAt = new Date(now.getTime() + Math.max(0, Math.round(Number(process.hrtime.bigint() - t0) / 1e6))).toISOString();
+  writeWatch({ ...(fin && typeof fin === 'object' ? fin : state), stuck, no_handout: noHandout, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt });
+  return { killed: false, ...state, stuck, no_handout: noHandout, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt, alerts, last_recover_at: lastRecover ? new Date(lastRecover).toISOString() : null, last_recover: recovery,
+    last_automerge_at: lastMerge, last_automerge: merging,
     new_items: fresh.map(i => ({ kind: i.kind, id: i.id, title: i.title })), notifications: sent, recovered_now: due, pruned, took_ms: Math.round(took * 10) / 10 };
 }
 
@@ -431,7 +1142,7 @@ if (isMain) {
     const r = await check();
     if (json) console.log(JSON.stringify(r));
     else if (r.killed) console.log('The Stop switch is on (KILL); the checker does nothing.');
-    else if (r.new_items.length || r.recovered_now) console.log(`${new Date().toISOString()} ${statusLine(r)}${r.new_items.length ? ` | new: ${r.new_items.length}` : ''}${r.recovered_now ? ` | recover: ${(r.last_recover?.actions || []).join(', ') || 'nothing to do'}` : ''}`);
+    else if (r.new_items.length || r.recovered_now || r.alerts?.stuck?.alert || r.alerts?.stuck?.closed?.length || r.alerts?.no_handout?.alert || r.alerts?.no_handout?.closed?.length || r.alerts?.take_holds?.told?.length || r.alerts?.merge?.cards?.length || r.alerts?.merge?.closed?.length || r.alerts?.merge?.told?.length || r.alerts?.merge_timeout?.alert) console.log(`${new Date().toISOString()} ${statusLine(r)}${r.new_items.length ? ` | new: ${r.new_items.length}` : ''}${r.alerts?.stuck?.alert ? ' | stuck: alerted' : ''}${r.alerts?.stuck?.closed?.length ? ' | stuck: resolved' : ''}${r.alerts?.no_handout?.alert ? ' | no handout: alerted' : ''}${r.alerts?.no_handout?.closed?.length ? ' | no handout: resolved' : ''}${r.alerts?.take_holds?.told?.length ? ` | take holds told: ${r.alerts.take_holds.told.length}` : ''}${r.alerts?.merge?.cards?.length ? ` | merge-wait cards: ${r.alerts.merge.cards.length}` : ''}${r.alerts?.merge?.closed?.length ? ` | merge-wait closed: ${r.alerts.merge.closed.length}` : ''}${r.alerts?.merge?.told?.length ? ` | merge-wait told: ${r.alerts.merge.told.length}` : ''}${r.alerts?.merge_timeout?.alert ? ' | merge pass timed out twice: alerted' : ''}${r.recovered_now ? ` | recover: ${(r.last_recover?.actions || []).join(', ') || 'nothing to do'} | merge: ${(r.last_automerge?.actions || []).join(', ') || (r.last_automerge?.code ? `failed (exit ${r.last_automerge.code})` : 'nothing to do')}` : ''}`);
   } else if (cmd === 'status') {
     const s = status();
     if (json) console.log(JSON.stringify(s));

@@ -8,11 +8,23 @@
 //   crossings [--json]                   the last 20 crossings (~/.wk/bridge/crossings.jsonl)
 //   gemini-chain on|off|status           the Gemini chain (3.6.0, off by default; marker ~/.wk/bridge/gemini-chain-on):
 //                                        Antigravity's Stop hook offers the next queued task with the owner's Desk rules,
-//                                        at most 3 an hour per conversation and max_tasks_per_day (config/gemini.json,
-//                                        12 by default) a day; the user's own decision
+//                                        at most chain_cap_per_hour (config/gemini.json, 12 by default; 0 = no cap) an
+//                                        hour per conversation and max_tasks_per_day (0 by default = no daily cap) a day;
+//                                        the user's own decision (P2-295)
 //   open --task <id> | --handoff <ws> [--json]
 //                                        Claude side: print the exact command for a terminal in the repo; Antigravity side:
 //                                        `open -a Antigravity <repo>` and `/wk-take-task` on the clipboard. Never types into an app.
+//   desk [--json|--brief] [--project <dir>]
+//                                        Claude's desk (P2-295): Gemini work to review, failed, merged by Watchkeeper (undo
+//                                        with wk-task undo) and waiting to be merged over 30 minutes, within desk_days;
+//                                        --brief is one line or nothing. `wait --for claude` also wakes on a new desk item.
+//   desk ack <id>|--all [--project <dir>] the only write: marks items seen (~/.wk/bridge/desk-ack.json, kept 30 days)
+//   share [--json]                       how the work was handed out in the last 7 days (P2-295): tasks Gemini took against
+//                                        Claude's own helpers that write, and Gemini's share (the owner's aim: 50 to 70%)
+//   lines [--project <dir>] [--json]     at most three lines for the start of a Claude tab: the desk, the share, the notes
+//                                        desk of that project; nothing when there is nothing to say. Read-only, exit 0.
+//   helper-start                         a SubagentStart hook pipes its JSON in: one line {at, type} is added to
+//                                        ~/.wk/bridge/claude-helpers.jsonl (the share counts them). Prints nothing, exit 0.
 // The old phone-control subcommands moved to wk-remote (3.3.0) and answer "moved to wk-remote" with exit 2.
 // Nothing here starts agy, claude or gemini, and nothing reads their logins.
 import fs from 'node:fs';
@@ -37,15 +49,23 @@ export const isOn = () => !fs.existsSync(offFile());
 export const geminiChainOn = () => fs.existsSync(geminiChainFile());
 export const MAX_CROSSINGS = 2000;
 export const CLAIM_TTL_MS = 15 * 60 * 1000;
-export const CHAIN_CAP = 3;            // chained tasks an hour per Claude session (Stop hook)
-// P2-279: the daily Gemini cap, read the way core/hook_bus.py reads it (1..1000, else 12).
-export function geminiDayCap() {
+export const CHAIN_CAP = 12;           // the default of chain_cap_per_hour: chained tasks an hour per session (P2-295; was 3)
+// config/gemini.json, read the same way core/hook_bus.py reads it (P2-295). Any read error = {} = the defaults.
+export function gemConfig() {
   try {
     const j = JSON.parse(fs.readFileSync(path.join(path.dirname(SELF), '..', 'config', 'gemini.json'), 'utf8'));
-    const c = j && j.max_tasks_per_day;
-    return Number.isInteger(c) && c > 0 && c <= 1000 ? c : 12;
-  } catch { return 12; }
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch { return {}; }
 }
+const intIn = (v, lo, hi, d) => (Number.isInteger(v) && v >= lo && v <= hi ? v : d);
+// chain_cap_per_hour: an integer 0 to 1000, else 12; 0 = no cap. hook_bus._bridge_chain_cap() applies the same rule.
+export const chainCapOf = cfg => intIn(cfg && cfg.chain_cap_per_hour, 0, 1000, CHAIN_CAP);
+export const chainCap = () => chainCapOf(gemConfig());
+// max_tasks_per_day as gemini-lib reads it (P2-295 part G): 0 = no cap; 1 to 1000 = that cap; anything else = 0.
+export const dayCapOf = cfg => intIn(cfg && cfg.max_tasks_per_day, 0, 1000, 0);
+export function geminiDayCap() { return dayCapOf(gemConfig()); }
+// "No cap" (0) is never reached.
+export const capReached = (n, cap) => cap > 0 && n >= cap;
 const TASK_ID = /^\d{8}-\d{6}-[a-z0-9-]{1,40}$/;
 const PHONE = ['config', 'setup', 'run', 'trust', 'reject', 'keys', 'enable', 'disable', 'login', 'install', 'uninstall'];
 
@@ -244,6 +264,16 @@ export function wait({ side, maxMin = 0, out = s => process.stdout.write(s + '\n
         out(JSON.stringify({ kind: item.kind, id: item.id, title: item.title, repo: item.repo }));
         return finish(0);
       }
+      if (side === 'claude') {   // P2-295: a new desk item wakes Claude too, once (the same claim as a handoff)
+        let items = []; try { items = deskItems(); } catch {}
+        for (const d of items) {
+          // Once per item: a claim that went stale (15 min) does not wake Claude again; pruneBridge clears it after a day.
+          if (fs.existsSync(path.join(claimsDir(), claimName(`desk:${d.key}`)))) continue;
+          if (!claimHandoff(`desk:${d.key}`, `wait:${process.pid}`)) continue;
+          out(JSON.stringify({ kind: 'desk', id: d.id, title: d.title, repo: d.repo, list: d.list, command: d.command }));
+          return finish(0);
+        }
+      }
     };
     const soon = () => { clearTimeout(debounce); debounce = setTimeout(check, 150); };
     try {
@@ -308,8 +338,233 @@ export function openItem({ task = '', handoff = '' }) {
   return { ok: true, code: 0, side: 'gemini', id, title, cwd: repo, opened: true, copied, line: `Opened ${repo} in Antigravity${copied ? '; /wk-take-task is on the clipboard: paste it into the agent chat' : ''}.` };
 }
 
+// ---------------------------------------------------------------- Claude's desk (P2-295)
+// Four lists of finished Gemini work that Claude should look at: review (verified, waits for Claude's review; Watchkeeper
+// merges it by itself at review_at + review_fallback_hours), failed (failed, out-of-scope or conflict), merged (merged by
+// Watchkeeper itself: merged_by auto or review-fallback; undo with wk-task undo) and waits (verified work that waits to be
+// merged for more than 30 minutes). Only items within desk_days that are not acknowledged. Read-only apart from the acks
+// in bridge/desk-ack.json. The first time a merge wait was seen comes from watch.json merge_waits.since (written by
+// wk-watch; read here directly, because wk-watch imports this file).
+export const DESK_WAIT_MIN = 30;
+export const DESK_ACK_KEEP_MS = 30 * 24 * 3600e3;
+export const deskAckFile = () => path.join(bridgeDir(), 'desk-ack.json');
+export const deskDaysOf = cfg => intIn(cfg && cfg.desk_days, 1, 365, 7);
+const reviewHoursOf = cfg => { const h = cfg && cfg.merge_policy && cfg.merge_policy.review_fallback_hours; return typeof h === 'number' && Number.isFinite(h) && h >= 0 ? h : 24; };
+const DESK_FAILED = ['failed', 'out-of-scope', 'conflict'];
+const DESK_WAIT_WORDS = {
+  'other branch': 'your repository is on another branch than the one Gemini started on',
+  'no branch': 'your repository is on no branch (a detached HEAD)',
+  'repository busy': 'another Watchkeeper command was working in your repository',
+  'check folder': 'Watchkeeper could not check the change in its own folder yet',
+  'merge did not start': 'the merge did not start',
+  'branch kept moving': 'your branch kept moving while Watchkeeper checked the change',
+};
+export function readAcks(now = Date.now()) {
+  const j = readJson(deskAckFile(), {});
+  const acks = j && typeof j === 'object' && !Array.isArray(j) && j.acks && typeof j.acks === 'object' ? j.acks : {};
+  const out = {};
+  for (const [k, at] of Object.entries(acks)) { const t = Date.parse(at); if (typeof k === 'string' && k.length <= 200 && t && now - t < DESK_ACK_KEEP_MS) out[k] = at; }
+  return out;
+}
+// Atomic (a temporary file, then rename), mode 0600; entries older than 30 days are pruned.
+export function writeAcks(acks, now = Date.now()) {
+  const keep = {};
+  for (const [k, at] of Object.entries(acks || {})) { const t = Date.parse(at); if (t && now - t < DESK_ACK_KEEP_MS) keep[k] = at; }
+  mkdirPrivate(bridgeDir());
+  const tmp = `${deskAckFile()}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ acks: keep }, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, deskAckFile());
+  return keep;
+}
+const inProject = (repo, project) => {
+  if (!project) return true;
+  const p = path.resolve(project), r = path.resolve(String(repo || ''));
+  return r === p || r.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+};
+// All desk items, newest first. Each: {key, list, id, title, repo, state, at, command, also?, detail?}.
+export function deskItems({ now = Date.now(), project = '', cfg = gemConfig(), acked = true } = {}) {
+  const t = typeof now === 'number' ? now : now.getTime();
+  const from = t - deskDaysOf(cfg) * 24 * 3600e3;
+  const hours = reviewHoursOf(cfg);
+  const since = readJson(path.join(wkHome(), 'watch.json'), {})?.merge_waits?.since || {};
+  const acks = acked ? readAcks(t) : {};
+  const items = [];
+  const add = (it) => {
+    const at = Date.parse(it.at);
+    if (!at || at < from || at > t + 60e3) return;
+    if (acks[it.key] || !inProject(it.repo, project)) return;
+    items.push({ ...it, at: new Date(at).toISOString() });
+  };
+  for (const m of tasks()) {
+    const base = { id: m.id, title: short(m.title, 120), repo: String(m.repo || ''), state: m.status };
+    if (m.status === 'verified' && m.review_at && Date.parse(m.review_at)) {
+      const due = new Date(Date.parse(m.review_at) + hours * 3600e3).toISOString();
+      add({ ...base, key: `review:${m.id}`, list: 'review', at: m.review_at, due, command: `wk-task show ${m.id}`, detail: `Watchkeeper merges it by itself at ${due} unless you merge or discard it first.` });
+    }
+    if (m.status === 'verified' && m.merge_wait && Date.parse(m.merge_wait.at)) {
+      const k = `mergewait:${m.id}:a${Number(m.attempt) || 1}`;
+      const first = Math.min(Date.parse(since[k] || '') || Infinity, Date.parse(m.merge_wait.at));
+      if (t - first >= DESK_WAIT_MIN * 60e3) {
+        const r = oneLine(m.merge_wait.reason);
+        add({ ...base, key: `wait:${m.id}:a${Number(m.attempt) || 1}`, list: 'waits', at: new Date(first).toISOString(), command: `wk-task merge ${m.id}`, also: `wk-task discard ${m.id}`,
+          detail: `Waits to be merged: ${DESK_WAIT_WORDS[r] || r || 'no reason given'}.` });
+      }
+    }
+    if (DESK_FAILED.includes(m.status)) {
+      add({ ...base, key: `failed:${m.id}:a${Number(m.attempt) || 1}`, list: 'failed', at: m.done_at || m.taken_at || m.created_at, command: `wk-task show ${m.id}` });
+    }
+    if (m.status === 'merged' && (m.merged_by === 'auto' || m.merged_by === 'review-fallback') && !m.undone_at) {
+      add({ ...base, key: `merged:${m.id}`, list: 'merged', at: m.merged_at, command: `wk-task undo ${m.id}`,
+        detail: m.merged_by === 'auto' ? 'Watchkeeper merged it by itself.' : 'Watchkeeper merged it by itself after the review time ran out.' });
+    }
+  }
+  return items.sort((a, b) => b.at.localeCompare(a.at) || a.key.localeCompare(b.key));
+}
+// One line of at most 160 characters; '' when the desk is empty.
+export function deskBrief(items) {
+  const n = l => items.filter(i => i.list === l).length;
+  const parts = [];
+  if (n('merged')) parts.push(`${n('merged')} merged to look at`);
+  if (n('review')) parts.push(`${n('review')} to review`);
+  if (n('failed')) parts.push(`${n('failed')} failed`);
+  if (n('waits')) parts.push(`${n('waits')} waiting to be merged`);
+  if (!parts.length) return '';
+  const line = `Gemini desk: ${parts.join(', ')}. See: wk-bridge desk`;
+  return line.length > 160 ? line.slice(0, 159) + '…' : line;
+}
+// Acknowledge one task's items (every list it is on now) or all items; returns the keys acknowledged.
+export function deskAck({ id = '', all = false, project = '', now = Date.now() } = {}) {
+  const t = typeof now === 'number' ? now : now.getTime();
+  const items = deskItems({ now: t, project }).filter(i => all || i.id === id);
+  const acks = readAcks(t);
+  for (const i of items) acks[i.key] = new Date(t).toISOString();
+  if (items.length) writeAcks(acks, t);
+  return items.map(i => i.key);
+}
+const DESK_HEAD = { merged: 'Merged by Watchkeeper (look at it; undo if wrong)', review: 'To review', failed: 'Failed', waits: 'Waits to be merged' };
+
+// ---------------------------------------------------------------- the share (P2-295)
+// How the work was handed out in the last 7 days, counted in work packages (not hours and not tokens): tasks Gemini took,
+// against Claude's own helpers that write (a SubagentStart hook logs each start: helper-start) plus tasks Claude took
+// from Gemini.
+// The owner's aim: half to 70% with Gemini. The W panel counts by the same rule (panel/src/data.js) and both are tested
+// on the same numbers. Read-only apart from logHelperStart.
+export const SHARE_DAYS = 7;
+export const SHARE_AIM = [50, 70];
+export const SHARE_MIN = 5;                  // no share before five packages were handed out in the period
+export const helpersFile = () => path.join(bridgeDir(), 'claude-helpers.jsonl');
+// Helpers that only read are not work Gemini could have taken (compared in lower case). A start without a type counts.
+export const HELPERS_READ_ONLY = ['scout', 'explore', 'plan', 'reviewer', 'claude-code-guide', 'statusline-setup', 'web-fetch',
+  'feature-dev:code-reviewer', 'feature-dev:code-explorer', 'feature-dev:code-architect'];
+export const HELPERS_TAIL = 512 * 1024;      // the reader looks at the last 512 KB
+export const HELPERS_MAX = 1024 * 1024;      // the writer trims the file to its last 256 KB once it passes 1 MB
+// null = no log on this computer (the share is then unknown); else the lines that parse, from the last 512 KB.
+function helperRows(file) {
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size, start = Math.max(0, size - HELPERS_TAIL);
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    let text = buf.toString('utf8');
+    if (start > 0) text = text.slice(text.indexOf('\n') + 1);      // the first line was cut in two
+    const out = [];
+    for (const l of text.split('\n')) {
+      if (!l.trim()) continue;
+      try { const j = JSON.parse(l); if (j && typeof j === 'object' && !Array.isArray(j)) out.push(j); } catch {}
+    }
+    return out;
+  } catch { return []; } finally { try { fs.closeSync(fd); } catch {} }
+}
+const agoWords = ms => { const h = Math.floor(ms / 3600e3); return h < 1 ? 'less than an hour ago' : h < 48 ? `${h} hour${h === 1 ? '' : 's'} ago` : `${Math.floor(h / 24)} days ago`; };
+// gemini, merged, failed: tasks Gemini took in the last 7 days; waiting: queued for Gemini now (any age).
+// period: the time the share compares, the same for both sides: the last 7 days, or since the helper count began when
+// that is later (a count that began yesterday must not be set against a week of Gemini's tasks). share: Gemini's part of
+// the packages handed out in that period, once SHARE_MIN of them exist; null before that or without a helper count.
+export function shareOf({ now = Date.now(), metas = tasks(), file = helpersFile() } = {}) {
+  const t = typeof now === 'number' ? now : now.getTime(), week = t - SHARE_DAYS * 24 * 3600e3;
+  const ms = iso => { const x = typeof iso === 'string' ? Date.parse(iso) : NaN; return Number.isFinite(x) ? x : null; };
+  const rows = helperRows(file), known = rows !== null;
+  let since = null;
+  for (const r of rows || []) { const x = ms(r.at); if (x !== null && x <= t && (since === null || x < since)) since = x; }
+  const tally = lo => {
+    const c = { gemini: 0, merged: 0, failed: 0, claude_tasks: 0 };
+    for (const m of metas) {
+      const x = ms(m.taken_at);
+      if (x === null || x < lo || x > t) continue;
+      if (m.from === 'gemini') { c.claude_tasks++; continue; }
+      c.gemini++;
+      if (m.status === 'merged' && !m.undone_at) c.merged++;
+      if (m.status === 'failed' || m.status === 'conflict') c.failed++;
+    }
+    return c;
+  };
+  const w = tally(week);
+  const waiting = metas.filter(m => m.from !== 'gemini' && m.status === 'queued').length;
+  let period = null, share = null;
+  if (since !== null) {
+    const from = Math.max(week, since), c = tally(from);
+    const helpers = rows.filter(r => { const x = ms(r.at); return x !== null && x >= from && x <= t && !HELPERS_READ_ONLY.includes(String(r.type ?? '').toLowerCase()); }).length;
+    period = { from: new Date(from).toISOString(), full: from === week, gemini: c.gemini, merged: c.merged, helpers, claude_tasks: c.claude_tasks, claude: helpers + c.claude_tasks };
+    if (period.gemini + period.claude >= SHARE_MIN) share = Math.round(100 * period.gemini / (period.gemini + period.claude));
+  }
+  const line = share !== null
+    ? `Work handed out ${period.full ? `in the last ${SHARE_DAYS} days` : `since the count began ${agoWords(t - Date.parse(period.from))}`}: ${period.gemini} to Gemini (${period.merged} merged), ${period.claude} to Claude's own helpers. Gemini's share: ${share}% (aim: ${SHARE_AIM[0]} to ${SHARE_AIM[1]}%).`
+    : w.gemini > 0 ? `Gemini in the last ${SHARE_DAYS} days: ${w.gemini} task${w.gemini === 1 ? '' : 's'} taken, ${w.merged} merged.` : '';
+  return { days: SHARE_DAYS, gemini: w.gemini, merged: w.merged, failed: w.failed, waiting, known, since: since === null ? null : new Date(since).toISOString(), period, share, line };
+}
+// One helper start: {at, type} and, when the hook names the helper, its id. A start that two hooks report (the plugin's
+// own hook and a hook script of the owner's) is written once: a line with the same id near the end of the file is not
+// repeated. No prompt text is kept. Never throws: a count must not get in the way of the helper it counts.
+export function logHelperStart(payload, now = new Date(), file = helpersFile()) {
+  try {
+    const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+    const type = oneLine(p.agent_type ?? p.subagent_type ?? '').slice(0, 80);
+    const id = oneLine(p.agent_id ?? '').slice(0, 80);
+    mkdirPrivate(path.dirname(file));
+    if (id) {
+      let tail = '';
+      try {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const size = fs.fstatSync(fd).size, start = Math.max(0, size - 8192), buf = Buffer.alloc(size - start);
+          fs.readSync(fd, buf, 0, buf.length, start);
+          tail = buf.toString('utf8');
+        } finally { fs.closeSync(fd); }
+      } catch {}
+      for (const l of tail.split('\n')) { try { if (JSON.parse(l).id === id) return false; } catch {} }
+    }
+    fs.appendFileSync(file, JSON.stringify(id ? { at: now.toISOString(), type, id } : { at: now.toISOString(), type }) + '\n', { mode: 0o600 });
+    try { fs.chmodSync(file, 0o600); } catch {}
+    if (fs.statSync(file).size > HELPERS_MAX) {
+      const text = fs.readFileSync(file, 'utf8').slice(-HELPERS_MAX / 4);
+      const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+      fs.writeFileSync(tmp, text.slice(text.indexOf('\n') + 1), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    }
+    return true;
+  } catch { return false; }
+}
+// At most three lines for the start of a Claude tab. The desk is the whole queue's (the owner's tabs open in one folder
+// while the repositories live elsewhere); the notes desk is the project's. The hint to queue more for Gemini is left
+// out while the Bridge is off or the Stop switch is on.
+export async function startLines({ project = '', now = new Date() } = {}) {
+  const lines = [];
+  try { const b = deskBrief(deskItems({ now: now.getTime() })); if (b) lines.push(b); } catch {}
+  try {
+    const s = shareOf({ now: now.getTime() });
+    const hint = s.share !== null && s.share < SHARE_AIM[0] && isOn() && !killed() ? ' Below the aim: queue self-contained packages for Gemini (/wk-add-task).' : '';
+    if (s.line) lines.push(s.line + hint);
+  } catch {}
+  try {
+    if (project) { const N = await import('./notes-lib.mjs'); const b = N.brief(N.loadState(project), now); if (b) lines.push(b); }
+  } catch {}
+  return lines.slice(0, 3);
+}
+
 // ---------------------------------------------------------------- CLI
-const USAGE = 'usage: wk-bridge status [--json] | wait --for claude|gemini [--max <minutes>] | on | off | crossings [--json] | open --task <id>|--handoff <workspace> [--json] | gemini-chain on|off|status';
+const USAGE = 'usage: wk-bridge status [--json] | wait --for claude|gemini [--max <minutes>] | on | off | crossings [--json] | open --task <id>|--handoff <workspace> [--json] | gemini-chain on|off|status | desk [--json|--brief] [--project <dir>] | desk ack <id>|--all [--project <dir>] | share [--json] | lines [--project <dir>] [--json] | helper-start';
 function flag(argv, name) { const i = argv.indexOf(name); return i >= 0 ? (argv[i + 1] ?? '') : null; }
 function age(at, now = Date.now()) {
   const ms = now - Date.parse(at || ''); if (!Number.isFinite(ms) || ms < 0) return 'just now';
@@ -347,14 +602,14 @@ export async function main(argv, out = s => process.stdout.write(s + '\n'), err 
       if (sub === 'on') fs.writeFileSync(geminiChainFile(), new Date().toISOString() + '\n', { mode: 0o600 });
       else { try { fs.unlinkSync(geminiChainFile()); } catch {} }
       out(sub === 'on'
-        ? `Gemini chain is on. When an Antigravity turn ends and a task is queued, the next one is offered with the Desk rules (cap 3 an hour per conversation, ${geminiDayCap()} a day).${killed() ? ' The kill switch is on, so nothing is offered until it is off.' : ''}${isOn() ? '' : ' The Bridge is off, so nothing is offered until wk-bridge on.'}`
+        ? `Gemini chain is on. When an Antigravity turn ends and a task is queued, the next one is offered with the Desk rules (${chainCap() ? `cap ${chainCap()} an hour per conversation` : 'no hourly cap'}, ${geminiDayCap() ? `${geminiDayCap()} a day` : 'no daily cap'}).${killed() ? ' The kill switch is on, so nothing is offered until it is off.' : ''}${isOn() ? '' : ' The Bridge is off, so nothing is offered until wk-bridge on.'}`
         : 'Gemini chain is off. Antigravity turns end as before.');
       return 0;
     }
     if (sub === 'status') {
       const on = geminiChainOn(), n = offered1h();
-      if (json) { out(JSON.stringify({ on, offered_1h: n, cap_per_hour_per_conversation: CHAIN_CAP })); return 0; }
-      out(`Gemini chain is ${on ? 'on' : 'off'}. Offers in the last hour (all conversations): ${n}. Cap 3 an hour per conversation.`);
+      if (json) { out(JSON.stringify({ on, offered_1h: n, cap_per_hour_per_conversation: chainCap() })); return 0; }
+      out(`Gemini chain is ${on ? 'on' : 'off'}. Offers in the last hour (all conversations): ${n}. ${chainCap() ? `Cap ${chainCap()} an hour per conversation.` : 'No hourly cap.'}`);
       return 0;
     }
     err(USAGE); return 2;
@@ -373,6 +628,57 @@ export async function main(argv, out = s => process.stdout.write(s + '\n'), err 
     const maxMin = maxRaw === null ? 0 : Number(maxRaw);
     if (!Number.isFinite(maxMin) || maxMin < 0) { err(USAGE); return 2; }
     return wait({ side, maxMin, out });
+  }
+  if (cmd === 'desk') {
+    const project = flag(argv, '--project') || '';
+    if (argv[1] === 'ack') {
+      const all = argv.includes('--all'), id = all ? '' : (argv[2] || '');
+      if (!all && !TASK_ID.test(id)) { err(USAGE); return 2; }
+      const keys = deskAck({ id, all, project });
+      out(keys.length ? `Acknowledged ${keys.length} desk item${keys.length === 1 ? '' : 's'}.` : 'Nothing on the desk matched.');
+      return 0;
+    }
+    const items = deskItems({ project });
+    if (json) { out(JSON.stringify({ items, brief: deskBrief(items) })); return 0; }
+    if (argv.includes('--brief')) { const b = deskBrief(items); if (b) out(b); return 0; }
+    if (!items.length) { out('The Gemini desk is empty.'); return 0; }
+    for (const l of ['merged', 'review', 'failed', 'waits']) {
+      const rows = items.filter(i => i.list === l);
+      if (!rows.length) continue;
+      out(`${DESK_HEAD[l]}: ${rows.length}`);
+      for (const i of rows) {
+        out(`  ${i.id}  ${i.title}`);
+        out(`    ${i.repo}  ${i.state}  ${age(i.at)}${i.detail ? `  ${i.detail}` : ''}`);
+        out(`    Run: ${i.command}${i.also ? `   or: ${i.also}` : ''}`);
+      }
+    }
+    out('Done with an item: wk-bridge desk ack <id> (or --all).');
+    return 0;
+  }
+  if (cmd === 'share') {
+    const s = shareOf();
+    if (json) { out(JSON.stringify(s)); return 0; }
+    out(s.line || `No work was handed out in the last ${SHARE_DAYS} days.`);
+    if (!s.known) out("Claude's own helpers have not been counted on this computer yet, so there is no share. The count is kept by the Watchkeeper plugin's SubagentStart hook, or by a hook of your own that pipes its input to: wk-bridge helper-start");
+    else if (s.share === null) out(`No share yet: it is shown once ${SHARE_MIN} packages were handed out since the count of Claude's helpers began.`);
+    out('Counted in work packages, not hours or tokens.');
+    return 0;
+  }
+  if (cmd === 'lines') {
+    let lines = [];
+    try { lines = await startLines({ project: flag(argv, '--project') || '' }); } catch {}
+    if (json) { out(JSON.stringify({ lines })); return 0; }
+    for (const l of lines) out(l);
+    return 0;
+  }
+  if (cmd === 'helper-start') {
+    // The hook's JSON arrives on stdin; a terminal, an empty pipe or broken JSON adds nothing. Always exit 0.
+    try {
+      const raw = process.stdin.isTTY ? '' : fs.readFileSync(0, 'utf8');
+      const j = raw.trim() ? JSON.parse(raw) : null;
+      if (j && typeof j === 'object' && !Array.isArray(j)) logHelperStart(j);
+    } catch {}
+    return 0;
   }
   if (cmd === 'open') {
     const r = openItem({ task: flag(argv, '--task') || '', handoff: flag(argv, '--handoff') || '' });

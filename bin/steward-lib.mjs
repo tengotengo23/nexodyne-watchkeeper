@@ -76,7 +76,7 @@ export function validateConfig(c) {
   chk(int(k.timeoutMs, 200, 1800000), 'call.timeoutMs'); chk(int(k.maxPerDay, 1, 48), 'call.maxPerDay'); chk(int(k.minGapMin, 0, 1440), 'call.minGapMin'); chk(int(k.lockMaxMin, 1, 720), 'call.lockMaxMin');
   // a visit lasts at most the call, the meter check (120 s) and a minute for git and the rest: the lock must outlive it
   if (int(k.lockMaxMin, 1, 720) && int(k.timeoutMs, 200, 1800000)) chk(k.lockMaxMin * 60000 > k.timeoutMs + 120000 + 60000, 'call.lockMaxMin (must be longer than call.timeoutMs plus 3 min)');
-  const mt = c.maintenance; chk(isObj(mt) && num(mt.maxWeekShare, 0, 0.5), 'maintenance.maxWeekShare'); chk(isObj(mt) && strs(mt.projects), 'maintenance.projects'); chk(isObj(mt) && strs(mt.items), 'maintenance.items');
+  const mt = c.maintenance; chk(isObj(mt) && num(mt.maxWeekShare, 0, 0.5), 'maintenance.maxWeekShare'); chk(isObj(mt) && strs(mt.projects), 'maintenance.projects'); chk(isObj(mt) && strs(mt.items), 'maintenance.items'); chk(isObj(mt) && (mt.scope === undefined || mt.scope === 'all' || mt.scope === 'own'), 'maintenance.scope');
   const p = c.pace;
   chk(num(p.ceiling, 0.1, 1), 'pace.ceiling'); chk(num(p.landTo, 0.1, 1), 'pace.landTo'); chk(num(p.lastHours, 0, 48), 'pace.lastHours'); chk(num(p.aheadSlack, 0, 0.5), 'pace.aheadSlack');
   chk(num(p.meterMaxAgeH, 0.1, 168), 'pace.meterMaxAgeH'); chk(num(p.meterFreshMin, 0, 1440), 'pace.meterFreshMin'); chk(num(p.ownerActiveMin, 0, 1440), 'pace.ownerActiveMin');
@@ -198,15 +198,19 @@ export function usageFrom(cfg, now, meter) {
   if (cfg.mode === 'login' && meterOk(meter, now, cfg.pace.meterMaxAgeH * HOUR)) return { source: 'meter', used: meter.utilization, fiveHour: five, win, meterAgeMin: (now - Date.parse(meter.fetchedAt)) / 60000 };
   return { source: 'ledger', used: ledgerSpend(win.start, win.end) / cfg.week.weeklyUsd, fiveHour: five, win, meterAgeMin: null };
 }
-// Upkeep cap (P2-273): Watchkeeper's own upkeep (visits to its own project, the meter probe) may use at most maintenance.maxWeekShare of the week.
-export const isUpkeepProject = (cfg, p) => { const pl = path.resolve(root()) + path.sep, pp = p.path ? path.resolve(p.path) + path.sep : ''; return cfg.maintenance.projects.includes(p.id) || (pp !== '' && pp.startsWith(pl)); };
+// Upkeep cap (P2-273, widened by P2-295): automatic work may use at most maintenance.maxWeekShare of the week.
+// maintenance.scope "all" (the default since P2-295; the owner's rule of 29 Nov 2026: automatic improvement and wake-ups get 10% of the week, tasks have no limit):
+// every automatic steward visit, to any project, and the usage probe count, and every visit waits once the share is used. Scope "own" is the P2-273 rule: only
+// visits to Watchkeeper's own project (or a project inside the plugin folder) and the probe count, and only those projects wait. Tasks are never counted or held here.
+export const upkeepAll = cfg => cfg.maintenance.scope !== 'own';
+export const isUpkeepProject = (cfg, p) => { if (upkeepAll(cfg)) return true; const pl = path.resolve(root()) + path.sep, pp = p.path ? path.resolve(p.path) + path.sep : ''; return cfg.maintenance.projects.includes(p.id) || (pp !== '' && pp.startsWith(pl)); };
 export function upkeepReading(cfg, now, meter, projects = []) {
-  const win = weekWindow(cfg, now, meter), mt = cfg.maintenance, ids = new Set(mt.projects); for (const p of projects) if (isUpkeepProject(cfg, p)) ids.add(p.id);
-  const mine = it => typeof it === 'string' && (mt.items.some(x => it === x || it.startsWith(x)) || [...ids].some(id => it === 'steward:' + id));
+  const win = weekWindow(cfg, now, meter), mt = cfg.maintenance, all = upkeepAll(cfg), ids = new Set(mt.projects); for (const p of projects) if (isUpkeepProject(cfg, p)) ids.add(p.id);
+  const mine = it => typeof it === 'string' && (mt.items.some(x => it === x || it.startsWith(x)) || (all ? it.startsWith('steward:') : [...ids].some(id => it === 'steward:' + id)));
   const spentUsd = ledgerRows().reduce((s, r) => { const t = Date.parse(r.at); return t >= win.start && t < win.end && mine(r.item) ? s + rowSpend(r) : s; }, 0), capUsd = mt.maxWeekShare * cfg.week.weeklyUsd, share = spentUsd / cfg.week.weeklyUsd;
-  return { spentUsd, capUsd, share, maxShare: mt.maxWeekShare, over: spentUsd >= capUsd - 1e-9, from: iso(win.start), to: iso(win.end) };
+  return { spentUsd, capUsd, share, maxShare: mt.maxWeekShare, over: spentUsd >= capUsd - 1e-9, from: iso(win.start), to: iso(win.end), scope: all ? 'all' : 'own' };
 }
-export const upkeepWhy = u => `upkeep cap: ${Math.round(u.share * 100)}% of the week used (max ${Math.round(u.maxShare * 100)}%)`;
+export const upkeepWhy = u => u.scope === 'all' ? `automatic wake-ups and upkeep have used ${Math.round(u.share * 100)}% of the week (max ${Math.round(u.maxShare * 100)}%)` : `upkeep cap: ${Math.round(u.share * 100)}% of the week used (max ${Math.round(u.maxShare * 100)}%)`;
 // moves upkeep projects from the eligible list to skipped when the cap is reached
 export function applyUpkeepCap(el, cfg, now, meter, projects) {
   const u = upkeepReading(cfg, now, meter, projects); if (!u.over) return { el, upkeep: u };
@@ -218,7 +222,7 @@ export function applyUpkeepCap(el, cfg, now, meter, projects) {
 export function paceReading(cfg, now, meter) {
   const maxMs = cfg.pace.meterMaxAgeH * HOUR, p = cfg.pace;
   if (!meterOk(meter, now, maxMs)) {
-    const why = !isObj(meter) ? 'no meter reading' : !Number.isFinite(meter.utilization) ? 'the meter has no weekly value' : Number.isFinite(meter.resetsAt) && meter.resetsAt * 1000 <= now ? 'the meter belongs to a week that has ended' : `the meter reading is ${round((now - Date.parse(meter.fetchedAt)) / HOUR, 1)} h old (limit ${p.meterMaxAgeH} h)`;
+    const why = !isObj(meter) ? 'no usage reading yet' : !Number.isFinite(meter.utilization) ? 'the usage reading has no weekly value' : Number.isFinite(meter.resetsAt) && meter.resetsAt * 1000 <= now ? 'the usage reading is from a week that has ended' : `the usage reading is ${round((now - Date.parse(meter.fetchedAt)) / HOUR, 1)} h old (limit ${p.meterMaxAgeH} h)`;
     return { decision: 'hold', reason: 'meter', detail: why, reprobe: true, code: 3 };
   }
   const win = weekWindow(cfg, now, meter), five = fiveHourOf(meter, now, maxMs), d = paceDecision({ cfg, win, used: meter.utilization, fiveHour: five });
@@ -656,10 +660,11 @@ async function visit(cfg, g, now, opts, early) {
     const oa = ownerActive(cfg, now); if (oa.active) return early('owner', `a Claude session of yours wrote ${Math.round(oa.ageMin)} min ago`);
   }
   const pj = loadProjects(); if (pj.missing) throw new StewardError(pj.problems[0], 1);
-  let project; const meterNow = readJSON(meterFile(), null), el = applyUpkeepCap(eligibleProjects(pj.projects, st, now), cfg, now, meterNow, pj.projects).el;
+  let project; const meterNow = readJSON(meterFile(), null), upk = applyUpkeepCap(eligibleProjects(pj.projects, st, now), cfg, now, meterNow, pj.projects), el = upk.el;
   // P2-273 review: a named visit to an upkeep project checks the cap itself, whatever other reason may have skipped it.
   if (opts.project) { project = pj.projects.find(p => p.id === opts.project); if (project && isUpkeepProject(cfg, project)) { const u = upkeepReading(cfg, now, meterNow, pj.projects); if (u.over) return early('pace', upkeepWhy(u), { project: project.id }); } if (!project) throw new StewardError(`no project "${opts.project}" in ${projectsFile()}`, 1); if (!isDir(project.path)) throw new StewardError(`the folder of "${project.id}" is missing`, 1); }
-  else { if (!el.list.length) return early('no_project', 'no project is ready: ' + (el.skipped.map(s => `${s.id} (${s.why})`).join('; ') || 'the list is empty')); project = pickProject(el.list, st, cfg); }
+  else { if (upkeepAll(cfg) && upk.upkeep.over) return early('pace', upkeepWhy(upk.upkeep));   // P2-295: the used share holds every automatic visit, before a project is chosen and before the usage probe
+    if (!el.list.length) return early('no_project', 'no project is ready: ' + (el.skipped.map(s => `${s.id} (${s.why})`).join('; ') || 'the list is empty')); project = pickProject(el.list, st, cfg); }
   if (opts.lens && opts.lens !== 'wildcard' && !Object.hasOwn(cfg.lenses, opts.lens)) throw new StewardError(`unknown lens "${opts.lens}" (${Object.keys(cfg.lenses).join(', ')}, wildcard)`, 1);
   const pick = opts.lens ? { lens: opts.lens, wild: opts.lens === 'wildcard', avoid: [] } : pickLens(cfg, st, project, knobs);
   const facts = guardPolicy(() => collectFacts(project, now)), brief = buildBrief({ project, lens: pick.lens, wild: pick.wild, avoid: pick.avoid, cfg, knobs, facts, st });
@@ -669,14 +674,14 @@ async function visit(cfg, g, now, opts, early) {
   const holdsOnStored = cfg.mode === 'login' && meterOk(meter, now, cfg.pace.meterMaxAgeH * HOUR) && ['ceiling', 'landed', 'ahead'].includes(paceDecision({ cfg, win: weekWindow(cfg, now, meter), used: meter.utilization, fiveHour: null }).reason);
   if (!preferCarbon && cfg.mode === 'login' && !dry && !holdsOnStored && !meterOk(meter, now, cfg.pace.meterFreshMin * 60000)) {
     const pr = await probeMeter(cfg, g, now);
-    if (pr.kind === 'killed') return early('kill', 'the kill switch went on during the meter check');
+    if (pr.kind === 'killed') return early('kill', 'the kill switch went on during the usage check');
     if (pr.kind === 'refused') { const until = setBackoff([], 'auth mode mismatch', now); return early('auth', 'login mode needs the subscription login, but this call would bill another way (apiKeySource is not "none"); nothing was spent beyond the check; waiting until ' + iso(until), { until: iso(until) }); }
     if (pr.kind === 'limit') {
-      const until = setBackoff(pr.rates, 'limit (meter check)', now);
+      const until = setBackoff(pr.rates, 'limit (usage check)', now);
       if (carbonAllowed) preferCarbon = true;
       else return early('backoff', `the account is at its limit; waiting until ${iso(until)}`, { until: iso(until) });
     } else if (pr.kind === 'error' || pr.kind === 'timeout' || pr.kind === 'spawn') {
-      const until = setBackoff([], `meter check failed (${pr.reason})`, now); return early('backoff', `the meter check failed (${pr.reason}); waiting until ${iso(until)}`, { until: iso(until) });
+      const until = setBackoff([], `usage check failed (${pr.reason})`, now); return early('backoff', `the usage check failed (${pr.reason}); waiting until ${iso(until)}`, { until: iso(until) });
     }
     if (pr.meter) meter = pr.meter;
   }
@@ -685,7 +690,7 @@ async function visit(cfg, g, now, opts, early) {
     if (carbonAllowed) preferCarbon = true;
     else return early('pace', `${pace.reason}: ${pct(pace.used)} of the week used, the line is ${pct(pace.elapsed)}, the limit now is ${pct(pace.limit)}`, { pace: paceInfo, project: project.id });
   }
-  if (!preferCarbon && !opts.force && cfg.mode === 'login' && u.source === 'ledger' && recent.filter(e => e.pace?.source === 'ledger').length >= cfg.pace.unknownMaxCallsPerDay) return early('cap', `the weekly meter is unreadable, so at most ${cfg.pace.unknownMaxCallsPerDay} visits a day`, { pace: paceInfo });
+  if (!preferCarbon && !opts.force && cfg.mode === 'login' && u.source === 'ledger' && recent.filter(e => e.pace?.source === 'ledger').length >= cfg.pace.unknownMaxCallsPerDay) return early('cap', `the weekly usage cannot be read, so at most ${cfg.pace.unknownMaxCallsPerDay} visits a day`, { pace: paceInfo });
   const tickId = st.nextTick, ctx = { tick: tickId, project: project.id, lens: pick.lens, wild: pick.wild, want: knobs.ideasPerCall, minImpact: knobs.minImpact };
   if (dry) return { code: 0, dryRun: true, wouldCall: true, tick: tickId, project: project.id, lens: pick.lens, wild: pick.wild, briefChars: brief.text.length, briefTokens: brief.tokens, pace: paceInfo, mode: cfg.mode, ...(preferCarbon ? { provider: 'orchestrator-carbon-high' } : {}), brief: opts.showBrief ? brief.text : undefined };
   const system = fs.readFileSync(path.join(root(), 'playbooks/ideas.md'), 'utf8').split('{{N}}').join(String(knobs.ideasPerCall)).split('{{MIN_IMPACT}}').join(String(knobs.minImpact));
@@ -771,7 +776,7 @@ function when(ms) {
 }
 const pc = v => Math.round(v * 100) + '%', pts = n => `${n} point${n === 1 ? '' : 's'}`;
 export function paceLine(r) {
-  if (r.reprobe) return `pace: hold · ${r.detail} · re-probe the meter before anything is released`;
+  if (r.reprobe) return `pace: hold · ${r.detail} · re-probe the usage reading before anything is released`;
   const gap = Math.round(-r.behindPoints), where = gap === 0 ? 'on the line' : gap > 0 ? `${pts(gap)} ahead` : `${pts(-gap)} behind`;
   const reserve = r.reserveHeld ? `owner reserve ${Math.round(r.reservePoints)} points held until ${when(Date.parse(r.reserveReleaseAt))}` : 'owner reserve released for the last stretch';
   const why = { ceiling: `ceiling: ${pc(r.used)} used is at the ${pc(r.limit)} limit now`, landed: `landed: ${pc(r.used)} used is at the ${pc(r.limit)} limit now`, ahead: r.decision === 'slow' ? 'ahead of the line, inside the slack' : 'too far ahead of the line', five_hour: `five-hour reading ${pc(r.fiveHour)}` }[r.reason];

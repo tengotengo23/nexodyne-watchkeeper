@@ -483,14 +483,18 @@ test('/wk-take-task in simulated session, auto-take on refresh, bidirectional Cl
     gitCmd(repo, ['config', 'user.name', 'Test']);
     gitCmd(repo, ['config', 'user.email', 'test@example.com']);
     fs.writeFileSync(path.join(repo, 'app.js'), 'exports.val = 1;\n');
-    gitCmd(repo, ['add', 'app.js']);
+    // P2-295: the tasks' test is a script the tasks do not change. A task that changes a file its own test command names
+    // waits for a look (the test-change rule; test/p2-295-fix-a.test.mjs pins it), so an inline one-liner that names app.js
+    // would no longer merge at once.
+    fs.writeFileSync(path.join(repo, 'check.js'), "process.exit(require('./app.js').val === Number(process.argv[2]) ? 0 : 1);\n");
+    gitCmd(repo, ['add', 'app.js', 'check.js']);
     gitCmd(repo, ['commit', '-m', 'init']);
 
     process.env.WK_HOME = dataDir;
     const wkTaskBin = path.join(pluginSrc, 'bin', 'wk-task.mjs');
     const task1Id = execFileSync(
       process.execPath,
-      [wkTaskBin, 'add', '--repo', repo, '--title', 'Update app val', '--text', 'Change app.js val from 1 to 2', '--test', 'node -e "process.exit(require(\'./app.js\').val === 2 ? 0 : 1)"', '--from', 'claude'],
+      [wkTaskBin, 'add', '--repo', repo, '--title', 'Update app val', '--text', 'Change app.js val from 1 to 2', '--test', 'node check.js 2', '--from', 'claude'],
       { env: { ...process.env, WK_HOME: dataDir }, encoding: 'utf8' }
     ).trim();
 
@@ -535,7 +539,7 @@ test('/wk-take-task in simulated session, auto-take on refresh, bidirectional Cl
       rp = ext.activateRePrompt({ extensionPath: path.join(__dirname, '..'), subscriptions: [] });
       rp.orchestrator._executor = async ({ model, workspaceDir, prompt }) => {
         if (/Update app val/.test(prompt) && workspaceDir && fs.existsSync(path.join(workspaceDir, 'app.js'))) {
-          fs.writeFileSync(path.join(workspaceDir, 'app.js'), 'exports.val = 2;\n');
+          fs.writeFileSync(path.join(workspaceDir, 'app.js'), /Update app val auto/.test(prompt) ? 'exports.val = 3;\n' : 'exports.val = 2;\n');
         }
         return { text: `Done cleanly in ${workspaceDir}`, model, input_tokens: 40, output_tokens: 20 };
       };
@@ -546,7 +550,10 @@ test('/wk-take-task in simulated session, auto-take on refresh, bidirectional Cl
       // 1. Typing /wk-take-task in simulated session claims task1, edits worktree, and runs wk-task done automatically
       await panel.onMessage({ cmd: 'chatDraft', prompt: '/wk-take-task' });
       const taskMeta = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks', task1Id, 'meta.json'), 'utf8'));
-      assert.equal(taskMeta.status, 'verified');
+      // P2-295: the shipped merge policy is auto, so a finished task is merged by Watchkeeper itself
+      assert.equal(taskMeta.status, 'merged');
+      assert.equal(taskMeta.merged_by, 'auto');
+      assert.equal(fs.readFileSync(path.join(repo, 'app.js'), 'utf8'), 'exports.val = 2;\n');
       const taskSess = getChatSession(dataDir, listChatSessionSummaries(dataDir)[0].id);
       assert.equal(taskSess.taskId, task1Id);
       assert.ok(taskSess.turns[0].steps.some(st => st.phase === 'wk_task_done' && st.status === 'done'));
@@ -554,19 +561,23 @@ test('/wk-take-task in simulated session, auto-take on refresh, bidirectional Cl
       // 2. Add task2 and verify auto-take triggers on refresh()
       const task2Id = execFileSync(
         process.execPath,
-        [wkTaskBin, 'add', '--repo', repo, '--title', 'Update app val auto', '--text', 'Update val to 2 automatically', '--test', 'node -e "process.exit(require(\'./app.js\').val === 2 ? 0 : 1)"', '--from', 'claude'],
+        [wkTaskBin, 'add', '--repo', repo, '--title', 'Update app val auto', '--text', 'Update val to 3 automatically', '--test', 'node check.js 3', '--from', 'claude'],
         { env: { ...process.env, WK_HOME: dataDir }, encoding: 'utf8' }
       ).trim();
-      // Note executor checks /Update app val/, which matches 'Update app val auto' too
+      // Note executor checks /Update app val/, which matches 'Update app val auto' too; task 1 is already merged, so task 2 must change the file again (val 3) to be a change at all
       panel.autoTakeTasks = true;
       await panel.refresh();
-      for (let i = 0; i < 40; i += 1) {
+      // P2-295: the wait is up to 20 s (it was 2 s). The flow now ends with the merge, and with every suite running at once
+      // 2 s ran out while `done` was still at work; the clean-up below then failed on the half-written folder and hid the
+      // real message. The loop still leaves at the first 'merged', so a healthy run is no slower.
+      for (let i = 0; i < 400; i += 1) {
         const m2 = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks', task2Id, 'meta.json'), 'utf8'));
-        if (m2.status === 'verified') break;
+        if (m2.status === 'merged') break;
         await new Promise(r => setTimeout(r, 50));
       }
       const task2Meta = JSON.parse(fs.readFileSync(path.join(dataDir, 'tasks', task2Id, 'meta.json'), 'utf8'));
-      assert.equal(task2Meta.status, 'verified');
+      assert.equal(task2Meta.status, 'merged');
+      assert.equal(fs.readFileSync(path.join(repo, 'app.js'), 'utf8'), 'exports.val = 3;\n', 'task 2 is merged into the repository too');
 
       // 3. Claude -> Antigravity seamless shared-workspace takeover
       panel.autoTakeTasks = false;

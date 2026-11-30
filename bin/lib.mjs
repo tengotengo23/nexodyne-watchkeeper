@@ -248,9 +248,62 @@ export function policyMentions(cmd, g, cwd = proj()) {
       const re = globRe(t); if (names.some(n => re.test(n))) { strong = true; break; }
     }
   }
+  // P2-295 (F4, D3): a token that is the path of an existing project file (node shop-poster/tools/gate.mjs) is not a mention of
+  // the policy; it leaves the text the weak test reads. The strong checks above saw the whole command and stay as they were.
+  const exam = projectFileTokensOut(raw, g, base0, home);
+  const edeq = exam.replace(/['"\\]/g, ''), esq = edeq.replace(/[\s+]/g, '');
   // gateway and gatekeeper words cannot name the policy file (the pin stays the main defence)
-  const weak = [raw, deq, squash].some(x => /\bgate[sd]?\b|\bgate(?!way|keeper)/i.test(x)) || /\bKILL\b/.test(deq);
+  const weak = [exam, edeq, esq].some(x => /\bgate[sd]?\b|\bgate(?!way|keeper)/i.test(x)) || /\bKILL\b/.test(edeq);
   return { strong, weak };
+}
+// P2-295: no exemption at all when the command holds a redirect, heredoc, backtick, $( ), a dot-source, or a verb that writes,
+// links, copies, evaluates or runs other words (a link swapped in before the script runs would make the check stale)
+const NO_EXEMPT = /[>`]|<<|\$\(|(^|[;&|(]\s*)\.\s|\b(eval|source|exec|xargs|find|sh|bash|zsh|dash|ksh|fish|su|sudo|doas|perl|awk|gawk|sed|tee|cp|mv|rm|ln|truncate|chmod|chown|chflags|xattr|touch|unlink|install|rsync|scp|ditto|dd|jq|ed|ex|vim?|nvim|nano|emacs|patch|tar|unzip|cpio|sponge|shred|curl|wget|osascript|swift)\b|\bgit\s+(checkout|restore|apply|am|mv|rm|stash|reset|cherry-pick|revert|merge|pull|rebase|switch|clean|update-index|filter-branch|worktree)\b/i;
+const SAFE_TOKEN = /^[\w.\/@%+,-]+$/;      // no glob, quote, backslash, $, ~, =, : or brace
+const PROT_BASE = /^(gates\.json|policy\.sha256|kill|wk-pin(\.\w+)?|evidence|\.wk|config)$/i;
+const lcReal = p => { try { return fs.realpathSync.native(p).toLowerCase(); } catch { return real(p).toLowerCase(); } };
+const under = (p, d) => p === d || p.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
+function projectFileTokensOut(raw, g, base0, home) {
+  if (NO_EXEMPT.test(raw)) return raw;
+  // the folders a relative token may resolve against: the working folder and every cd/pushd target; any target that
+  // cannot be resolved here (popd, cd alone, cd -, $, glob, brace, CDPATH lookup) ends the exemption
+  let work; try { work = fs.realpathSync.native(base0); } catch { return raw; }
+  const dirs = [work];
+  for (const m of raw.matchAll(/(?:^|[\s;&|(])(cd|pushd|popd)(?=$|[\s;&|)])(?:[ \t]+([^\s;&|)]+))?/g)) {
+    const t = m[2];
+    if (m[1] === 'popd' || !t || t.startsWith('-') || /[$`*?[{'"\\]/.test(t)) return raw;
+    if (process.env.CDPATH && !/^(\/|~|\.\.?(\/|$))/.test(t)) return raw;
+    const tt = t.replace(/^~(?=\/|$)/, home);
+    if (tt.startsWith('~')) return raw;
+    const next = path.isAbsolute(tt) ? [tt] : dirs.map(d => path.resolve(d, tt));
+    for (const n of next) if (!dirs.includes(n)) dirs.push(n);
+    if (dirs.length > 16) return raw;
+  }
+  const workLc = work.toLowerCase(), envHome = process.env.WK_HOME;
+  const protPaths = [policyFile(), pinFile(), killFile(g), path.join(proj(), '.wk/gates.json'), path.join(proj(), '.wk/evidence'),
+    root(), path.join(root(), 'config'), homeWk(), ...(envHome ? [envHome] : [])];
+  const protAbs = protPaths.flatMap(p => [path.resolve(p).toLowerCase(), lcReal(p)]);
+  const protIno = new Set(protPaths.flatMap(p => { try { const s = fs.statSync(p); return s.isFile() ? [`${s.dev}:${s.ino}`] : []; } catch { return []; } }));
+  const protBase = new Set(protPaths.map(p => path.basename(p).toLowerCase()));
+  const badBase = b => PROT_BASE.test(b) || protBase.has(b.toLowerCase());
+  const hasWk = p => p.split(path.sep).some(s => s.toLowerCase() === '.wk');
+  const ok = tok => {
+    if (tok.startsWith('-') || tok.endsWith('/') || !SAFE_TOKEN.test(tok) || badBase(path.basename(tok))) return false;
+    let found = 0;
+    for (const d of path.isAbsolute(tok) ? [work] : dirs) {
+      const p = path.resolve(d, tok);
+      try { fs.lstatSync(p); } catch (e) { if (['ENOENT', 'ENOTDIR'].includes(e.code)) continue; return false; }
+      let rp, st;
+      try { rp = fs.realpathSync.native(p); st = fs.statSync(rp); } catch { return false; }
+      const rl = rp.toLowerCase();
+      if (!st.isFile() || st.nlink !== 1 || protIno.has(`${st.dev}:${st.ino}`)) return false;
+      if (!under(rl, workLc) || hasWk(p) || hasWk(rp) || badBase(path.basename(rp))) return false;
+      if (protAbs.some(a => under(rl, a))) return false;
+      found++;
+    }
+    return found > 0;
+  };
+  return raw.replace(/[^\s;&|()<>]+/g, t => /gate|kill/i.test(t) && ok(t) ? ' ' : t);
 }
 // returns a reason to refuse, or null
 export function policyShellCheck(cmd, g, cwd) {

@@ -1,7 +1,8 @@
 """P2-276: heartbeat as a sign of life, and automatic recovery of dead tasks.
 
 A clean dead task is requeued after the watcher itself saw it quiet for 2 x the stale window, pass after
-pass (passes at most 120 s apart; a longer gap, such as a sleeping Mac, resets the count); one with changes
+pass (P2-295: each watched gap up to the gap limit adds to the count; a longer gap, such as a sleeping Mac,
+adds nothing and does not reset it); one with changes
 waits 3 x, is backed up (verified) and then requeued; after 3 automatic requeues the owner decides again; KILL stops all of it; a fresh
 heartbeat or a live process means the task is never touched. Everything runs in a temporary WK_HOME.
 """
@@ -267,16 +268,19 @@ class ReviewFixTests(_TempHome):
     _passes = AutoRequeueTests._passes
     _actions = AutoRequeueTests._actions
 
-    def test_sleep_gap_resets_the_quiet_count(self) -> None:
+    def test_sleep_gap_neither_adds_nor_resets(self) -> None:
+        # P2-295: the quiet clock sums watched gaps; a sleep longer than the gap
+        # limit adds nothing and does not reset what was already counted.
         wt, t0 = self._task()
         for r in self._passes(t0 + 2 * STALE, t0 + 3 * STALE):
             self.assertNotIn("auto_requeued", self._actions(r), r)
-        # The Mac slept for 5 minutes (gap > 120 s): the count starts again.
-        wake = t0 + 3 * STALE + 300_000
-        for r in self._passes(wake, wake + STALE):
-            self.assertNotIn("auto_requeued", self._actions(r), r)
+        # The Mac slept for 9 hours: the wake pass adds nothing (count stays 1 x STALE).
+        wake = t0 + 3 * STALE + 9 * 3_600_000
+        first = self._passes(wake, wake)[0]
+        self.assertNotIn("auto_requeued", self._actions(first), first)
         self.assertTrue(wt.is_dir())
-        last = self._passes(wake + 2 * STALE, wake + 2 * STALE)[0]
+        # One more watched window brings the kept count to 2 x STALE.
+        last = self._passes(wake + STALE, wake + STALE)[0]
         self.assertEqual(self._actions(last), ["auto_requeued"], last)
 
     def test_concurrent_passes_requeue_once_with_one_backup(self) -> None:

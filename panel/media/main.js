@@ -443,7 +443,7 @@
     keepField(t);
   });
 
-  const RUNS = /^(apiKeySave|apiKeyCheck|apiKeyRemove|okQuestion|sendAnswer|decide|removal|installAsk|jobStart|jobReply|jobStop|watchdogScan|watchdogRecover|trustKey|rejectKey|remoteOn|remoteOff|addTask|repromptRewrite|repromptSend|orchestrateRun|skillsSync|graphRefresh|chatDraft|chatConfirm|chatSendToIde|chatContinueFromClaude|chatTakeTask|chatHandoffToClaude|skillApprove|skillReject|dagRun|dagStop|dagMerge|dagCheck|bridgeOpenClaude|bridgeOpenAntigravity)$/;
+  const RUNS = /^(apiKeySave|apiKeyCheck|apiKeyRemove|okQuestion|sendAnswer|decide|removal|approveAll|installAsk|jobStart|jobReply|jobStop|watchdogScan|watchdogRecover|trustKey|rejectKey|remoteOn|remoteOff|undoTask|addTask|repromptRewrite|repromptSend|orchestrateRun|skillsSync|graphRefresh|chatDraft|chatConfirm|chatSendToIde|chatContinueFromClaude|chatTakeTask|chatHandoffToClaude|skillApprove|skillReject|dagRun|dagStop|dagMerge|dagCheck|bridgeOpenClaude|bridgeOpenAntigravity)$/;
   window.addEventListener('message', e => {
     const m = e.data;
     if (!m || typeof m !== 'object') return;
@@ -569,6 +569,13 @@
       vscode.postMessage({ cmd, id, which: b.getAttribute('data-which') });
     } else if (cmd === 'removal') {
       vscode.postMessage({ cmd, id, choice: b.getAttribute('data-choice') });
+    } else if (cmd === 'approveAll') {
+      // P2-295: one press, no confirm; the Mac reads the cards again and says what it approved under the waiting list.
+      // Fix C-S1: the press sends the cards this page drew (and counted on the button); a card that came since is left.
+      const wrap = b.closest('.go-ahead-all');
+      let items = null;
+      try { items = JSON.parse((wrap && wrap.getAttribute('data-items')) || 'null'); } catch { items = null; }
+      vscode.postMessage({ cmd, items });
     } else if (cmd === 'refresh' || cmd === 'kill' || cmd === 'unkill' || cmd === 'installAsk' || cmd === 'copyAutomation') {
       vscode.postMessage({ cmd });
     } else if (cmd === 'more') {
@@ -603,6 +610,12 @@
       vscode.postMessage({ cmd, repo: b.getAttribute('data-repo') || '' });
     } else if (cmd === 'bridgeOpenAntigravity') {
       vscode.postMessage({ cmd, taskId: b.getAttribute('data-task-id') || '' });
+    } else if (cmd === 'undoTask') {
+      // two presses: the first shows the line under the row and arms the key, the second (within CONFIRM_MS) sends it
+      const key = 'u' + id;
+      if (!armed[key]) { setArmed(key, true); return; }
+      setArmed(key, false);
+      vscode.postMessage({ cmd, id, confirmed: true });
     } else if (cmd === 'openTaskDiff') {
       diffWhere = b.closest('[data-slot="waiting"]') ? 'waiting' : 'gemini';
       vscode.postMessage({ cmd, id });

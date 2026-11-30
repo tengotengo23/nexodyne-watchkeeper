@@ -958,7 +958,7 @@ def decide_route(
             return _build_decision(
                 "gemini",
                 "fallback_rate_limited",
-                "Claude Code limits exhausted (Watchkeeper meter); "
+                "Claude Code limits exhausted (Watchkeeper usage reading); "
                 + ("the task is sent to Gemini with your own API key." if g_direct else "the task is queued for Antigravity (wk-task), never run here."),
                 carbon_failover=True,
             )

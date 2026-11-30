@@ -72,6 +72,15 @@ def _run_node_script(script_name: str, args: list[str], raw_input: str, timeout_
         )
 
 
+def _start_lines(ws: Any) -> str:
+    """P2-295: the lines wk-bridge prints for the start of a Claude tab (at most three, each cut at 240 characters)."""
+    res = _run_node_script("wk-bridge.mjs", ["lines", "--project", str(ws or "")], "", timeout_s=8.0)
+    if res.returncode != 0:
+        return ""
+    lines = [ln.strip()[:240] for ln in (res.stdout or "").splitlines() if ln.strip()]
+    return "\n".join(lines[:3])
+
+
 def _wk_home_dir() -> Path:
     return Path(os.environ.get("WK_HOME") or (Path.home() / ".wk")).expanduser().resolve()
 
@@ -178,9 +187,30 @@ def _consume_shared_handoff(workspace_dir: Path, target_engine: str = "claude") 
 
 # ---------------------------------------------------------------- Bridge (P2-277)
 # Names, TTL and cap match bin/wk-bridge.mjs: a claim is ~/.wk/bridge/claims/<sha256(id)[:32]>, made with O_EXCL; one older
-# than 15 minutes is stale. The Stop hook chains at most 3 handoffs an hour per Claude session. Nothing here starts a process.
+# than 15 minutes is stale. The Stop hook chains at most chain_cap_per_hour (config/gemini.json; default 12; an integer 0 to
+# 1000; 0 = no cap; P2-295) handoffs an hour per session, read as wk-bridge chainCap() reads it. Nothing here starts a process.
 _BRIDGE_CLAIM_TTL_S = 15 * 60
-_BRIDGE_CHAIN_CAP = 3
+_BRIDGE_CHAIN_CAP = 12  # the default of chain_cap_per_hour (was 3 before P2-295)
+
+
+def _cfg_int(v: Any, lo: int, hi: int, default: int) -> int:
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else default
+
+
+def _bridge_chain_cap() -> int:
+    """chain_cap_per_hour from config/gemini.json: an integer 0 to 1000, else 12; 0 = no cap (P2-295)."""
+    try:
+        return _cfg_int(_gemini_config().get("chain_cap_per_hour"), 0, 1000, _BRIDGE_CHAIN_CAP)
+    except Exception:
+        return _BRIDGE_CHAIN_CAP
+
+
+def _gemini_day_cap() -> int:
+    """max_tasks_per_day as bin/gemini-lib.mjs reads it: 0 = no cap; 1 to 1000 = that cap; anything else = 0 (P2-295)."""
+    try:
+        return _cfg_int(_gemini_config().get("max_tasks_per_day"), 0, 1000, _GEMINI_DAY_CAP_DEFAULT)
+    except Exception:
+        return _GEMINI_DAY_CAP_DEFAULT
 _BRIDGE_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
@@ -309,7 +339,7 @@ def _bridge_release(item_id: str) -> None:
 
 
 def _bridge_chain_take(sid: str, wait_s: float = 5.0, strict: bool = False) -> bool:
-    """Count one Stop-hook chain for this session; False when 3 already ran in the last hour.
+    """Count one Stop-hook chain for this session; False when the hourly cap (chain_cap_per_hour, 0 = none) is reached.
 
     strict (the Antigravity Gemini chain, P2-279 fix round): a chains file that exists but cannot be read counts as
     the cap reached, and nothing is written, so a corrupt file never resets the cap."""
@@ -329,7 +359,8 @@ def _bridge_chain_take(sid: str, wait_s: float = 5.0, strict: bool = False) -> b
             else:
                 data = read_json_safe(f, {})
             stamps = [float(t) for t in (data.get("at") if isinstance(data, dict) and isinstance(data.get("at"), list) else []) if isinstance(t, (int, float)) and now - float(t) < 3600]
-            if len(stamps) >= _BRIDGE_CHAIN_CAP:
+            cap = _bridge_chain_cap()
+            if cap and len(stamps) >= cap:
                 return False
             stamps.append(now)
             atomic_write_json(f, {"at": stamps})
@@ -384,7 +415,7 @@ def _bridge_stop_reason(sid: str, cwd: str = "") -> str:
 # P2-279 Gemini chain: the Antigravity Stop hook offers the next queued task with the owner's Desk rules. Off by default
 # (marker ~/.wk/bridge/gemini-chain-on, set by `wk-bridge gemini-chain on`). File reads only, plus one crossing line and
 # the chain count; the hook never takes the task. Any exception means no offer, so Antigravity gets {}.
-_GEMINI_DAY_CAP_DEFAULT = 12
+_GEMINI_DAY_CAP_DEFAULT = 0  # 0 = no daily cap, the default of bin/gemini-lib.mjs since P2-295 (was 12)
 _GEMINI_LOCK_WAIT_S = 0.3
 _TASK_ID = re.compile(r"^\d{8}-\d{6}-[a-z0-9-]{1,40}$")
 
@@ -459,12 +490,11 @@ def _bridge_stop_reason_ag(payload: dict[str, Any]) -> str:
         rules = _bridge_line(cfg.get("desk_rules"))
         if not rules:
             return ""
-        cap = cfg.get("max_tasks_per_day")
-        cap = cap if isinstance(cap, int) and not isinstance(cap, bool) and 0 < cap <= 1000 else _GEMINI_DAY_CAP_DEFAULT
+        cap = _cfg_int(cfg.get("max_tasks_per_day"), 0, 1000, _GEMINI_DAY_CAP_DEFAULT)  # 0 = no cap, never reached
         now = time.time()
         today = dt.datetime.fromtimestamp(now).date()
         all_tasks = _gemini_tasks()
-        if sum(1 for m in all_tasks if m.get("taken_at") and _gemini_same_local_day(m.get("taken_at"), today)) >= cap:
+        if cap and sum(1 for m in all_tasks if m.get("taken_at") and _gemini_same_local_day(m.get("taken_at"), today)) >= cap:
             return ""
         queued = [m for m in all_tasks if m.get("status") == "queued" and not _gemini_held(str(m.get("id")), now)]
         if not queued:
@@ -702,6 +732,12 @@ def handle_event(
             b_line = _bridge_context_line()
             if b_line:
                 outputs.append({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": b_line}})
+            if not bypass_subprocesses:
+                # P2-295: at most three lines for the start of a Claude tab: what Gemini finished (the desk), how the
+                # work was handed out in the last 7 days against the aim, and the project's notes desk. Read-only.
+                desk_txt = _start_lines(ws)
+                if desk_txt:
+                    outputs.append({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": desk_txt}})
         merged = _merge_hook_outputs(outputs)
         if is_ag:
             if not merged:
@@ -720,6 +756,10 @@ def handle_event(
     # 3. SubagentStart / SubagentStop: maintain deterministic subagent recursion depth
     if event_name == "SubagentStart":
         rt.update_session(sid, lambda st: st.__setitem__("subagent_depth", int(st.get("subagent_depth") or 0) + 1))
+        if not is_ag and not bypass_subprocesses:
+            # P2-295: count this helper start for the share of work handed out (wk-bridge share). One line with the
+            # time and the helper's type; a failure is ignored, so the helper is never held up.
+            _run_node_script("wk-bridge.mjs", ["helper-start"], raw_stdin, timeout_s=5.0)
         return 0, "{}\n", ""
 
     if event_name == "SubagentStop":

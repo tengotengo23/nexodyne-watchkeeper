@@ -694,11 +694,35 @@ function renderGemini(m) {
     }).join('') + `</ul>`;
     if (t.total > t.items.length) html += `<p class="hint">${esc(plural(t.total - t.items.length, 'older task'))} in <code>${esc(tilde((m.paths && m.paths.dataDir) || '~/.wk', home))}/tasks</code>.</p>`;
   }
+  html += queueCheckLine(g, now);
   html += `<h3>Last Gemini sessions</h3>`;
   html += g.items.length ? `<ul class="rows">` + g.items.map(r => `<li><span class="row-main">${esc(r.model || 'Model not recorded')}</span>`
     + `<span class="row-meta">${esc([r.folder, when(r.at, now)].filter(Boolean).join(' · '))}</span></li>`).join('') + `</ul>`
     : `<p class="hint">No Gemini sessions recorded yet. The Watchkeeper plugin in Antigravity notes each one when it stops.</p>`;
-  return html;
+  return html + geminiErrorLine(g, now);
+}
+
+// P2-298: the queue check's last run (the owner's Antigravity automation "Watchkeeper queue check" runs bin/wk-dispatch.mjs,
+// which starts Gemini only when work waits), and Gemini's error stops since its last check-in. Both sit under the list they
+// belong to. Times are relative, so the phone page (drawn on the server) says the same as the panel.
+function queueCheckLine(g, now) {
+  const q = g && g.queueCheck;
+  if (!q) return `<p class="hint queue-check">Queue check: no run yet. To set it up, press Copy Gemini prompt in the W panel. Once you switch it on, its next run shows here.</p>`;
+  const t = q.title ? `"${q.title}"` : 'the waiting work', end = x => (/[.!?]$/.test(x) ? x : `${x}.`);
+  const why = q.reason ? `: ${q.reason.replace(/[.\s]+$/, '')}` : '';
+  // review M1 and M4: a wait after a start that failed is a warning too; a run that failed with no item failed as a whole
+  const warn = q.outcome === 'error' || (q.outcome === 'wait' && !!q.error);
+  const said = q.outcome === 'idle' ? 'Nothing waited, so Gemini was not started.'
+    : q.outcome === 'started' ? `It started a Gemini chat for ${t}${q.model ? ` (model ${q.model})` : ''}.${q.note ? ` ${end(q.note)}` : ''}`
+      : q.outcome === 'error' ? (q.hasItem || q.title ? `It could not start a Gemini chat for ${t}${why}.` : `It failed${why}.`)
+        : q.reason ? end(q.reason) : '';
+  const text = `Queue check: last ran ${ago(q.at, now)}. ${said}`.trim();
+  return warn ? `<p class="warn queue-check">${SHAPES.unknown}${esc(text)}</p>` : `<p class="hint queue-check">${esc(text)}</p>`;
+}
+function geminiErrorLine(g, now) {
+  const e = g && g.errors;
+  if (!e || !(e.count > 0)) return '';
+  return `<p class="warn gemini-errors">${SHAPES.unknown}${esc(`Gemini stopped with an error ${plural(e.count, 'time')} ${e.sinceCheckin ? 'since its last check-in' : 'in the last two hours'} (latest ${ago(e.lastAt, now)}). Work queued now may wait. Antigravity shows why; a usage limit resets by itself.`)}</p>`;
 }
 
 // What happens at each Gemini step on this machine: the installer's per-machine pass decision (~/.wk/antigravity-hook.json).
@@ -729,8 +753,11 @@ function renderRoutes(m) {
 function renderAutomation(m) {
   const a = m.automation || {};
   const env = a.env || null;
-  const prompt = a.text ? `<details class="automation-prompt" id="automation-prompt" data-id="wk-automation-prompt"><summary>Show the automation prompt</summary>`
-    + `<pre class="automation-text">${esc(a.text)}</pre></details>` : '';
+  // P2-298: the older automation starts Gemini on every run; the queue check above replaced it, so it waits in a closed box.
+  const prompt = a.text ? `<details class="automation-prompt" id="automation-prompt" data-id="wk-automation-prompt"><summary>The older automation (it uses Gemini on every run)</summary>`
+    + `<p class="hint">Each run starts a Gemini chat, even when nothing waits, so it uses Gemini's quota all day. Use it only if the queue check cannot start Gemini on this computer.</p>`
+    + `<pre class="automation-text">${esc(a.text)}</pre>`
+    + `<div class="actions"><button type="button" class="btn btn-secondary" data-cmd="copyAutomation">Copy the older automation prompt</button></div></details>` : '';
   const lines = D.envCommandsText(env);
   const cmds = lines ? `<details class="env-commands" id="env-commands" data-id="wk-env-commands"><summary>Commands for this computer (${esc(env.name)}, ${esc(env.shell)})</summary>`
     + `<pre class="automation-text">${esc(lines)}</pre>`
@@ -1384,6 +1411,16 @@ function renderApiKeys(m) {
   return { gemini: renderApiKeyStatus(m, 'gemini'), claude: renderApiKeyStatus(m, 'claude'), foot: renderApiKeysFoot(m) };
 }
 
+// P2-298: the short how-to after install (config/howto.json): on the Mac's panel only, until Got it hides this edition.
+function renderHowto(m) {
+  const h = m && m.howto;
+  if (!isLocal(m) || !h || !Array.isArray(h.steps) || !h.steps.length || !Number.isInteger(h.edition) || m.howtoSeen === h.edition) return '';
+  return `<section class="howto" aria-labelledby="h-howto"><h2 id="h-howto">${esc(h.title || 'How to use Watchkeeper')}</h2>`
+    + `<ol>${h.steps.map(s => `<li>${esc(s)}</li>`).join('')}</ol>`
+    + '<p class="hint">To see this again, type /wk help.</p>'
+    + `<div class="actions"><button type="button" class="btn" data-cmd="howtoSeen" data-edition="${h.edition}">Got it</button></div></section>`;
+}
+
 function renderSections(m, open) {
   const lite = sessionsOnly(m), local = isLocal(m), untrusted = local && !lite && m.untrusted === true;
   const keys = (lite || !local) ? { gemini: '', claude: '', foot: '' } : renderApiKeys(m);
@@ -1400,6 +1437,8 @@ function renderSections(m, open) {
     // P2-272 (P3-A): the frame. The review queue sits in the Ops drawer; the status bar and the limits footer's label.
     skillReview: lite ? '' : (renderSkillReview(m.skillLibrary || {}) || '<p class="empty">Nothing to review.</p>'),
     statusbar: lite ? '' : renderStatusBar(m),
+    // P2-298: the short how-to after install, the Mac's panel only, until Got it
+    howto: lite ? '' : renderHowto(m),
     limits: lite ? '' : limitsLabel(m),
     // P2-272 (P3-B): the usage card carries the account email, so only the Mac's panel gets it, never the phone page
     usage: (lite || !local) ? '' : renderUsage(m),
@@ -1442,6 +1481,7 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
   </header>
   <p class="feedback" id="feedback-top" aria-live="polite"></p>
   <div class="wk-statusbar slot" data-slot="statusbar" data-plugin-only="1" hidden></div>
+  <div class="slot howto-card" data-slot="howto"></div>
   <div id="wk-waiting-panel" class="wk-inline-panel" hidden>
   <section aria-labelledby="h-waiting" data-needs="waiting" hidden><h2 id="h-waiting">Waiting for you</h2><div class="slot" data-slot="waiting"></div>
     <p class="feedback" id="feedback-waiting" aria-live="polite"></p></section>
@@ -1485,9 +1525,11 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
     <div class="actions"><button type="button" class="btn" data-cmd="addTask">Add to Gemini's queue</button></div>
     <p class="hint" id="task-help">The task is for the first folder open in this window. Gemini works in a copy. Watchkeeper checks the changed files, and the test when one is set, before it asks you.</p>
     <p class="feedback" id="feedback-task" aria-live="polite"></p>
-    <p class="hint">Gemini takes tasks when you type /wk-take-task in Antigravity, or from an automation you set up once.</p>
-    <button type="button" class="btn btn-secondary" data-cmd="copyAutomation">Copy the automation prompt</button>
+    <h3 id="h-queue-check">Check the queue every 30 minutes</h3>
+    <p class="hint" id="gemini-prompt-help">Press Copy Gemini prompt, paste it into a new Gemini chat in Antigravity and send it. Then switch on "Watchkeeper queue check" under Automations. It checks the queue every 30 minutes from 09:00 to 21:30 without using Gemini, and starts a Gemini chat only when work waits.</p>
+    <div class="actions"><button type="button" class="btn" data-cmd="copyGeminiPrompt" aria-describedby="gemini-prompt-help">Copy Gemini prompt</button></div>
     <p class="feedback" id="feedback-copy" aria-live="polite"></p>
+    <p class="hint">To have Gemini take the next task now, type /wk-take-task in Antigravity.</p>
     <div class="slot" data-slot="automation"></div>
     <div class="slot" data-slot="routes"></div>
   </section>
@@ -1625,4 +1667,4 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
 </html>`;
 }
 
-module.exports = { goAheadSplit, leftReasons, WAITS_OWNER, OWNER_CALL, renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };
+module.exports = { renderHowto, goAheadSplit, leftReasons, WAITS_OWNER, OWNER_CALL, renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };

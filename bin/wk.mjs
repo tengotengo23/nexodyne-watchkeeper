@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findPython, findNode, applyAutonomy, autonomyWords, writePass, passWords } from './antigravity-lib.mjs';
 import { detectEnv, envText } from './env-lib.mjs';
+import { howtoText } from './howto-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin');
@@ -50,6 +51,8 @@ subcommands overview, heal, tasks, handoff, watchdog, learn, mode, brain, skills
 The Stop switch is the file KILL in the Watchkeeper home folder. While it is on, sync and task refuse.
 `;
 
+const withHowto = text => { const h = howtoText(); return h ? `${h}\n\n${text}` : text; };
+
 // P2-289: the one setup step, for every kind of install (the Marketplace plugin has no install command): Antigravity's
 // settings for unattended work, then the hook's pass decision. --keep leaves the settings alone and is remembered.
 function setup(rest) {
@@ -57,6 +60,9 @@ function setup(rest) {
   const a = applyAutonomy({ mode: rest.includes('--keep') ? 'keep' : rest.includes('--full') ? 'full' : undefined, dryRun });
   console.log(autonomyWords(a));
   if (!dryRun) console.log(passWords(writePass({})));
+  // P2-298: the short how-to, after the one setup step
+  const h = howtoText();
+  if (!dryRun && h) console.log(`\n${h}`);
   return a.state === 'unreadable' ? 1 : 0;
 }
 
@@ -150,8 +156,9 @@ const table = {
   priorities: () => script('wk-priorities.mjs', rest),
   suggest: () => script('wk-suggest.mjs', rest),
   'wk-suggest': () => script('wk-suggest.mjs', rest),
-  help: () => (rest.includes('--json') ? cli(['help', ...rest]) : (process.stdout.write(HELP), 0)),
-  '--help': () => { process.stdout.write(HELP); return 0; },
+  // P2-298: help starts with the short how-to
+  help: () => (rest.includes('--json') ? cli(['help', ...rest]) : (process.stdout.write(withHowto(HELP)), 0)),
+  '--help': () => { process.stdout.write(withHowto(HELP)); return 0; },
   '-h': () => { process.stdout.write(HELP); return 0; },
 };
 const code = table[sub] ? table[sub]() : cli(argv.length ? [sub, ...rest] : ['overview']);

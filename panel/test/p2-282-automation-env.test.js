@@ -29,7 +29,9 @@ test('automationText fills <budget>, <ABS> and the schedule from the config', ()
   assert.ok(t.includes('What stays: 9 tasks a day (config/gemini.json max_tasks_per_day), the Stop switch (~/.wk/KILL: with it'));
   assert.ok(t.trimEnd().endsWith('an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).'));
   assert.ok(!t.includes('your review and merge'));
-  assert.ok(t.includes('Another way: in one Antigravity conversation, type /schedule /wk-take-task. That timer checks the queue for as long as the conversation stays open.'));
+  // P2-298 changed this line on purpose: the /schedule timer spent Gemini turns on every check; the queue check spends none.
+  assert.ok(t.includes('A lighter way: the queue check. Press Copy Gemini prompt in the W panel, send it in a new Gemini chat in Antigravity, then switch on "Watchkeeper queue check" under Automations. It checks the queue without using Gemini and starts a Gemini chat only when work waits.'));
+  assert.ok(!t.includes('/schedule'));
 });
 
 test('automationText: a cap of 0 or none says no number of tasks a day', () => {
@@ -128,7 +130,9 @@ test('render: both blocks are closed, the prompt is escaped, the command lines a
   const env = D.envSummary({ platform: 'darwin', home: '/Users/a', nodePath: '/usr/bin/node', pluginPath: '/opt/wk', platforms: table, shellEnv: '/bin/zsh' });
   const m = { automation: { text: 'Run <b>this</b> & that', env } };
   const h = R.renderAutomation(m);
-  assert.match(h, /<details class="automation-prompt" id="automation-prompt"[^>]*><summary>Show the automation prompt<\/summary>/);
+  // P2-298 changed the summary on purpose: the older automation starts Gemini on every run, so it waits in a closed box with its own copy button.
+  assert.match(h, /<details class="automation-prompt" id="automation-prompt"[^>]*><summary>The older automation \(it uses Gemini on every run\)<\/summary>/);
+  assert.ok(h.includes('data-cmd="copyAutomation"') && h.includes('Use it only if the queue check cannot start Gemini on this computer.'));
   assert.match(h, /<details class="env-commands" id="env-commands"[^>]*><summary>Commands for this computer \(macOS, zsh\)<\/summary>/);
   assert.ok(!/<details[^>]*\bopen\b/.test(h));
   assert.ok(h.includes('Run &lt;b&gt;this&lt;/b&gt; &amp; that') && !h.includes('<b>this</b>'));

@@ -546,6 +546,82 @@ export function logHelperStart(payload, now = new Date(), file = helpersFile()) 
     return true;
   } catch { return false; }
 }
+// ---------------------------------------------------------------- Gemini's turns that ended in an error (after 3.10.0)
+// Antigravity's Stop hook (bin/wk-gemini-log.mjs) writes one line per finished Gemini turn with Antigravity's own reason
+// for the end. ERROR endings after the schedule's last check-in mean the schedule fires but Gemini cannot work: its usage
+// limit is reached, or the connection failed. Watchkeeper cannot read Google's limit; these endings are the only sign it
+// has, and reading them costs nothing (30 Nov 2026: "Individual quota reached" showed here only as two ERROR endings).
+// A normal ending in between does not cancel them: limits differ by model, and another conversation may still work.
+export const TURN_ERROR_FRESH_MS = 2 * 3600 * 1000;
+export const turnsFile = () => path.join(wkHome(), 'gemini', 'sessions.jsonl');
+const TURNS_READ_MAX = 64 * 1024;
+// The newest lines of the turn log as [{ at (ms), reason }]. Only the file's last 64 KiB is read; a first line cut in two
+// and lines that are not JSON are dropped. A missing or unreadable file gives []. Read-only.
+export function readTurnEndings(file = turnsFile()) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size, n = Math.min(size, TURNS_READ_MAX), buf = Buffer.alloc(n);
+    let got = 0;
+    while (got < n) { const r = fs.readSync(fd, buf, got, n - got, size - n + got); if (!r) break; got += r; }
+    const lines = buf.toString('utf8', 0, got).split('\n');
+    if (size > n) lines.shift();
+    const out = [];
+    for (const l of lines) {
+      if (!l.trim()) continue;
+      try {
+        const o = JSON.parse(l);
+        const at = o && typeof o === 'object' && typeof o.at === 'string' ? Date.parse(o.at) : NaN;
+        if (Number.isFinite(at) && at > 0) out.push({ at, reason: typeof o.reason === 'string' ? o.reason : '' });
+      } catch {}
+    }
+    return out;
+  } catch { return []; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch {} } }
+}
+// Pure. rows: [{ at (ms), reason }] in any order; checkinAt: ms of the schedule's last check-in, or 0 when it never
+// checked in (then the last freshMs count); now: ms. Returns null, or { errors: how many turns ended with ERROR since
+// then, lastAt: ms of the newest }. null when there is none, and when the newest is older than freshMs: then the schedule
+// no longer even fires, and "start the schedule again" is the step that helps.
+export function turnErrorsOf(rows, { now = Date.now(), checkinAt = 0, freshMs = TURN_ERROR_FRESH_MS } = {}) {
+  const from = checkinAt > 0 ? checkinAt : now - freshMs;
+  let n = 0, lastAt = 0;
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || r.reason !== 'ERROR' || !(r.at > from) || r.at > now + 60000) continue;
+    n++;
+    if (r.at > lastAt) lastAt = r.at;
+  }
+  if (!n || now - lastAt > freshMs) return null;
+  return { errors: n, lastAt };
+}
+export function turnErrors({ now = Date.now(), checkinAt = 0 } = {}) {
+  try { return turnErrorsOf(readTurnEndings(), { now, checkinAt }); } catch { return null; }
+}
+// The schedule's last check-in: the newer change time of the two check-in files, the older automation's automation-last
+// and the queue check's dispatch-last (P2-298), as the checker reads them; 0 when neither exists.
+export function lastCheckinMs() {
+  let at = 0;
+  for (const name of ['automation-last', 'dispatch-last']) {
+    try { at = Math.max(at, fs.statSync(path.join(bridgeDir(), name)).mtimeMs); } catch {}
+  }
+  return at;
+}
+// Gemini's own last check-in, to count its error stops from (review M7): automation-last's change time while it is newer
+// than the queue check's dispatch-last, else 0 (then the count covers the last two hours). The queue check rewrites
+// dispatch-last on every run, even when nothing waits, so counting from it would start over every 30 minutes and hide a
+// stop. panel/src/data.js checkinMark keeps the same rule.
+export function geminiCheckinMs() {
+  const at = name => { try { return fs.statSync(path.join(bridgeDir(), name)).mtimeMs; } catch { return 0; } };
+  const gemini = at('automation-last');
+  return gemini > at('dispatch-last') ? gemini : 0;
+}
+// One sentence for the start of a Claude tab; '' when there is nothing to say.
+export function turnTroubleLine({ now = Date.now() } = {}) {
+  const checkinAt = geminiCheckinMs();
+  const e = turnErrors({ now, checkinAt });
+  if (!e) return '';
+  const d = new Date(e.lastAt), hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `Gemini stopped with an error ${e.errors} time${e.errors === 1 ? '' : 's'} ${checkinAt > 0 ? 'since its last check-in' : 'in the last two hours'} (latest ${hm}); work queued now may wait.`;
+}
 // At most three lines for the start of a Claude tab. The desk is the whole queue's (the owner's tabs open in one folder
 // while the repositories live elsewhere); the notes desk is the project's. The hint to queue more for Gemini is left
 // out while the Bridge is off or the Stop switch is on.
@@ -554,8 +630,11 @@ export async function startLines({ project = '', now = new Date() } = {}) {
   try { const b = deskBrief(deskItems({ now: now.getTime() })); if (b) lines.push(b); } catch {}
   try {
     const s = shareOf({ now: now.getTime() });
+    // After 3.10.0: while Gemini's turns end in an error, that comes first on this line and the hint to queue more is left out.
+    const trouble = turnTroubleLine({ now: now.getTime() });
     const hint = s.share !== null && s.share < SHARE_AIM[0] && isOn() && !killed() ? ' Below the aim: queue self-contained packages for Gemini (/wk-add-task).' : '';
-    if (s.line) lines.push(s.line + hint);
+    if (trouble) lines.push(s.line ? `${trouble} ${s.line}` : trouble);
+    else if (s.line) lines.push(s.line + hint);
   } catch {}
   try {
     if (project) { const N = await import('./notes-lib.mjs'); const b = N.brief(N.loadState(project), now); if (b) lines.push(b); }

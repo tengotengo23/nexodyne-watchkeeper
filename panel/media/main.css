@@ -498,3 +498,10 @@ body.wk-full-ide main { padding: 1em 1.6em 3em; }
 
 /* P2-282: the shown automation prompt and the commands block */
 .automation-text { margin: 0.5em 0; font: inherit; font-size: 0.9em; white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+
+/* P2-298: the short how-to after install, until Got it */
+.howto-card:empty { display: none; }
+.howto { border: 1px solid var(--wk-accent); border-radius: 0.375rem; padding: 0.6em 0.85em; margin: 0.5em 0 0.8em; min-width: 0; background: var(--vscode-editorWidget-background, transparent); }
+.howto h2 { margin-top: 0; }
+.howto ol { margin: 0.3em 0 0.5em; padding-left: 1.4em; }
+.howto li { margin: 0.25em 0; overflow-wrap: anywhere; }

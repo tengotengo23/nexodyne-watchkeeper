@@ -50,6 +50,7 @@ const {
   collectWorkspaceSnapshot,
   takeQueuedTask,
   finishTakenTask,
+  geminiSetupPrompt,
   buildTakeTaskExecutionPrompt,
   buildClaudeTakeoverPrompt,
   publishSharedHandoff,
@@ -66,7 +67,7 @@ const WORKSPACE_VIEW = 'watchkeeper.workspacePanel';
 const EVERY_MS = 30 * 1000;
 // P2-223: where a command's result shows (under the section it came from)
 const WHERE = {
-  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', undoTask: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy',
+  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', undoTask: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy', copyGeminiPrompt: 'copy',
   // P2-227
   jobStart: 'jobs', jobReply: 'jobs', jobStop: 'jobs', removal: 'waiting', approveAll: 'waiting', watchdogScan: 'jobs', watchdogRecover: 'jobs', trustKey: 'phone', rejectKey: 'phone', remoteOn: 'phone', remoteOff: 'phone',
   // v0.8.0 + v2.1.0
@@ -82,7 +83,7 @@ const WHERE = {
 
 // The commands that run a program (the plugin's scripts, nx, or Re-Prompt/Orchestrator CLI execution). While the window's folder is not trusted, none of them runs:
 // the panel says why, and the page shows these buttons as off.
-const RUNS = new Set(['bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'undoTask', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'approveAll', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
+const RUNS = new Set(['copyGeminiPrompt', 'bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'undoTask', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'approveAll', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
   'repromptRewrite', 'repromptSend', 'orchestrateRun', 'skillsSync', 'skillApprove', 'skillReject', 'graphRefresh', 'chatDraft', 'chatConfirm', 'chatSendToIde', 'chatContinueFromClaude', 'chatTakeTask', 'chatHandoffToClaude', 'dagRun', 'dagStop', 'dagMerge', 'dagCheck',
   'apiKeySave', 'apiKeyCheck', 'apiKeyRemove']);
 const UNTRUSTED = 'This folder is not trusted, so Watchkeeper runs nothing from this window. Trust the folder (Manage Workspace Trust), then try again. Nothing was run.';
@@ -119,6 +120,8 @@ class Panel {
     const gGet = (k, d) => (ctx && ctx.globalState && typeof ctx.globalState.get === 'function' ? ctx.globalState.get(k, d) : d);
     this.confirmBeforeGo = gGet('watchkeeper.confirmBeforeGo', false) === true;
     this.syncToIde = gGet('watchkeeper.syncToIde', true) !== false;
+    // P2-298: the edition of the short how-to that Got it hid (0: not yet)
+    this.howtoSeen = Number.isInteger(gGet('watchkeeper.howtoSeen', 0)) ? gGet('watchkeeper.howtoSeen', 0) : 0;
     const wkCfg = vscode.workspace && typeof vscode.workspace.getConfiguration === 'function'
       ? vscode.workspace.getConfiguration('watchkeeper')
       : null;
@@ -327,6 +330,7 @@ class Panel {
       const model = await D.collect({ ...this.cfg(), workspace: this.repo() }, Date.now(), { account: true });
       model.host = 'antigravity';
       model.untrusted = !trusted();
+      model.howtoSeen = this.howtoSeen;
       // P2-272 (P3 fixes, S5): the panel's own writes (archive moves, the hourly hook_sessions move) need trust, the plugin and Stop off.
       if (this.mayWrite(model) && this.autoArchive(paths).length) {
         model.chatSessions = listChatSessionSummaries(paths.dataDir);
@@ -954,6 +958,14 @@ class Panel {
         return;
       }
       if (m.cmd === 'installAsk') return this.answer(await A.installAsk(paths));
+      // P2-298: Got it under the short how-to; it shows again only when its edition changes. Writes only the panel's own state.
+      if (m.cmd === 'howtoSeen') {
+        this.howtoSeen = m.edition;
+        if (this.ctx && this.ctx.globalState && typeof this.ctx.globalState.update === 'function') {
+          Promise.resolve(this.ctx.globalState.update('watchkeeper.howtoSeen', m.edition)).catch(() => { });
+        }
+        return this.refresh();
+      }
       if (m.cmd === 'answerQuestion' || m.cmd === 'laterQuestion') return await this.onQuestion(m, paths);
       if (m.cmd === 'decideSuggestion') return await this.onSuggestion(m, paths);
       if (m.cmd === 'undoTask') return this.answer(await A.undoTask(paths, m));
@@ -987,6 +999,13 @@ class Panel {
         const env = D.envSummary({ home: paths.home, wkHome: paths.dataDir, pluginPath: paths.pluginPath, platforms: D.readPlatforms(paths.pluginPath) });
         await vscode.env.clipboard.writeText(D.automationText(g, paths.pluginPath, tz, env));
         this.reply(true, 'Copied. In Antigravity, make a new automation and paste this as its prompt.', false, 'copy');
+        return;
+      }
+      if (m.cmd === 'copyGeminiPrompt') {
+        const r = await geminiSetupPrompt(paths.pluginPath, paths.dataDir);
+        if (!r.ok) { this.reply(false, `Could not make the Gemini prompt: ${r.error}.`, false, 'copy'); return; }
+        await vscode.env.clipboard.writeText(r.text);
+        this.reply(true, 'Copied. In Antigravity, paste it into a new Gemini chat and send it. Then switch on "Watchkeeper queue check" under Automations.', false, 'copy');
         return;
       }
       if (m.cmd === 'copyEnvCommands') {

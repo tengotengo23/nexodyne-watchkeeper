@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { shareOf, logHelperStart, HELPERS_MAX, HELPERS_READ_ONLY, SHARE_MIN, SHARE_AIM } from '../bin/wk-bridge.mjs';
+import { shareOf, logHelperStart, HELPERS_MAX, HELPERS_READ_ONLY, SHARE_MIN, SHARE_AIM, turnErrorsOf, readTurnEndings, TURN_ERROR_FRESH_MS } from '../bin/wk-bridge.mjs';
 import { projectKey } from '../bin/notes-lib.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -242,4 +242,87 @@ test('wk-bridge helper-start: the hook\'s JSON adds one line; anything else adds
   assert.equal(rows().length, 1, 'only a JSON object from the hook is counted');
   // and the share reads what the hook wrote
   assert.equal(JSON.parse(w.run(['share', '--json']).stdout).period.helpers, 1);
+});
+
+// ---------------------------------------------------------------- after 3.10.0: Gemini turns that ended in an error
+// The turn log is written by Antigravity's Stop hook (bin/wk-gemini-log.mjs). On 30 Nov 2026 Gemini's usage limit showed
+// there only as two endings with the reason ERROR; these tests hold what Watchkeeper says then.
+test('after 3.10.0: turnErrorsOf counts the ERROR endings since the check-in and drops old news', () => {
+  const MIN = 60e3, row = (min, reason = 'ERROR') => ({ at: NOW + min * MIN, reason });
+  const opts = { now: NOW, checkinAt: NOW - 90 * MIN };
+  assert.equal(turnErrorsOf([], opts), null);
+  assert.equal(turnErrorsOf(null, opts), null);
+  assert.equal(turnErrorsOf([row(-80, 'NO_TOOL_CALL'), row(-10, '')], opts), null, 'no error ending');
+  assert.equal(turnErrorsOf([row(-100), row(-91)], opts), null, 'errors before the check-in: Gemini has worked since');
+  assert.deepEqual(turnErrorsOf([row(-100), row(-17), row(-16), row(-5, 'NO_TOOL_CALL')], opts), { errors: 2, lastAt: NOW - 16 * MIN }, 'a normal ending afterwards does not cancel them');
+  assert.deepEqual(turnErrorsOf([row(-16), row(-17)], opts), { errors: 2, lastAt: NOW - 16 * MIN }, 'any order');
+  assert.deepEqual(turnErrorsOf([row(-16), row(2), null, { at: 'x', reason: 'ERROR' }, { reason: 'ERROR' }, row(-15, 'error')], opts), { errors: 1, lastAt: NOW - 16 * MIN }, 'a row from the future, junk and another spelling do not count');
+  assert.deepEqual(turnErrorsOf([row(0.5)], opts), { errors: 1, lastAt: NOW + 30e3 }, 'a clock half a minute off is allowed');
+  // older than two hours: the schedule no longer even fires, so the errors are not the news
+  assert.equal(turnErrorsOf([row(-121)], { now: NOW, checkinAt: NOW - 300 * MIN }), null);
+  assert.deepEqual(turnErrorsOf([row(-299), row(-119)], { now: NOW, checkinAt: NOW - 300 * MIN }), { errors: 2, lastAt: NOW - 119 * MIN });
+  // never checked in: the last two hours count
+  assert.deepEqual(turnErrorsOf([row(-500), row(-119), row(-3)], { now: NOW }), { errors: 2, lastAt: NOW - 3 * MIN });
+  assert.equal(turnErrorsOf([row(-500)], { now: NOW }), null);
+  assert.equal(TURN_ERROR_FRESH_MS, 2 * 3600e3);
+});
+
+test('after 3.10.0: readTurnEndings reads only the end of the turn log and never throws', () => {
+  const dir = tmp(), file = path.join(dir, 'sessions.jsonl');
+  assert.deepEqual(readTurnEndings(file), [], 'no file');
+  assert.deepEqual(readTurnEndings(dir), [], 'a folder');
+  jsonl(file, [{ at: '2026-11-30T08:43:26.000Z', model: 'm', reason: 'ERROR' }, 'not json', '[1]', '"x"', { at: 'never', reason: 'ERROR' }, { at: '2026-11-30T08:44:06.000Z', reason: 7 }, { at: '2026-11-30T08:45:00Z' }]);
+  assert.deepEqual(readTurnEndings(file), [{ at: Date.parse('2026-11-30T08:43:26.000Z'), reason: 'ERROR' }, { at: Date.parse('2026-11-30T08:44:06.000Z'), reason: '' }, { at: Date.parse('2026-11-30T08:45:00Z'), reason: '' }]);
+  // a long log: only its last 64 KiB is read, and the first line there (cut in two) is dropped
+  const line = i => JSON.stringify({ at: new Date(NOW + i * 1000).toISOString(), conversation_id: 'c'.repeat(60), model: 'gemini', workspace: null, reason: i % 2 ? 'ERROR' : 'NO_TOOL_CALL' });
+  fs.writeFileSync(file, Array.from({ length: 2000 }, (_, i) => line(i)).join('\n') + '\n');
+  assert.ok(fs.statSync(file).size > 3 * 64 * 1024, String(fs.statSync(file).size));
+  const got = readTurnEndings(file);
+  assert.ok(got.length > 100 && got.length < 1000, String(got.length));
+  assert.equal(got[got.length - 1].at, NOW + 1999 * 1000, 'the newest line is there');
+  const first = Math.round((got[0].at - NOW) / 1000);
+  assert.equal(got.length, 2000 - first, 'every line after the cut one is there');
+  assert.deepEqual(got[0], { at: NOW + first * 1000, reason: first % 2 ? 'ERROR' : 'NO_TOOL_CALL' });
+});
+
+test('after 3.10.0: wk-bridge lines says first that Gemini stopped with an error, and leaves the hint to queue more out', () => {
+  const w = world();
+  w.task('20261129-100000-merged', { status: 'merged', merged_by: 'auto', taken_at: w.ago(26), merged_at: w.ago(25) });
+  w.helpers([{ at: w.ago(200), type: 'builder' }, { at: w.ago(20), type: 'builder' }, { at: w.ago(19), type: 'builder' }, { at: w.ago(18), type: 'general-purpose' }, { at: w.ago(17), type: 'builder' }, { at: w.ago(16), type: 'scout' }]);
+  const desk = 'Gemini desk: 1 merged to look at. See: wk-bridge desk';
+  const share = "Work handed out in the last 7 days: 1 to Gemini (1 merged), 4 to Claude's own helpers. Gemini's share: 20% (aim: 50 to 70%).";
+  const hint = ' Below the aim: queue self-contained packages for Gemini (/wk-add-task).';
+  assert.deepEqual(w.run(['lines']).stdout.split('\n'), [desk, share + hint, ''], 'no turn log: the lines of 3.10.0');
+  const turns = path.join(w.wk, 'gemini', 'sessions.jsonl'), checkin = path.join(w.wk, 'bridge', 'automation-last');
+  const minAgo = m => new Date(Date.now() - m * 60e3);
+  const hm = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  // the schedule checked in 40 minutes ago; two turns ended in an error since, and another conversation ended normally
+  fs.writeFileSync(checkin, '{}'); fs.utimesSync(checkin, minAgo(40), minAgo(40));
+  const last = minAgo(9);
+  jsonl(turns, [{ at: minAgo(50).toISOString(), reason: 'ERROR' }, { at: minAgo(10).toISOString(), reason: 'ERROR' }, { at: last.toISOString(), reason: 'ERROR' }, { at: minAgo(5).toISOString(), reason: 'NO_TOOL_CALL' }]);
+  const before = w.tree();
+  const two = `Gemini stopped with an error 2 times since its last check-in (latest ${hm(last)}); work queued now may wait.`;
+  let r = w.run(['lines']);
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stderr, '');
+  assert.deepEqual(r.stdout.split('\n'), [desk, `${two} ${share}`, '']);
+  assert.ok(`${two} ${share}`.length <= 240, 'the start hook cuts a line at 240 characters');
+  assert.deepEqual(JSON.parse(w.run(['lines', '--json']).stdout).lines, [desk, `${two} ${share}`]);
+  assert.deepEqual(w.tree(), before, 'lines changed a file');
+  // a check-in after the errors: Gemini works again, and the line is the one of 3.10.0
+  fs.utimesSync(checkin, minAgo(1), minAgo(1));
+  assert.deepEqual(w.run(['lines']).stdout.split('\n'), [desk, share + hint, '']);
+  // errors older than two hours are not the news either
+  fs.utimesSync(checkin, minAgo(400), minAgo(400));
+  jsonl(turns, [{ at: minAgo(300).toISOString(), reason: 'ERROR' }, { at: minAgo(125).toISOString(), reason: 'ERROR' }]);
+  assert.deepEqual(w.run(['lines']).stdout.split('\n'), [desk, share + hint, '']);
+  // never checked in: the last two hours count; without a share figure the sentence comes before the plain count
+  fs.rmSync(checkin);
+  fs.rmSync(path.join(w.wk, 'bridge', 'claude-helpers.jsonl'));
+  jsonl(turns, [{ at: minAgo(300).toISOString(), reason: 'ERROR' }, { at: last.toISOString(), reason: 'ERROR' }]);
+  const one = `Gemini stopped with an error 1 time in the last two hours (latest ${hm(last)}); work queued now may wait.`;
+  assert.deepEqual(w.run(['lines']).stdout.split('\n'), [desk, `${one} Gemini in the last 7 days: 1 task taken, 1 merged.`, '']);
+  // and with nothing else to say it stands alone
+  const w2 = world();
+  jsonl(path.join(w2.wk, 'gemini', 'sessions.jsonl'), [{ at: last.toISOString(), reason: 'ERROR' }]);
+  assert.deepEqual(w2.run(['lines']).stdout.split('\n'), [one, '']);
 });

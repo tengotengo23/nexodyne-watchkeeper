@@ -110,6 +110,22 @@ async function takeQueuedTask(pluginPath, dataDir, { taskId = '', modelUsed = 'g
   return { ok: true, code: 0, meta, taskMarkdown, error: '' };
 }
 
+// P2-298: the text the Copy Gemini prompt button copies, from `wk-dispatch prompt` in this plugin folder. That command only
+// reads (the approvals record, the queue, the folders of an older Desk automation) and starts nothing.
+async function geminiSetupPrompt(pluginPath, dataDir, { nodeBin } = {}) {
+  const script = path.join(pluginPath, 'bin', 'wk-dispatch.mjs');
+  if (!fs.existsSync(script)) return { ok: false, text: '', error: 'wk-dispatch.mjs is missing in the plugin folder' };
+  const r = await execFileAsync(nodeBin || process.execPath, [script, 'prompt'], {
+    cwd: pluginPath,
+    env: buildNodeEnv(dataDir),
+    timeoutMs: 20000,
+    maxBuffer: 512 * 1024,
+  });
+  const text = r.stdout.trim();
+  if (!r.ok || !text) return { ok: false, text: '', error: (r.stderr.trim() || `wk-dispatch prompt exited ${r.code}`).split('\n')[0].slice(0, 200) };
+  return { ok: true, text, error: '' };
+}
+
 async function finishTakenTask(pluginPath, dataDir, { taskId, modelUsed = 'gemini-pro-orchestrator', note = '', nodeBin } = {}) {
   const script = path.join(pluginPath, 'bin', 'wk-task.mjs');
   if (!fs.existsSync(script)) {
@@ -359,6 +375,7 @@ module.exports = {
   collectWorkspaceSnapshot,
   takeQueuedTask,
   finishTakenTask,
+  geminiSetupPrompt,
   buildTakeTaskExecutionPrompt,
   buildClaudeTakeoverPrompt,
   publishSharedHandoff,

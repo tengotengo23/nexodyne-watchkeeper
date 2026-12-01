@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { holdOf, heldTasks, pruneBridge, readCrossings, waitRoute, isOn, geminiChainOn, offered1h, gemConfig } from './wk-bridge.mjs';
+import { holdOf, heldTasks, pruneBridge, readCrossings, waitRoute, isOn, geminiChainOn, offered1h, gemConfig, turnErrors } from './wk-bridge.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'wk-watch.mjs');
@@ -86,11 +86,13 @@ export function bridgeState({ now = new Date(), queued = 0, forClaude = 0 } = {}
   const day = now.getTime() - 24 * 3600 * 1000;
   const done24 = readCrossings(MAX_READ).filter(c => c.event === 'done' && Date.parse(c.at) >= day).length;
   const autoMark = mtime(path.join(wkHome(), 'bridge', 'automation-last'));
+  const queueMark = mtime(path.join(wkHome(), 'bridge', 'dispatch-last'));
   return {
     on: isOn(),
     counts: { queued_for_gemini: queued, waiting_for_claude: forClaude, in_flight: inFlight.length, done_24h: done24, stalled: stalled.length },
     stalled_ids: stalled,
     routes: { claude_wait: waitRoute('claude'), hooks: isOn() ? 'on' : 'off', last_automation_run: autoMark ? new Date(autoMark).toISOString() : null,
+      last_queue_check: queueMark ? new Date(queueMark).toISOString() : null,
       gemini_chain: { on: geminiChainOn(), offered_1h: offered1h(now.getTime()) } },
     last_crossings: readCrossings(10),
   };
@@ -246,6 +248,13 @@ export function fmtClock(at, now) {
 }
 const CHECKIN_FRESH_MS = 2 * 3600 * 1000;
 const checkinFile = () => path.join(wkHome(), 'bridge', 'automation-last');
+// P2-298: the queue check (bin/wk-dispatch.mjs, run by the owner's Antigravity automation "Watchkeeper queue check") writes
+// its own check-in. It is an Antigravity schedule too, so both files are the schedule's check-ins and the newer one answers.
+// While the queue check ran in the last 24 hours, only its runs are the schedule's starts (the takes of the Gemini chats it
+// starts are not).
+const dispatchFile = () => path.join(wkHome(), 'bridge', 'dispatch-last');
+export const DISPATCH_SEEN_MS = 24 * 3600e3;
+const lastCheckinAt = () => Math.max(mtime(checkinFile()), mtime(dispatchFile()));
 
 // ---------------------------------------------------------------- the stuck alert (P2-295)
 // Pure: no file reads, the clock comes in. Stuck means all three hold: a task has waited longer than afterMin, the
@@ -280,10 +289,19 @@ export function decideStuck({ now, afterMin = 45, repeatH = 24, quiet = [22, 8],
   const alert = !hush;
   return { ...base, stuck: { since: new Date(t).toISOString(), alerted_at: alert ? new Date(t).toISOString() : null, alerts: alert ? 1 : 0, waiting: count, checkin_at }, alert, closed };
 }
-export function stuckWords({ waitMs, count, checkinAt, now }) {
+// errors (after 3.10.0): { errors, lastAt } from turnErrors, or null. When Gemini stopped with an error since the last
+// check-in, the schedule fires but Gemini cannot work (its usage limit, a lost connection): the alert says so, and the step
+// to switch the schedule on stays for the case that it is off. These words are shorter than the plain ones, so that the
+// whole text fits the notice (notify cuts at 300 characters). P2-298: the schedule is the automation "Watchkeeper queue
+// check" (no more /schedule timers in a chat); the plain words say how to switch it on or set it up.
+export function stuckWords({ waitMs, count, checkinAt, now, errors = null }) {
   const title = `Gemini has not picked up work for ${fmtWait(waitMs)}`;
   const seen = checkinAt ? `last checked in at ${fmtClock(checkinAt, now)}` : 'has never checked in';
-  const text = `${count} task${count === 1 ? ' waits' : 's wait'}. The Antigravity schedule ${seen}. Open Antigravity. If the schedule is gone, start it again there: /schedule /wk-take-task. Watchkeeper cannot start it for you.`;
+  const head = `${count} task${count === 1 ? ' waits' : 's wait'}. The Antigravity schedule ${seen}.`;
+  const n = errors && Number.isInteger(errors.errors) && errors.errors > 0 && errors.lastAt > 0 ? errors.errors : 0;
+  const text = n
+    ? `${head} ${checkinAt ? 'Since then' : 'In the last two hours'} Gemini stopped with an error ${n} time${n === 1 ? '' : 's'} (latest ${fmtClock(errors.lastAt, now)}): possibly its usage limit, which resets by itself. Open Antigravity; if "Watchkeeper queue check" is off under Automations, switch it on.`
+    : `${head} Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.`;
   return { title, text };
 }
 // A time stored as milliseconds (core/watchdog.py writes last_recovered_at so) or as ISO text; anything else is 0.
@@ -355,7 +373,7 @@ export async function closeCards(test, reasonOf, now = new Date()) {
 async function stuckStep({ now, cfg, prev, alive, expectSince = 0, gapMs = 0 }) {
   const t = now.getTime();
   const waiting = waitingTasks(undefined, t);
-  const checkinAt = mtime(checkinFile());
+  const checkinAt = lastCheckinAt();
   const d = decideStuck({ now: t, afterMin: cfg.stuck_after_min, repeatH: cfg.stuck_repeat_h, quiet: cfg.quiet_hours, waiting, checkinAt, alive, prev, expectSince, gapMs });
   const out = { stuck: d.stuck, alert: d.alert, notification: null, card: null, closed: [] };
   if (d.closed) {
@@ -363,7 +381,7 @@ async function stuckStep({ now, cfg, prev, alive, expectSince = 0, gapMs = 0 }) 
     out.closed = await closeCards(k => k.startsWith(`stuck:${d.closed.since}#`), () => why, now);
   }
   if (d.alert) {
-    const w = stuckWords({ waitMs: d.waitMs, count: d.count, checkinAt, now: t });
+    const w = stuckWords({ waitMs: d.waitMs, count: d.count, checkinAt, now: t, errors: turnErrors({ now: t, checkinAt }) });
     out.notification = await notify(w.text, w.title);
     // A repeat alert replaces the incident's earlier card, so one card shows the current wait.
     const n = Number(d.stuck.alerts) || 1;
@@ -422,8 +440,14 @@ export function decideNoHandout({ now, afterMin = 45, repeatH = 24, quiet = [22,
   const alert = !hush;
   return { ...base, no_handout: { since: new Date(t).toISOString(), alerted_at: alert ? new Date(t).toISOString() : null, alerts: alert ? 1 : 0, waiting: count, checkin_at, outcome }, alert, closed: null, closeWhy: null };
 }
-export function noHandoutWords({ waitMs, count, checkinAt, outcome, reason, now }) {
+export function noHandoutWords({ waitMs, count, checkinAt, outcome, reason, now, command = null }) {
   const title = "Gemini's schedule runs but takes no work";
+  // P2-298: the queue check's own sentence (readDispatch) says what it did; it fits the notice with the longest values.
+  if (command === 'dispatch') {
+    let said = oneLine(reason).slice(0, 170) || (outcome === 'error' ? 'The queue check could not start a Gemini chat.' : 'The queue check started a Gemini chat, but Gemini has taken nothing.');
+    if (!/[.!?]$/.test(said)) said += '.';
+    return { title, text: `${count} task${count === 1 ? ' waits' : 's wait'}, the longest for ${fmtWait(waitMs)}. ${said} See the tasks: node bin/wk-task.mjs list` };
+  }
   let why = oneLine(reason).slice(0, 200);
   if (why) { if (!/[.!?]$/.test(why)) why += '.'; }
   else why = outcome === 'error' ? 'taking a task failed.'
@@ -441,6 +465,33 @@ export function readCheckin(file = checkinFile()) {
   const str = v => (typeof v === 'string' ? v : null);
   return { at, outcome: str(o.outcome), reason: str(o.reason), command: str(o.command), run: str(o.run) };
 }
+// P2-298: the queue check's check-in (bridge/dispatch-last) in readCheckin's shape, command 'dispatch'. idle, busy and stopped
+// stay as they are. started and wait (it started a Gemini chat and the work still waits) read as 'seen', so the alert
+// "runs but takes no work" follows its usual rule; error stays 'error', and so does a wait after a start that failed (the
+// record's error; review M1). A run that failed with no item failed as a whole (M4). The reason is a whole sentence.
+export function readDispatch(file = dispatchFile(), now = Date.now()) {
+  const at = mtime(file);
+  const d = at ? readJson(file, null) : null;
+  const o = d && typeof d === 'object' && !Array.isArray(d) ? d : {};
+  const none = { at, outcome: null, reason: null, command: 'dispatch', run: null };
+  if (!at) return none;
+  if (['idle', 'busy', 'stopped'].includes(o.outcome)) return { ...none, outcome: o.outcome, reason: typeof o.reason === 'string' ? o.reason : null };
+  const failedWait = o.outcome === 'wait' && typeof o.error === 'string' && o.error.trim() !== '';
+  if (o.outcome === 'error' || failedWait) {
+    const why = oneLine(failedWait ? o.error : o.reason).slice(0, 110).replace(/[.!?\s]+$/, '');
+    const head = o.outcome === 'error' && !(o.item && typeof o.item === 'object') ? 'The queue check failed' : 'The queue check could not start a Gemini chat';
+    return { ...none, outcome: 'error', reason: `${head}${why ? `: ${why}` : ''}.` };
+  }
+  if (o.outcome === 'started' || o.outcome === 'wait') {
+    const recs = o.items && typeof o.items === 'object' && !Array.isArray(o.items) ? Object.values(o.items) : [];
+    const last = Math.max(o.outcome === 'started' ? (Date.parse(o.time || '') || at) : 0, ...recs.map(r => (r && Date.parse(r.last_at || '')) || 0));
+    const when = last > 0 ? ` at ${fmtClock(last, now)}` : '';
+    return { ...none, outcome: 'seen', reason: `The queue check started a Gemini chat${when}, but Gemini has taken nothing: it may be waiting for your answer in Antigravity, or it stopped with an error.` };
+  }
+  return none;
+}
+// The newer of the two check-ins (readCheckin, readDispatch); the inbox's on a tie.
+export const newerCheckin = (a, b) => (b && b.at > ((a && a.at) || 0) ? b : a);
 
 // ---------------------------------------------------------------- the schedule's rhythm (P2-295 follow-up 2)
 // The checker remembers the schedule's starts it saw: rhythm = { starts: [ms, oldest first, 16 at most], hours: { "<0-23>":
@@ -464,7 +515,7 @@ export function noteStart(rhythm, ck, now) {
   const c = ck && typeof ck === 'object' ? ck : {};
   const at = finiteMs(c.at) ? c.at : 0;
   const run = typeof c.run === 'string' && c.run ? c.run : null;
-  const isStart = at > 0 && (c.command === 'inbox' || (c.command === 'take' && (!run || run !== r.run)));
+  const isStart = at > 0 && (c.command === 'inbox' || c.command === 'dispatch' || (c.command === 'take' && (!run || run !== r.run)));
   const last = r.starts.length ? r.starts[r.starts.length - 1] : 0;
   if (isStart && at <= t && at - last >= START_APART_MS) {
     r.starts = [...r.starts, at].slice(-RHYTHM_KEEP);
@@ -576,7 +627,7 @@ export function awakeSinceOf(prev, now) {
 }
 async function noHandoutStep({ now, cfg, prev, alive, stuckAlerted = false, seenSince = 0, awakeSince = 0, expectSince = 0, gapMs = 0 }) {
   const t = now.getTime();
-  const ck = readCheckin();
+  const ck = newerCheckin(readCheckin(), readDispatch(undefined, t));
   const d = decideNoHandout({ now: t, afterMin: cfg.stuck_after_min, repeatH: cfg.stuck_repeat_h, quiet: cfg.quiet_hours, waiting: waitingTasks(undefined, t),
     checkinAt: ck.at, outcome: ck.outcome, alive, prev, seenSince, awakeSince, expectSince, gapMs });
   // The two alerts never go out in the same pass: the stuck alert wins, and this one waits for the next pass.
@@ -587,7 +638,7 @@ async function noHandoutStep({ now, cfg, prev, alive, stuckAlerted = false, seen
   const out = { no_handout: d.no_handout, alert: d.alert, notification: null, card: null, closed: [], seen_since: d.seen_since };
   if (d.closed) out.closed = await closeCards(k => k.startsWith(`nohandout:${d.closed.since}#`), () => d.closeWhy, now);
   if (d.alert) {
-    const w = noHandoutWords({ waitMs: d.waitMs, count: d.count, checkinAt: ck.at, outcome: ck.outcome, reason: ck.reason, now: t });
+    const w = noHandoutWords({ waitMs: d.waitMs, count: d.count, checkinAt: ck.at, outcome: ck.outcome, reason: ck.reason, now: t, command: ck.command });
     out.notification = await notify(w.text, w.title);
     const n = Number(d.no_handout.alerts) || 1;
     if (n > 1) await closeCards(k => k.startsWith(`nohandout:${d.no_handout.since}#`) && k !== `nohandout:${d.no_handout.since}#${n}`, () => 'replaced by a newer alert', now);
@@ -795,6 +846,84 @@ export function mergeStep(m) {
   return `To merge it now: wk-task merge ${m.id}. To drop it: wk-task discard ${m.id}.`;
 }
 
+// ---------------------------------------------------------------- Antigravity approvals (P2-298)
+// Pure, like decideStuck: one incident while Watchkeeper's approvals are missing from Antigravity's allow list (missing: how
+// many). It alerts at once, again every repeatH hours while they stay missing, never in the quiet hours, and closes once
+// they are back. Watchkeeper never adds them by itself: the words name the one command that does.
+export function decideApprovals({ now, missing = 0, repeatH = 24, quiet = [22, 8], prev = null }) {
+  const t = new Date(now).getTime();
+  const open = prev && typeof prev === 'object' && Date.parse(prev.since) ? prev : null;
+  const n = Number.isInteger(missing) && missing > 0 ? missing : 0;
+  if (!n) return { approvals: null, alert: false, closed: open };
+  const hush = inQuiet(t, quiet), at = new Date(t).toISOString();
+  if (open) {
+    const last = Date.parse(open.alerted_at || '') || 0;
+    const alert = !hush && (!last || (repeatH > 0 && t - last >= repeatH * 3600e3));
+    return { approvals: { ...open, missing: n, ...(alert ? { alerted_at: at, alerts: (Number(open.alerts) || 0) + 1 } : {}) }, alert, closed: null };
+  }
+  const alert = !hush;
+  return { approvals: { since: at, alerted_at: alert ? at : null, alerts: alert ? 1 : 0, missing: n }, alert, closed: null };
+}
+// A grant in a few words: "wk-task take", "reading ~/.wk/tasks".
+export function shortGrant(g) {
+  const s = String(g), c = /^command\((.*)\)$/.exec(s);
+  if (c) {
+    const w = c[1].split(' ').filter(Boolean).map(x => x.replace(/^'|'$/g, ''));
+    const i = w.findIndex(x => /\.m?js$/.test(x));
+    return i >= 0 ? [path.basename(w[i]).replace(/\.m?js$/, ''), ...w.slice(i + 1)].join(' ') : tilde(c[1]);
+  }
+  const f = /^(read|write)_file\((.*)\)$/.exec(s);
+  return f ? `${f[1] === 'read' ? 'reading' : 'writing'} ${tilde(f[2])}` : s;
+}
+// The notice cuts its text at 300 characters (notify): fewer examples, or none, so the command at the end is never cut
+// off. The card also says how to stop the alert for approvals removed on purpose (wk setup --keep is remembered).
+export function approvalsWords({ missing, root, examples = [] }) {
+  const title = `Antigravity is missing ${missing} of Watchkeeper's approvals`;
+  const fix = `To add ${missing === 1 ? 'it' : 'them'} back, run: node ${root}/bin/wk.mjs setup`;
+  let text = '';
+  for (let k = Math.min(examples.length, 2); k >= 0; k--) {
+    const ex = k ? ` (${examples.slice(0, k).join(', ')}${missing > k ? ', and more' : ''})` : '';
+    text = `Gemini may stop and ask you before ${missing === 1 ? 'this step' : 'these steps'}${ex}, and its work then waits. ${fix}`;
+    if (text.length <= 300) break;
+  }
+  return { title, text, more: 'Removed them on purpose? Run the same command with --keep at the end, and this alert stops.' };
+}
+// The approvals Watchkeeper wants and Antigravity's allow list lacks, read only. Only once Watchkeeper recorded approvals
+// (wk setup in the full mode wrote ~/.wk/antigravity-grants.json with some), compared for the root and node they were
+// written for; the ones the owner put on Antigravity's deny or ask lists never count. A missing or broken record, the keep
+// mode, no Antigravity settings file (Antigravity removed or not set up), a settings file wk setup would refuse (not JSON,
+// a list of the wrong type), or paths no approval can name give none.
+export async function approvalsMissing() {
+  const lib = await import('./antigravity-lib.mjs');
+  const rec = readJson(lib.grantsRecordFile(), null);
+  const ok = p => typeof p === 'string' && path.isAbsolute(p);
+  if (!rec || !Array.isArray(rec.added) || !rec.added.length || !ok(rec.root) || !ok(rec.node)) return { missing: [], root: null };
+  const none = { missing: [], root: rec.root };
+  const choice = readJson(lib.autonomyFile(), null);
+  if (choice && choice.mode === 'keep') return none;
+  const file = lib.agyConfigFile(home());
+  const conf = readJson(file, null);
+  if (!conf || typeof conf !== 'object' || Array.isArray(conf)) return none;
+  const s = lib.grantStatus({ file, root: rec.root, node: rec.node });
+  if (s.reason || s.wrong_type) return none;
+  return { missing: s.missing.filter(g => !s.held_back.includes(g)), root: rec.root };
+}
+async function approvalsStep({ now, cfg, prev }) {
+  const t = now.getTime();
+  const { missing, root } = await approvalsMissing();
+  const d = decideApprovals({ now: t, missing: missing.length, repeatH: cfg.stuck_repeat_h, quiet: cfg.quiet_hours, prev });
+  const out = { approvals: d.approvals, alert: d.alert, notification: null, card: null, closed: [] };
+  if (d.closed) out.closed = await closeCards(k => k.startsWith(`approvals:${d.closed.since}#`), () => 'resolved: the approvals are back', now);
+  if (d.alert) {
+    const w = approvalsWords({ missing: missing.length, root: tilde(root), examples: missing.slice(0, 2).map(shortGrant) });
+    out.notification = await notify(w.text, w.title);
+    const n = Number(d.approvals.alerts) || 1;
+    if (n > 1) await closeCards(k => k.startsWith(`approvals:${d.approvals.since}#`) && k !== `approvals:${d.approvals.since}#${n}`, () => 'replaced by a newer alert', now);
+    out.card = await cardOnce(`approvals:${d.approvals.since}#${n}`, { title: w.title, detail: `${w.text} ${w.more}` }, now);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- check
 // The watcher's settings: an injected config, else the file WK_WATCH_CONFIG names (tests), else config/gemini.json.
 function loadCfg(config) {
@@ -820,7 +949,9 @@ export async function check({ now = new Date(), config } = {}) {
   if (fs.existsSync(path.join(wkHome(), 'KILL'))) return { killed: true, took_ms: Number(process.hrtime.bigint() - t0) / 1e6 };
   const prev = readJson(watchFile(), {}) || {};
   // Follow-up 2: the check-in is read once per pass; the schedule's rhythm and the checker's running time come from it.
-  const ckr = readCheckin();
+  // P2-298: while the queue check ran in the last 24 hours, its runs are the schedule's starts.
+  const ckq = readDispatch(undefined, now.getTime());
+  const ckr = ckq.at && now.getTime() - ckq.at < DISPATCH_SEEN_MS ? ckq : readCheckin();
   const awakeSince = awakeSinceOf(prev, now);
   const rhythm = noteStart(prev.rhythm, ckr, now.getTime());
   const rh = rhythmOf(rhythm, now.getTime(), schedulePrior(config));
@@ -856,6 +987,7 @@ export async function check({ now = new Date(), config } = {}) {
     last_automerge: prev.last_automerge || null,
     stuck: prev.stuck || null,
     no_handout: prev.no_handout || null,
+    approvals: prev.approvals || null,
     take_holds_told: prev.take_holds_told && typeof prev.take_holds_told === 'object' ? prev.take_holds_told : {},
     merge_waits: prev.merge_waits || { count: 0, ids: [], since: {}, told: {}, seen: {} },
     merge_timeouts: prev.merge_timeouts && typeof prev.merge_timeouts === 'object' ? prev.merge_timeouts : { streak: 0, alerted: false, since: null },
@@ -870,7 +1002,7 @@ export async function check({ now = new Date(), config } = {}) {
   // P2-295 part C: "auto" stays quiet about new Gemini work while the Antigravity schedule checked in within 2 hours
   // (it will take the work by itself); "on" always tells, "off" never. Claude's handoffs are told as before.
   // Follow-up 2: the 2 hours count from the later of that check-in and the time a check-in was first due (expectSince).
-  const ck = mtime(checkinFile());
+  const ck = lastCheckinAt();
   const tellGemini = cfg.notify_new_tasks === 'on' || (cfg.notify_new_tasks === 'auto' && !(ck && now.getTime() - Math.max(ck, expSince) < CHECKIN_FRESH_MS));
   const tell = fresh.filter(i => i.kind !== 'gemini' || tellGemini);
   const shown = tell.slice(0, NOTIFY_MAX);
@@ -887,7 +1019,7 @@ export async function check({ now = new Date(), config } = {}) {
     writeWatch({ ...state, last_recover_at: now.toISOString(), last_recover: recovery, last_automerge_at: lastMerge, last_automerge: merging });
   }
   // P2-295 parts B and H, after recover and automerge (they may requeue or merge tasks). A failure here never fails the check.
-  const alerts = { stuck: null, no_handout: null, take_holds: null, merge: null, merge_timeout: null };
+  const alerts = { stuck: null, no_handout: null, take_holds: null, merge: null, merge_timeout: null, approvals: null };
   let mergeTimeouts = state.merge_timeouts;
   try {
     const r = await mergeTimeoutStep({ now, cfg, prev: state.merge_timeouts, ran: due, code: merging?.code });
@@ -922,11 +1054,17 @@ export async function check({ now = new Date(), config } = {}) {
     mergeWaits = r.merge_waits; alerts.merge = { cards: r.cards, closed: r.closed, notification: r.notification, told: r.told };
     if (r.notification) sent.push(r.notification);
   } catch (e) { alerts.merge = { error: oneLine(e?.message || e).slice(0, 200) }; }
+  let approvals = state.approvals;
+  try {
+    const r = await approvalsStep({ now, cfg, prev: prev.approvals || null });
+    approvals = r.approvals; alerts.approvals = { alert: r.alert, card: r.card, closed: r.closed, notification: r.notification };
+    if (r.notification) sent.push(r.notification);
+  } catch (e) { alerts.approvals = { error: oneLine(e?.message || e).slice(0, 200) }; }
   const fin = readJson(watchFile(), null);
   // ended_at runs on the pass's own clock (now plus the time the pass took), so an injected clock stays consistent.
   const endedAt = new Date(now.getTime() + Math.max(0, Math.round(Number(process.hrtime.bigint() - t0) / 1e6))).toISOString();
-  writeWatch({ ...(fin && typeof fin === 'object' ? fin : state), stuck, no_handout: noHandout, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt });
-  return { killed: false, ...state, stuck, no_handout: noHandout, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt, alerts, last_recover_at: lastRecover ? new Date(lastRecover).toISOString() : null, last_recover: recovery,
+  writeWatch({ ...(fin && typeof fin === 'object' ? fin : state), stuck, no_handout: noHandout, approvals, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt });
+  return { killed: false, ...state, stuck, no_handout: noHandout, approvals, take_holds_told: takeHoldsTold, merge_waits: mergeWaits, merge_timeouts: mergeTimeouts, seen_since: seenSince, ended_at: endedAt, alerts, last_recover_at: lastRecover ? new Date(lastRecover).toISOString() : null, last_recover: recovery,
     last_automerge_at: lastMerge, last_automerge: merging,
     new_items: fresh.map(i => ({ kind: i.kind, id: i.id, title: i.title })), notifications: sent, recovered_now: due, pruned, took_ms: Math.round(took * 10) / 10 };
 }

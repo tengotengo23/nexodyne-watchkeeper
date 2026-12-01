@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gates, killOn, root } from './lib.mjs';
 import { installAntigravity, antigravityStatus, findPython, passWords, autonomyWords } from './antigravity-lib.mjs';
+import { howtoText } from './howto-lib.mjs';
 import { installSkillSync, readSyncStatus, runGrouped } from './wk-skill-sync.mjs';
 // Every child runs in its own process group (runGrouped), so a timeout ends the whole tree, not only the first process.
 const runChild = (bin, args, { env, timeout }) => runGrouped(bin, args, { env, timeoutMs: timeout, cwd: process.cwd() });
@@ -417,7 +418,12 @@ if (isMain) {
       const r = installGraphify({ dryRun: o.dryRun, skipCli: o.skipCli, pass: o.pass, autonomy: o.autonomy });
       if (o.json) console.log(JSON.stringify(r));
       else if (!r.ok) console.error(graphifyWords(r));
-      else console.log(graphifyWords(r));
+      else {
+        console.log(graphifyWords(r));
+        // P2-298: the short how-to after a real install
+        const h = o.dryRun ? '' : howtoText();
+        if (h) console.log(`\n${h}`);
+      }
       process.exitCode = r.code;
     } else if (o.cmd === 'status') {
       const s = graphifyStatus();

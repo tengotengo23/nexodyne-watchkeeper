@@ -263,6 +263,37 @@ test('host: answer through the answer script, Later, money needs a second press,
     assert.equal(clip.length, 1);
   } finally { provider.stop(); Object.assign(cfg, saved); delete fakeVscode.env; delete fakeVscode.workspace.workspaceFolders; }
 });
+// P2-298: Copy Gemini prompt copies what `wk-dispatch prompt` prints, and only that. It runs plugin code, so an untrusted
+// workspace refuses it; a failing or missing script copies nothing.
+test('host: Copy Gemini prompt copies the queue check setup text', async () => {
+  const provider = registered['watchkeeper.panel'];
+  const saved = { ...cfg }, w = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-298-')), clip = [];
+  const plugin = path.join(w, 'plugin'), data = path.join(w, 'wk'), script = path.join(plugin, 'bin', 'wk-dispatch.mjs');
+  fs.mkdirSync(path.join(plugin, 'bin'), { recursive: true }); fs.mkdirSync(data, { recursive: true });
+  fs.writeFileSync(path.join(plugin, 'bin', 'wk-ledger.mjs'), 'process.exit(3);');
+  fs.writeFileSync(script, "console.log('Please set up ' + process.argv.slice(2).join(' ') + ' in ' + process.env.WK_HOME);");
+  fakeVscode.env = { clipboard: { writeText: async t => { clip.push(t); } } };
+  try {
+    Object.assign(cfg, { pluginPath: plugin, dataDir: data });
+    const view = fakeView();
+    provider.resolveWebviewView(view);
+    await until(() => view.posted.some(m => m.type === 'data'));
+    const last = () => view.posted.filter(m => m.type === 'result').at(-1);
+    await view.send({ cmd: 'copyGeminiPrompt' });
+    assert.deepEqual(clip, [`Please set up prompt in ${data}`]);
+    assert.deepEqual([last().ok, last().where, last().text], [true, 'copy', 'Copied. In Antigravity, paste it into a new Gemini chat and send it. Then switch on "Watchkeeper queue check" under Automations.']);
+    fs.writeFileSync(script, "console.error('the record is broken'); process.exit(2);");
+    await view.send({ cmd: 'copyGeminiPrompt' });
+    assert.deepEqual([last().ok, last().where, last().text, clip.length], [false, 'copy', 'Could not make the Gemini prompt: the record is broken.', 1]);
+    fs.rmSync(script);
+    await view.send({ cmd: 'copyGeminiPrompt' });
+    assert.deepEqual([last().ok, last().text, clip.length], [false, 'Could not make the Gemini prompt: wk-dispatch.mjs is missing in the plugin folder.', 1]);
+    fakeVscode.workspace.isTrusted = false;
+    fs.writeFileSync(script, "console.log('x');");
+    await view.send({ cmd: 'copyGeminiPrompt' });
+    assert.deepEqual([last().ok, last().where, clip.length], [false, 'copy', 1]);
+  } finally { fakeVscode.workspace.isTrusted = true; provider.stop(); Object.assign(cfg, saved); delete fakeVscode.env; }
+});
 function D2() { return require('../src/data'); }
 
 // A fixture for the two tests below: a plugin whose scripts log their calls, and a workspace that ships its own orchestration/nx.
@@ -274,7 +305,7 @@ function hostileFixture(prefix) {
   const ran = path.join(w, 'ran.jsonl');
   const logger = `#!/usr/bin/env node\nrequire('fs').appendFileSync(${JSON.stringify(ran)}, JSON.stringify(process.argv.slice(1)) + '\\n');\n`;
   fs.writeFileSync(path.join(orch, 'nx'), logger, { mode: 0o755 });
-  for (const f of ['wk-suggest.mjs', 'wk-task.mjs', 'wk-job.mjs', 'wk-remote.mjs', 'wk-ask-claude.mjs', 'wk-skill-sync.mjs']) fs.writeFileSync(path.join(plugin, 'bin', f), logger.replace('#!/usr/bin/env node\n', ''));
+  for (const f of ['wk-suggest.mjs', 'wk-task.mjs', 'wk-job.mjs', 'wk-remote.mjs', 'wk-ask-claude.mjs', 'wk-skill-sync.mjs', 'wk-dispatch.mjs']) fs.writeFileSync(path.join(plugin, 'bin', f), logger.replace('#!/usr/bin/env node\n', ''));
   fs.writeFileSync(path.join(plugin, 'bin', 'wk-ledger.mjs'), 'process.exit(3);');
   fs.writeFileSync(path.join(plugin, 'config', 'gates.json'), JSON.stringify({ kill_switch: { file: path.join(data, 'KILL') } }));
   fs.writeFileSync(path.join(data, 'suggestions.jsonl'), JSON.stringify({ id: 'S-20261114-100000-abcd', at: new Date().toISOString(), from: 'claude', title: 'Go?', action: { type: 'none' } }) + '\n');
@@ -282,7 +313,7 @@ function hostileFixture(prefix) {
   return { w, ws, orch, plugin, data, runs };
 }
 const RUN_MESSAGES = [{ cmd: 'answerQuestion', n: '3', useRecommended: true }, { cmd: 'answerQuestion', n: '3', text: 'yes' }, { cmd: 'decideSuggestion', id: 'S-20261114-100000-abcd', choice: 'ok' },
-  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'undoTask', id: '20261130-120001-aaaa', confirmed: true }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
+  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'copyGeminiPrompt' }, { cmd: 'undoTask', id: '20261130-120001-aaaa', confirmed: true }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
   { cmd: 'jobReply', job: 'J-20261114-1000-abcd', prompt: 'hi' }, { cmd: 'jobStop', job: 'J-20261114-1000-abcd' }, { cmd: 'trustKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'rejectKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'remoteOn' }, { cmd: 'remoteOff' },
   { cmd: 'repromptRewrite', draft: 'fix bug', target: 'antigravity', mode: 'balanced', skills: '' }, { cmd: 'repromptSend', text: 'fix bug', target: 'antigravity' }, { cmd: 'orchestrateRun', prompt: 'check logs', prefer: 'auto' }, { cmd: 'skillsSync' },
   { cmd: 'chatDraft', prompt: 'fix bug', confirmBeforeGo: true }, { cmd: 'chatConfirm', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' }, { cmd: 'chatSendToIde', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' },
@@ -461,4 +492,40 @@ test('P2-277 Bridge: Open in Claude opens a terminal that takes the handoff (--h
   await view.send({ cmd: 'bridgeOpenAntigravity', taskId: '../../x' });
   assert.equal(terms.length, 1, 'a bad task id runs nothing');
   fs.rmSync(path.join(cfg.dataDir, 'watch.json'));
+});
+
+// P2-298: Got it on the how-to card hides it for that edition and keeps that after a restart (VS Code's globalState); a new
+// edition of config/howto.json shows it again. Only a checked edition goes through.
+test('host: Got it on the how-to card is kept per edition', async () => {
+  const gMap = new Map(), posted = [], saved = { ...cfg };
+  const w = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-298h-')), plugin = path.join(w, 'plugin'), data = path.join(w, 'wk');
+  for (const d of [path.join(plugin, 'bin'), path.join(plugin, 'config'), data]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(plugin, 'bin', 'wk-ledger.mjs'), 'process.exit(3);');
+  const writeHowto = edition => fs.writeFileSync(path.join(plugin, 'config', 'howto.json'), JSON.stringify({ edition, title: 'How to use Watchkeeper', steps: ['One.', 'Two.'] }));
+  const ctx = { extensionUri: { fsPath: path.join(__dirname, '..') }, subscriptions: [],
+    globalState: { get: (k, d) => (gMap.has(k) ? gMap.get(k) : d), update: async (k, v) => { gMap.set(k, v); } } };
+  const panels = [];
+  const open = () => { const p = new ext.Panel(ctx); p.view = { visible: true, webview: { postMessage: m => { posted.push(m); return Promise.resolve(true); } } }; panels.push(p); return p; };
+  const card = () => { const d = posted.filter(m => m.type === 'data').at(-1); return d && d.sections.howto; };
+  try {
+    Object.assign(cfg, { pluginPath: plugin, dataDir: data });
+    writeHowto(1);
+    let p = open();
+    await p.refresh();
+    assert.match(card(), /data-cmd="howtoSeen" data-edition="1">Got it</);
+    await p.onMessage({ cmd: 'howtoSeen', edition: '1' });
+    assert.equal(card(), '');
+    assert.equal(gMap.get('watchkeeper.howtoSeen'), 1);
+    p = open();
+    await p.refresh();
+    assert.equal(card(), '', 'still hidden after a restart');
+    writeHowto(2);
+    await p.refresh();
+    assert.match(card(), /data-edition="2">Got it</, 'a new edition shows again');
+    await p.onMessage({ cmd: 'howtoSeen', edition: '2; rm -rf' });
+    assert.equal(gMap.get('watchkeeper.howtoSeen'), 1, 'a bad edition changes nothing');
+    await p.onMessage({ cmd: 'howtoSeen', edition: '2' });
+    assert.equal(gMap.get('watchkeeper.howtoSeen'), 2);
+    assert.equal(card(), '');
+  } finally { for (const p of panels) if (p.stop) p.stop(); Object.assign(cfg, saved); }
 });

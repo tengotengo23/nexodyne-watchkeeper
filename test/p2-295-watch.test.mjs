@@ -196,7 +196,8 @@ test('part B: a stuck pass makes one card, the next pass none, and a check-in cl
   assert.equal(c.length, 1);
   assert.equal(c[0].from, 'watchkeeper');
   assert.equal(c[0].title, 'Gemini has not picked up work for 2 h');
-  assert.match(c[0].detail, /^1 task waits\. The Antigravity schedule has never checked in\. Open Antigravity\. If the schedule is gone, start it again there: \/schedule \/wk-take-task\. Watchkeeper cannot start it for you\.$/);
+  // P2-298: the schedule is the automation "Watchkeeper queue check"; the step says how to switch it on or set it up.
+  assert.equal(c[0].detail, '1 task waits. The Antigravity schedule has never checked in. Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.');
   assert.equal(s.watch().stuck.since, NOW.toISOString());
 
   const r2 = await inproc(s, () => W.check({ now: at(10 * MIN), config: CFG }));
@@ -359,4 +360,71 @@ test('part H: the reason sentence for other branch names both branches', async (
   assert.match(await W.reasonSentence({ merge_wait: { reason: 'other branch' }, base_branch: 'main', repo: '/nonexistent-p2-295' }),
     /^Your repository is on another branch than the one Gemini started this task on \(main\)\.$/);
   assert.equal(W.mergeKey({ id: 'x', attempt: 2 }), 'mergewait:x:a2');
+});
+
+// ---------------------------------------------------------------- after 3.10.0: Gemini turns that ended in an error
+// P2-298 changed both tails on purpose: no more /schedule timers in a chat; the automation "Watchkeeper queue check" is the schedule.
+const PLAIN_TAIL = 'Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.';
+const ERROR_TAIL = 'possibly its usage limit, which resets by itself. Open Antigravity; if "Watchkeeper queue check" is off under Automations, switch it on.';
+test('after 3.10.0: the stuck alert words say that Gemini stopped with an error; without errors the plain words stay', () => {
+  const base = { waitMs: 2 * HOUR, count: 1, checkinAt: at(-90 * MIN).getTime(), now: NOW.getTime() };
+  const plain = W.stuckWords(base);
+  assert.equal(plain.title, 'Gemini has not picked up work for 2 h');
+  assert.equal(plain.text, `1 task waits. The Antigravity schedule last checked in at 10:30. ${PLAIN_TAIL}`);
+  for (const errors of [null, undefined, {}, { errors: 0, lastAt: 5 }, { errors: 2, lastAt: 0 }, { errors: 1.5, lastAt: 5 }, { errors: '2', lastAt: 5 }]) {
+    assert.deepEqual(W.stuckWords({ ...base, errors }), plain, JSON.stringify(errors));
+  }
+  const two = W.stuckWords({ ...base, errors: { errors: 2, lastAt: at(-16 * MIN).getTime() } });
+  assert.equal(two.title, plain.title);
+  assert.equal(two.text, `1 task waits. The Antigravity schedule last checked in at 10:30. Since then Gemini stopped with an error 2 times (latest 11:44): ${ERROR_TAIL}`);
+  const one = W.stuckWords({ ...base, count: 3, checkinAt: 0, errors: { errors: 1, lastAt: at(-16 * MIN).getTime() } });
+  assert.equal(one.text, `3 tasks wait. The Antigravity schedule has never checked in. In the last two hours Gemini stopped with an error 1 time (latest 11:44): ${ERROR_TAIL}`);
+  // The Mac notice cuts its text at 300 characters (notify). The longest forms (three-digit counts, both times on another
+  // day) still fit, so the step at the end is never cut off; the plain words fit as well.
+  const late = { waitMs: 30 * HOUR, count: 123, now: new Date(2026, 10, 30, 0, 10).getTime(), errors: { errors: 456, lastAt: new Date(2026, 10, 29, 23, 59).getTime() } };
+  const longA = W.stuckWords({ ...late, checkinAt: new Date(2026, 10, 29, 23, 20).getTime() });
+  assert.equal(longA.text, `123 tasks wait. The Antigravity schedule last checked in at 23:20 on 29 Nov. Since then Gemini stopped with an error 456 times (latest 23:59 on 29 Nov): ${ERROR_TAIL}`);
+  const longB = W.stuckWords({ ...late, checkinAt: 0 });
+  assert.equal(longB.text, `123 tasks wait. The Antigravity schedule has never checked in. In the last two hours Gemini stopped with an error 456 times (latest 23:59 on 29 Nov): ${ERROR_TAIL}`);
+  const longPlain = W.stuckWords({ ...late, checkinAt: new Date(2026, 10, 29, 23, 20).getTime(), errors: null });
+  for (const w of [longA, longB, longPlain, two, one, plain]) assert.ok(w.text.length <= 300, `${w.text.length} characters: ${w.text}`);
+  assert.ok(longA.text.length > 280, `the longest form is measured (${longA.text.length})`);
+});
+
+test('after 3.10.0: a stuck pass reads the turn log: errors since the check-in are in the card, older ones are not', async () => {
+  const turns = (s, rows) => { const f = path.join(s.wk, 'gemini', 'sessions.jsonl'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, rows.map(r => (typeof r === 'string' ? r : JSON.stringify(r))).join('\n') + '\n'); };
+  const row = (min, reason) => ({ at: at(min * MIN).toISOString(), conversation_id: 'c', model: 'm', workspace: null, reason });
+  // checked in at 10:30; an error before it, two after it, a normal ending in another conversation, junk and a future row
+  const s = sandbox();
+  s.task('20261130-100000-waits', { queued_at: at(-2 * HOUR).toISOString() });
+  s.checkin(at(-90 * MIN));
+  turns(s, [row(-100, 'ERROR'), row(-89, 'NO_TOOL_CALL'), row(-17, 'ERROR'), 'not json', row(-16, 'ERROR'), row(-5, 'NO_TOOL_CALL'), row(30, 'ERROR')]);
+  const before = fs.readFileSync(path.join(s.wk, 'gemini', 'sessions.jsonl'), 'utf8');
+  const r1 = await inproc(s, () => W.check({ now: NOW, config: CFG }));
+  assert.equal(r1.alerts.stuck.alert, true, JSON.stringify(r1.alerts));
+  let c = await cards(s);
+  assert.equal(c.length, 1);
+  assert.equal(c[0].title, 'Gemini has not picked up work for 2 h');
+  assert.equal(c[0].detail, `1 task waits. The Antigravity schedule last checked in at 10:30. Since then Gemini stopped with an error 2 times (latest 11:44): ${ERROR_TAIL}`);
+  assert.equal(fs.readFileSync(path.join(s.wk, 'gemini', 'sessions.jsonl'), 'utf8'), before, 'the checker only reads the turn log');
+  // errors older than two hours no longer explain the silence: the plain words
+  const s2 = sandbox();
+  s2.task('20261130-100000-waits', { queued_at: at(-5 * HOUR).toISOString() });
+  s2.checkin(at(-4 * HOUR));
+  turns(s2, [row(-200, 'ERROR'), row(-190, 'ERROR')]);
+  const r2 = await inproc(s2, () => W.check({ now: NOW, config: CFG }));
+  assert.equal(r2.alerts.stuck.alert, true, JSON.stringify(r2.alerts));
+  c = await cards(s2);
+  assert.equal(c[0].detail, `1 task waits. The Antigravity schedule last checked in at 08:00. ${PLAIN_TAIL}`);
+  // no turn log, and a turn log that is a folder: the plain words, and the pass does not fail
+  for (const broken of [false, true]) {
+    const s3 = sandbox();
+    s3.task('20261130-100000-waits', { queued_at: at(-2 * HOUR).toISOString() });
+    if (broken) fs.mkdirSync(path.join(s3.wk, 'gemini', 'sessions.jsonl'), { recursive: true });
+    const r3 = await inproc(s3, () => W.check({ now: NOW, config: CFG }));
+    assert.equal(r3.alerts.stuck.alert, true, JSON.stringify(r3.alerts));
+    assert.equal((await cards(s3))[0].detail, `1 task waits. The Antigravity schedule has never checked in. ${PLAIN_TAIL}`);
+    s3.noAgents();
+  }
+  s.noAgents(); s2.noAgents();
 });

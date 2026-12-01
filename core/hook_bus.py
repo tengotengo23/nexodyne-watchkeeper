@@ -89,6 +89,37 @@ def _kill_switch_active(payload: dict[str, Any] | None = None) -> bool:
     return (_wk_home_dir() / "KILL").exists()
 
 
+HOWTO_FILE = ROOT / "config" / "howto.json"
+
+
+def _howto_line(v: Any, n: int) -> str:
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ", v).split())[:n] if isinstance(v, str) else ""
+
+
+def _howto_once() -> str:
+    """P2-298: the short how-to (config/howto.json, the text bin/howto-lib.mjs prints) once per edition: in the first Claude
+    Code session after an install, and once more when its steps change. WK_HOME/howto-shown holds the edition shown last.
+    '' when there is nothing new or the file is not as expected."""
+    try:
+        j = json.loads(HOWTO_FILE.read_text(encoding="utf-8"))
+        edition = j.get("edition") if isinstance(j, dict) else None
+        steps = [t for t in (_howto_line(s, 300) for s in (j.get("steps") if isinstance(j, dict) and isinstance(j.get("steps"), list) else [])) if t][:8]
+        if not isinstance(edition, int) or isinstance(edition, bool) or edition < 1 or not steps:
+            return ""
+        marker = _wk_home_dir() / "howto-shown"
+        try:
+            if marker.read_text(encoding="utf-8").strip() == str(edition):
+                return ""
+        except OSError:
+            pass
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(f"{edition}\n", encoding="utf-8")
+        title = _howto_line(j.get("title"), 80) or "How to use Watchkeeper"
+        return "\n".join([title, *[f"{i}. {t}" for i, t in enumerate(steps, 1)]])
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
 @contextmanager
 def _exclusive_file_lock(lock_path: Path, wait_s: float = 5.0, stale_s: float = 60.0):
     """Cross-language O_EXCL token-verified lock compatible with Node withFileLock."""
@@ -728,6 +759,11 @@ def handle_event(
                         outputs.append({"systemMessage": f"Watchkeeper Watchdog: {wd['hungCount']} hanging task(s)/job(s) detected — run '/wk watchdog recover'."})
             except Exception:
                 pass
+        if not is_ag and not _kill_switch_active(payload):
+            # P2-298: the short how-to, shown to the owner once per edition (a message, not context for Claude)
+            howto_txt = _howto_once()
+            if howto_txt:
+                outputs.append({"systemMessage": howto_txt})
         if not is_ag:
             b_line = _bridge_context_line()
             if b_line:

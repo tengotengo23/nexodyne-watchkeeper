@@ -26,6 +26,13 @@ Watchkeeper watches over agent work. This is its Antigravity plugin in one folde
 2. In Antigravity, open `/plugin` (or the Plugins Manager), choose **+ Install from local directory...**, and pick the unzipped `watchkeeper` folder.
 3. Start a new conversation and ask: "Show Watchkeeper's status".
 
+## How to use
+
+1. Queue work: Claude Code queues tasks for Gemini, or type `/wk-add-task` here.
+2. Take the next task: `/wk-take-task`. Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it.
+3. To check the queue every 30 minutes (09:00 to 21:30) without using Gemini's quota: type `/schedule /wk-take-task`, let Gemini set up "Watchkeeper queue check", then switch it on under Automations.
+4. `/wk` shows the overview. `/wk stop` turns on the Stop switch, so no new work starts; `/wk go` turns it off.
+
 ## Commands
 
 | Command | What it does |
@@ -34,7 +41,7 @@ Watchkeeper watches over agent work. This is its Antigravity plugin in one folde
 | `/wk-status` | Watchkeeper's status in one screen |
 | `/re-prompt` | rewrite a rough prompt into clear instructions |
 | `/wk-take-task`, `/wk-add-task` | take or queue a task |
-| `/schedule /wk-take-task` | check the queue every 30 minutes in the same conversation (`*/30 * * * *`) |
+| `/schedule /wk-take-task` | set up the queue check: an automation that looks at the queue every 30 minutes without using Gemini, and starts a Gemini chat only when work waits; you switch it on under Automations |
 | `/wk-suggest` | leave a suggestion for the owner to approve |
 | `/ask-claude` | ask Claude Code a question |
 | `/profession-skill-vault` | search the skills library |

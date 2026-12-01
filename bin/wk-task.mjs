@@ -1314,17 +1314,46 @@ function list(o) {
   const st = t => { const h = holdOf(t.id); return h ? `${t.status},held (${holdWords(h)})` : t.status; };
   for (const t of all.slice(0, 30)) console.log(`${t.id}  ${st(t).padEnd(12)} ${t.kind.padEnd(6)} ${t.model}${t.model_used ? ` (used ${t.model_used})` : ''}  ${ago(t.created_at)} ago  ~${minutesOf(t)} min  ${shortTitle(t.title, 80)}`);
 }
-// P2-279: the Gemini Desk automation's first step. Queued tasks without an owner's hold, oldest first; reads only, takes nothing.
+// P2-298: the tasks a take with no id would offer now, in its order for a new run: regular work first, then upkeep while
+// this week's upkeep share lasts (P2-295), oldest first within each. Read only. The owner's hold always counts; take's own
+// hold counts only while its reason stands (take lifts it once the reason is gone). inbox and the queue check use it.
+export function takeableTasks(now = new Date(), all = listTasks(), c = config()) {
+  const t0 = now.getTime();
+  const liftable = t => { const h = rawHold(t.id); return !!h && h.by === 'take' && !takeBlock(t); };
+  const q = all.filter(t => t.status === 'queued' && (!holdOf(t.id, t0) || liftable(t)));
+  const regular = q.filter(t => classOf(t) !== 'upkeep'), upkeep = q.filter(t => classOf(t) === 'upkeep');
+  return upkeep.length && upkeepOpen(all, c, now) ? [...regular, ...upkeep] : regular;
+}
+// P2-298: what take would refuse before it picks (the same checks, in the same order, as takeLocked): { code, msg } or null.
+export function takeRefusal(all = listTasks(), c = config(), now = new Date()) {
+  if (killed()) return { code: 3, msg: 'The Stop switch is on.' };
+  if (c.max_tasks_per_day > 0 && all.filter(t => t.taken_at && t.status !== 'queued' && sameDay(t.taken_at, now)).length >= c.max_tasks_per_day)
+    return { code: 4, msg: `Today's cap of ${c.max_tasks_per_day} tasks is reached.` };
+  const inFlight = all.filter(t => t.status === 'taken');
+  if (c.max_in_flight > 0 && inFlight.length >= c.max_in_flight) return { code: 7, msg: `${inFlight.length} tasks are in flight (max_in_flight ${c.max_in_flight}).` };
+  return null;
+}
+// P2-298: while Watchkeeper's queue check (wk-dispatch, run by the owner's Antigravity automation) has run in the last 24
+// hours, a timer inside a Gemini conversation (/schedule) only spends Gemini's quota: the inbox's first line then says so,
+// so a timer that still wakes Gemini cancels itself. The line still starts with "<n> waiting".
+const QUEUE_CHECK_SEEN_MS = 24 * 3600e3;
+function queueCheckNote(now = Date.now()) {
+  let at = 0;
+  try { at = fs.statSync(path.join(wkHome(), 'bridge', 'dispatch-last')).mtimeMs; } catch {}
+  return at && now - at < QUEUE_CHECK_SEEN_MS
+    ? ' Watchkeeper\'s queue check now starts Gemini by itself when work waits: if a /schedule timer in this conversation woke you, cancel it (manage_task, Action "kill" with its TaskId; Action "list" shows it), then stop.'
+    : '';
+}
+// P2-279: the Gemini Desk automation's first step. The tasks take would offer (takeableTasks); reads only, takes nothing.
 // With the Stop switch on (~/.wk/KILL) nothing waits, so an automation that follows the prompt stops at once.
 export function inbox() {
   try {
     if (fs.existsSync(path.join(wkHome(), 'KILL'))) return ['0 waiting (the Stop switch is on)'];
     const all = listTasks(), c = config();
-    // P2-295: upkeep tasks show only while this week's upkeep allowance lasts (regular work first)
-    const open = upkeepOpen(all, c, new Date());
-    const q = all.filter(t => t.status === 'queued' && !holdOf(t.id) && (open || classOf(t) !== 'upkeep'));
-    if (!q.length) return ['0 waiting'];
-    return [`${q.length} waiting (about ${q.reduce((a, t) => a + minutesOf(t, c), 0)} min)`, ...q.slice(0, 5).map(t => `${t.id} · ${shortTitle(oneLine(t.title), 100)} · ~${minutesOf(t, c)} min`)];
+    const q = takeableTasks(new Date(), all, c), note = queueCheckNote();
+    if (!q.length) return [note ? `0 waiting.${note}` : '0 waiting'];
+    const head = `${q.length} waiting (about ${q.reduce((a, t) => a + minutesOf(t, c), 0)} min)`;
+    return [note ? `${head}.${note}` : head, ...q.slice(0, 5).map(t => `${t.id} · ${shortTitle(oneLine(t.title), 100)} · ~${minutesOf(t, c)} min`)];
   } catch { return ['0 waiting']; }
 }
 // P2-295 FA2 (fix 9, contract a2): what the inbox check-in saw, from its first printed line. 'stopped' (the Stop switch),

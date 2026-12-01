@@ -178,3 +178,20 @@ test('public-repo safety: all allowed files in repository (including Graphify fi
   assert.ok(pubFiles.includes('antigravity/plugins/watchkeeper/rules/graphify.md'), 'antigravity graphify rule is in public allowlist');
   assert.deepEqual(scanTree(ROOT, pubFiles, rules), [], 'zero blocklist hits across allowed files');
 });
+
+// P2-298: a real install ends with the short how-to; a dry run and --json print none.
+test('P2-298: a real install ends with the how-to; a dry run and --json do not', async () => {
+  const { howtoText } = await import('../bin/howto-lib.mjs');
+  const text = howtoText();
+  assert.ok(text.startsWith('How to use Watchkeeper\n1. '));
+  const s = makeSandbox();
+  let r = s.run(['install', '--dry-run']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stdout.includes('How to use Watchkeeper'));
+  r = s.run(['install']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.trimEnd().endsWith(text), r.stdout);
+  r = makeSandbox().run(['install', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stdout.includes('How to use Watchkeeper'));
+});

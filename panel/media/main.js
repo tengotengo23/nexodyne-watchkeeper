@@ -576,8 +576,10 @@
       let items = null;
       try { items = JSON.parse((wrap && wrap.getAttribute('data-items')) || 'null'); } catch { items = null; }
       vscode.postMessage({ cmd, items });
-    } else if (cmd === 'refresh' || cmd === 'kill' || cmd === 'unkill' || cmd === 'installAsk' || cmd === 'copyAutomation') {
+    } else if (cmd === 'refresh' || cmd === 'kill' || cmd === 'unkill' || cmd === 'installAsk' || cmd === 'copyAutomation' || cmd === 'copyGeminiPrompt') {
       vscode.postMessage({ cmd });
+    } else if (cmd === 'howtoSeen') {
+      vscode.postMessage({ cmd, edition: b.getAttribute('data-edition') });
     } else if (cmd === 'more') {
       const on = b.getAttribute('aria-expanded') !== 'true';
       setMore(b, on); state.more[b.getAttribute('data-key')] = on; save();

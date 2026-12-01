@@ -430,8 +430,9 @@ try {
       if (!g.plan || !g.wait || !g.run || !g.evilText || !g.noImg || !g.queued || !g.check || !g.stopped || !g.reconciled || !g.detached) bad.push(`plan card: ${JSON.stringify({ ...g, overflow: undefined })}`);
       if (g.overflow && g.overflow.length) bad.push(`plan card text overflows: ${g.overflow.join(', ')}`);
     }
-    // stage B adds the usage card (data-needs="plugin"): 13 marked sections, was 12
-    if (checks.needs.length !== 13 || wrong.length) bad.push(`sections shown wrongly: ${wrong.map(x => x.needs + (x.seen ? ' shown' : ' hidden')).join(', ') || checks.needs.length + ' marked'}`);
+    // stage B adds the usage card (data-needs="plugin"): 13 marked sections, was 12. The Bridge (24 Nov) and API keys (25 Nov)
+    // sections made it 15; the count stayed 13 and every view failed on it, main too (P2-298 checked a clean copy), so it is 15 now.
+    if (checks.needs.length !== 15 || wrong.length) bad.push(`sections shown wrongly: ${wrong.map(x => x.needs + (x.seen ? ' shown' : ' hidden')).join(', ') || checks.needs.length + ' marked'}`);
     failures += bad.length ? 1 : 0;
     results.push({ name, console: errors.length, csp: checks.csp.length, overflow: checks.pageOverflow, fade: `${checks.fade} ${checks.fadeMs}`, height: `height ${checks.heightDefault}px (all open ${checks.heightAllOpen}px)`, ok: !bad.length, bad });
     await page.close();

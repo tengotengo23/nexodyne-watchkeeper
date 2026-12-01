@@ -1,0 +1,12 @@
+{
+  "_comment": "P2-298: the short how-to after install. wk setup, wk help, wk-antigravity install, wk-graphify install, the first Claude Code session (once per edition) and the W panel's card (once per edition, Got it) all show this one text. Raise edition when the steps change, so everyone sees them once more.",
+  "edition": 1,
+  "title": "How to use Watchkeeper",
+  "steps": [
+    "The W panel (the W in the sidebar) shows what waits, what Gemini and Claude are doing, and what needs you.",
+    "Queue work for Gemini: in a project that uses git, type /wk task \"what to do\". Claude can queue work too.",
+    "To check the queue every 30 minutes (09:00 to 21:30): press Copy Gemini prompt in the W panel, paste it into a new Gemini chat in Antigravity and send it, then switch on \"Watchkeeper queue check\" under Automations.",
+    "Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it. You can undo a merge in the W panel.",
+    "/wk shows the overview. /wk stop turns on the Stop switch, so no new work starts; /wk go turns it off."
+  ]
+}

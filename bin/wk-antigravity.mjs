@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { installAntigravity, antigravityStatus, passWords, autonomyWords } from './antigravity-lib.mjs';
 import { buildBundle } from './antigravity-bundle.mjs';
+import { howtoText } from './howto-lib.mjs';
 
 const HOME = os.homedir();
 const tilde = p => (p.startsWith(HOME + path.sep) ? '~' + p.slice(HOME.length) : p);
@@ -48,6 +49,9 @@ function install(o) {
   if (r.state === 'installed' || r.state === 'updated') console.log('Gemini sees the skills (/wk-take-task, /wk-add-task, /wk-suggest, /ask-claude, /ask-api, /graphify, /re-prompt, /duo-orchestrator, /profession-skill-vault, /wk-status), the agents, the rules, the MCP server and the hooks in its next conversation.');
   if (r.autonomy) console.log(autonomyWords(r.autonomy));
   if (r.pass) console.log(passWords(r.pass));
+  // P2-298: the short how-to after a real install or update
+  const h = r.state === 'installed' || r.state === 'updated' ? howtoText() : '';
+  if (h) console.log(`\n${h}`);
   return 0;
 }
 

@@ -22,7 +22,9 @@ const HOUR = 60 * MIN;
 const KINDS = ['recommendation', 'rule'];
 const COMMANDS = ['ready', 'refresh', 'send', 'kill', 'unkill', 'openAdvice', 'installAsk',
   // P2-223: "Waiting for you" and Gemini
-  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'undoTask', 'addTask', 'copyAutomation', 'copyEnvCommands',
+  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'undoTask', 'addTask', 'copyAutomation', 'copyEnvCommands', 'copyGeminiPrompt',
+  // P2-298: Got it under the short how-to
+  'howtoSeen',
   // P2-227: jobs and the phone
   'jobStart', 'jobReply', 'jobStop', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
   // v0.8.0: Full-IDE workspace, active Re-Prompt, Orchestrator Carbon High, Skills Library
@@ -964,18 +966,68 @@ function taskDiffFile(dataDir, id) {
 }
 
 function readGeminiSessions(dataDir, now = Date.now(), n = 5) {
+  let queueCheck = null; try { queueCheck = readQueueCheck(dataDir); } catch { }
   const text = readCapped(path.join(dataDir, 'gemini', 'sessions.jsonl'), 512 * 1024);
-  if (text == null) return { items: [], active: 0 };
+  if (text == null) return { items: [], active: 0, errors: null, queueCheck };
   const rows = parseLines(text).map(o => ({
     at: Date.parse(o.at) || 0, id: str(o.conversation_id, 80), model: str(o.model, 60),
-    folder: typeof o.workspace === 'string' && o.workspace ? str(path.basename(o.workspace.replace(/[\\/]+$/, '')), 60) : ''
+    folder: typeof o.workspace === 'string' && o.workspace ? str(path.basename(o.workspace.replace(/[\\/]+$/, '')), 60) : '',
+    reason: typeof o.reason === 'string' ? o.reason : ''
   }))
     .filter(r => r.at && r.at <= now + HOUR).sort((a, b) => b.at - a.at);
   const active = new Set(rows.filter(r => now - r.at < 10 * MIN).map(r => r.id || String(r.at))).size;
   // one row per conversation: its newest stop
   const seen = new Set(), items = [];
-  for (const r of rows) { const k = r.id || String(r.at); if (seen.has(k)) continue; seen.add(k); items.push(r); if (items.length >= n) break; }
-  return { items, active };
+  for (const r of rows) { const k = r.id || String(r.at); if (seen.has(k)) continue; seen.add(k); items.push({ at: r.at, id: r.id, model: r.model, folder: r.folder }); if (items.length >= n) break; }
+  return { items, active, errors: geminiErrors(rows, now, checkinMark(dataDir)), queueCheck };
+}
+
+// P2-298: Gemini's error stops, by the rule of bin/wk-bridge.mjs turnErrorsOf (kept here too, because this file is copied
+// to the phone page's server on its own): the turns that ended with ERROR after Gemini's own last check-in
+// (bridge/automation-last, written when Gemini reads the queue or takes work), or in the last two hours when there is
+// none; nothing once the newest is over two hours old. The queue check rewrites bridge/dispatch-last on every run, even
+// when nothing waits, so once it has run after Gemini's check-in the count keeps the two-hour window instead of starting
+// over every 30 minutes (review M7; bin/wk-bridge.mjs geminiCheckinMs keeps the same rule).
+const TURN_ERROR_FRESH_MS = 2 * HOUR;
+function checkinMark(dataDir) {
+  const at = f => { const st = statOrNull(path.join(dataDir, 'bridge', f)); return st && st.isFile() ? st.mtimeMs : 0; };
+  const gemini = at('automation-last');
+  return gemini > at('dispatch-last') ? gemini : 0;
+}
+function geminiErrors(rows, now, checkinAt) {
+  const from = checkinAt > 0 ? checkinAt : now - TURN_ERROR_FRESH_MS;
+  let count = 0, lastAt = 0;
+  for (const r of rows) {
+    if (r.reason !== 'ERROR' || !(r.at > from) || r.at > now + MIN) continue;
+    count++; if (r.at > lastAt) lastAt = r.at;
+  }
+  if (!count || now - lastAt > TURN_ERROR_FRESH_MS) return null;
+  return { count, lastAt, sinceCheckin: checkinAt > 0 };
+}
+
+// P2-298: the queue check's last run (bridge/dispatch-last, written by bin/wk-dispatch.mjs each time the owner's
+// automation "Watchkeeper queue check" runs it). Missing, unreadable or not the queue check's: null (not set up yet).
+// P2-298: the short how-to after install, from the plugin's config/howto.json (bin/howto-lib.mjs prints the same text).
+// { edition, title, steps } or null.
+function readHowto(pluginPath) {
+  if (!pluginPath) return null;
+  const j = readJsonSmall(path.join(pluginPath, 'config', 'howto.json'), 16 * 1024);
+  // the edition stays under 100000, the most the Got it message carries (validateMessage)
+  if (!isObj(j) || !Array.isArray(j.steps) || !Number.isInteger(j.edition) || j.edition < 1 || j.edition >= 1e5) return null;
+  const steps = j.steps.map(s => str(s, 300).trim()).filter(Boolean).slice(0, 8);
+  return steps.length ? { edition: j.edition, title: str(j.title, 80).trim() || 'How to use Watchkeeper', steps } : null;
+}
+const QUEUE_OUTCOMES = new Set(['idle', 'busy', 'stopped', 'wait', 'started', 'error']);
+function readQueueCheck(dataDir) {
+  const j = readJsonSmall(path.join(dataDir, 'bridge', 'dispatch-last'), 64 * 1024);
+  const at = j && j.command === 'dispatch' && typeof j.time === 'string' ? Date.parse(j.time) || 0 : 0;
+  if (!at) return null;
+  return {
+    at, outcome: QUEUE_OUTCOMES.has(j.outcome) ? j.outcome : 'unknown', reason: str(j.reason, 300),
+    title: isObj(j.item) ? str(j.item.title, 120) : '', model: str(j.model, 60), note: str(j.note, 200),
+    // review M1 and M4: a wait after a start that failed carries that failure; a run that failed with no item failed as a whole
+    error: str(j.error, 200), hasItem: isObj(j.item)
+  };
 }
 
 // The per-machine pass decision the installer wrote (~/.wk/antigravity-hook.json, shared format). Missing file or bad JSON: unknown.
@@ -1134,6 +1186,12 @@ function validateMessage(m) {
   if (m.cmd === 'openAdvice') {
     if (typeof m.id !== 'string' || !ADVICE_ID.test(m.id)) return { ok: false, error: 'unknown question' };
     return { ok: true, msg: { cmd: 'openAdvice', id: m.id, which: m.which === 'question' ? 'question' : 'answer' } };
+  }
+  // P2-298: Got it under the short how-to carries the edition it hides
+  if (m.cmd === 'howtoSeen') {
+    const ed = typeof m.edition === 'string' && /^[1-9][0-9]{0,4}$/.test(m.edition) ? Number(m.edition)
+      : Number.isInteger(m.edition) && m.edition > 0 && m.edition < 1e5 ? m.edition : 0;
+    return ed ? { ok: true, msg: { cmd: 'howtoSeen', edition: ed } } : { ok: false, error: 'unknown how-to' };
   }
   // P2-227
   if (m.cmd === 'jobStart') {
@@ -1666,7 +1724,7 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
       ledger: { missing: true, totals: { usd: 0, runs: 0, in: 0, cache_read: 0, cache_write: 0, out: 0 }, top: [], wakeups: [], bad: 0 },
       sessions, locks, inbox: [], advice: { items: [], total: 0 }, ask: { installed: false, off: false, commandOk: false }, update: { version: null, last: null },
       questions: { available: false, items: [], total: 0, hidden: 0 }, suggestions: { items: [], total: 0 }, tasks: { items: [], total: 0 },
-      gemini: { items: [], active: 0 }, geminiConfig: { found: false, prompt: '', routes: {} },
+      gemini: { items: [], active: 0, errors: null, queueCheck: null }, geminiConfig: { found: false, prompt: '', routes: {} },
       jobs: [], projects: [], projectsFile: { found: false, more: 0 }, phone: { enabled: false, origin: '', trusted: [], pending: [] }, remote: null,
       skillLibrary: { ready: false, total: 0, repos: 0, clonedRepos: 0, domains: [], items: [], sync: null },
       learning: { ...EMPTY_SUMMARY, topSnippets: [], topHeuristics: [] },
@@ -1703,8 +1761,9 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
     questions: safe(() => readQuestions(questionsDir(p.dataDir, p.home), now, later), { available: false, items: [], total: 0, hidden: 0 }),
     suggestions: safe(() => readSuggestions(p.dataDir, now), { items: [], total: 0 }),
     tasks: safe(() => readTasks(p.dataDir), { items: [], total: 0 }),
-    gemini: safe(() => readGeminiSessions(p.dataDir, now), { items: [], active: 0 }),
+    gemini: safe(() => readGeminiSessions(p.dataDir, now), { items: [], active: 0, errors: null, queueCheck: null }),
     geminiConfig: safe(() => readGeminiConfig(p.pluginPath, p.dataDir), { found: false, prompt: '', routes: {} }),
+    howto: safe(() => readHowto(p.pluginPath), null),
     automation: safe(() => buildAutomation(p), { text: '', env: null }),
     hookPass: safe(() => readHookPass(p.dataDir), { pass: 'unknown' }),
     // P2-227
@@ -1775,10 +1834,11 @@ function automationText(g, pluginPath, tz, env) {
   if (sc.default) {
     lines.push(`Schedule (custom cron): CRON_TZ=${zone} ${sc.default}${sc.default_words ? `  (${sc.default_words})` : ''}.`
       + (sc.quiet ? ` Quieter: ${sc.quiet}${sc.quiet_words ? `  (${sc.quiet_words})` : ''}.` : ''));
-    lines.push('Another way: in one Antigravity conversation, type /schedule /wk-take-task. That timer checks the queue for as long as the conversation stays open.');
+    // P2-298: a /schedule timer in a conversation spends Gemini turns on every check; the queue check spends none.
+    lines.push('A lighter way: the queue check. Press Copy Gemini prompt in the W panel, send it in a new Gemini chat in Antigravity, then switch on "Watchkeeper queue check" under Automations. It checks the queue without using Gemini and starts a Gemini chat only when work waits.');
   }
   lines.push('Model: the strongest one your plan offers; a lighter model spends less quota but does worse on a big task.',
-    `Permissions: Watchkeeper's setup approves its own routine commands in Antigravity beforehand (inbox, take, done, discard, list, show, takeover, suggest, status, ask Claude), so Gemini does not stop to ask for them. Antigravity's own safety check can still ask now and then; Watchkeeper leaves that check alone. If Gemini asks for one of these commands every time, run the setup again in a terminal (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup).`,
+    `Permissions: Watchkeeper's setup approves its own routine commands in Antigravity beforehand (inbox, take, done, list, show, add, takeover, suggest, status, ask Claude), so Gemini does not stop to ask for them. Antigravity's own safety check can still ask now and then; Watchkeeper leaves that check alone. If Gemini asks for one of these commands every time, run the setup again in a terminal (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup).`,
     `Each run starts a new conversation and uses quota even when the queue is empty.${budget && g.max_tasks_per_run ? ` A run with work takes tasks for about ${budget} minutes: several small ones or one big one, at most ${g.max_tasks_per_run}.` : ''}`);
   const day = g.max_tasks_per_day ? `${g.max_tasks_per_day} tasks a day (config/gemini.json max_tasks_per_day), ` : '';
   lines.push(`What stays: ${day}the Stop switch (${stop}: with it in place no run takes a new task), the scope check and the task's own test before any merge, and an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).`);
@@ -1835,6 +1895,7 @@ function readBridge(dataDir) {
 }
 
 module.exports = {
+  readHowto,
   automationText, readPlatforms, envSummary, envCommandsText, buildAutomation,
   readBridge, EMPTY_BRIDGE, waitWords, taskHeld,
   // P2-278
@@ -1845,7 +1906,7 @@ module.exports = {
   // P2-223
   COMMANDS, KINDS, TASK_KINDS, TASK_STATES, CHOICES, SUGGESTION_ID, TASK_ID, QUESTION_N, SESSION_ID, LATER_MS, isMoney, cardHash, isLegal, legalLabel, oneLine, manyLines,
   questionsAvailable, questionsDir, updateRoute, parseQuestionLine, readQuestions, findOpenQuestion, okAnswer, answerQuestion, readPanelState, setLater, panelStateFile,
-  readSuggestions, findOpenSuggestion, readTasks, taskDiffFile, readGeminiSessions, readGeminiConfig, readHookPass, MERGE_TIMEOUT_MS, MAX_TEST, decideSuggestion, addTask, undoTask,
+  readSuggestions, findOpenSuggestion, readTasks, taskDiffFile, readGeminiSessions, geminiErrors, readQueueCheck, readGeminiConfig, readHookPass, MERGE_TIMEOUT_MS, MAX_TEST, decideSuggestion, addTask, undoTask,
   // P2-227
   run, childEnv, writePrivate, readJsonSmall, JOB_ID, PROJECT_KEY, CRED_ID, MODELS, MODES, MODE_WORDS, JOB_STATES, MAX_PROMPT, REMOTE_DEFAULTS,
   readRemote, readPhone, readJobs, readJobEvents, jobSummary, readProjectsFile, readProjects, openItems, git,

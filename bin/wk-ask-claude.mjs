@@ -296,6 +296,7 @@ function show(o) {
 // The installer lives in antigravity-lib.mjs (P2-223: the whole plugin, skills, agents, rules and hooks); wk-antigravity.mjs uses it too.
 export { findNode, installAntigravity } from './antigravity-lib.mjs';
 import { findNode, installAntigravity, autonomyWords } from './antigravity-lib.mjs';
+import { howtoText } from './howto-lib.mjs';
 
 function install(o) {
   const r = installAntigravity({ dest: o.dest ? path.resolve(o.dest.replace(/^~(?=\/|$)/, HOME)) : undefined, dryRun: o.dryRun });
@@ -303,6 +304,9 @@ function install(o) {
   console.log(`Antigravity plugin ${words[r.state]}: ${tilde(r.target)} (${r.files.length} files)${r.backup ? `; the old copy is in ${tilde(r.backup)}` : ''}.`);
   if (r.state === 'installed' || r.state === 'updated') console.log('Gemini sees the ask-claude skill and the Watchkeeper skills in its next conversation.');
   if (r.autonomy) console.log(autonomyWords(r.autonomy));
+  // P2-298: the short how-to after a real install or update
+  const h = r.state === 'installed' || r.state === 'updated' ? howtoText() : '';
+  if (h) console.log(`\n${h}`);
   return 0;
 }
 

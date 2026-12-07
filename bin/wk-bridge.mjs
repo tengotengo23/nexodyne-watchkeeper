@@ -6,7 +6,7 @@
 //                                        JSON line {kind,id,title,repo} and exit 0; exit 2 on the kill switch or `off`; 1 at --max
 //   on | off                             Bridge on or off (marker ~/.wk/bridge/off); the kill switch (~/.wk/KILL) beats both
 //   crossings [--json]                   the last 20 crossings (~/.wk/bridge/crossings.jsonl)
-//   gemini-chain on|off|status           the Gemini chain (3.6.0, off by default; marker ~/.wk/bridge/gemini-chain-on):
+//   gemini-chain off|status           the Gemini chain (3.6.0, off by default; marker ~/.wk/bridge/gemini-chain-on):
 //                                        Antigravity's Stop hook offers the next queued task with the owner's Desk rules,
 //                                        at most chain_cap_per_hour (config/gemini.json, 12 by default; 0 = no cap) an
 //                                        hour per conversation and max_tasks_per_day (0 by default = no daily cap) a day;
@@ -643,7 +643,8 @@ export async function startLines({ project = '', now = new Date() } = {}) {
 }
 
 // ---------------------------------------------------------------- CLI
-const USAGE = 'usage: wk-bridge status [--json] | wait --for claude|gemini [--max <minutes>] | on | off | crossings [--json] | open --task <id>|--handoff <workspace> [--json] | gemini-chain on|off|status | desk [--json|--brief] [--project <dir>] | desk ack <id>|--all [--project <dir>] | share [--json] | lines [--project <dir>] [--json] | helper-start';
+const CHAIN_RETIRED = 'wk-bridge: the Gemini chain is retired (P2-302). It made Gemini go on into the next task in the same chat, and a long chat re-reads its whole history on every model call. Each task gets a new chat instead: the W panel\'s Start button opens one.';
+const USAGE = 'usage: wk-bridge status [--json] | wait --for claude|gemini [--max <minutes>] | on | off | crossings [--json] | open --task <id>|--handoff <workspace> [--json] | gemini-chain off|status | desk [--json|--brief] [--project <dir>] | desk ack <id>|--all [--project <dir>] | share [--json] | lines [--project <dir>] [--json] | helper-start';
 function flag(argv, name) { const i = argv.indexOf(name); return i >= 0 ? (argv[i + 1] ?? '') : null; }
 function age(at, now = Date.now()) {
   const ms = now - Date.parse(at || ''); if (!Number.isFinite(ms) || ms < 0) return 'just now';
@@ -676,6 +677,9 @@ export async function main(argv, out = s => process.stdout.write(s + '\n'), err 
   }
   if (cmd === 'gemini-chain') {
     const sub = argv[1] || 'status';
+    // P2-302: the chain is retired. It told Gemini to go on into the next task in the same chat, and a chat that grows
+    // re-reads its whole history on every model call; each task gets a new chat instead. off still removes an old marker.
+    if (sub === 'on') { err(CHAIN_RETIRED); return 1; }
     if (sub === 'on' || sub === 'off') {
       mkdirPrivate(bridgeDir());
       if (sub === 'on') fs.writeFileSync(geminiChainFile(), new Date().toISOString() + '\n', { mode: 0o600 });

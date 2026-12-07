@@ -76,15 +76,35 @@ def _fingerprint_code(language: str, code: str) -> str:
     return hashlib.sha256(f"{(language or 'text').lower()}:{norm_code}".encode("utf-8", errors="replace")).hexdigest()
 
 
+_QUERY_STOP_WORDS = frozenset({
+    "a", "about", "above", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as", "at",
+    "be", "because", "been", "before", "being", "below", "between", "both", "but", "by",
+    "can", "could", "did", "do", "does", "doing", "down", "during",
+    "each", "every", "few", "fix", "for", "from", "further",
+    "get", "got", "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+    "if", "in", "into", "is", "it", "its", "just",
+    "let", "like", "make", "makes", "making", "may", "me", "might", "more", "most", "must", "my",
+    "need", "needs", "no", "nor", "not", "now",
+    "of", "off", "on", "once", "one", "only", "or", "other", "our", "ours", "out", "over", "own",
+    "please", "put", "quickly", "same", "see", "set", "she", "should", "so", "some", "still", "such", "sure",
+    "take", "tell", "than", "that", "the", "their", "them", "then", "there", "these", "they", "this", "those", "through", "to", "too",
+    "under", "until", "up", "use", "used", "using",
+    "very", "want", "was", "way", "we", "well", "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with", "without", "work", "would", "wtf",
+    "you", "your",
+})
+
+
 def _build_fts_query(raw_query: str) -> str:
     tokens = re.findall(r"[A-Za-z0-9_]+", (raw_query or "").lower())
     seen: list[str] = []
     for tok in tokens:
+        if tok in _QUERY_STOP_WORDS:
+            continue
         if len(tok) < 2 and len(tokens) > 2:
             continue
         if tok not in seen:
             seen.append(tok)
-        if len(seen) >= 10:
+        if len(seen) >= 12:
             break
     if not seen:
         return ""
@@ -92,7 +112,11 @@ def _build_fts_query(raw_query: str) -> str:
 
 
 def _query_tokens(raw_query: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9_]{2,}", (raw_query or "").lower())}
+    return {
+        t
+        for t in re.findall(r"[a-z0-9_]{2,}", (raw_query or "").lower())
+        if t not in _QUERY_STOP_WORDS
+    }
 
 
 class SnippetStore:
@@ -728,8 +752,15 @@ class SnippetStore:
         min_confidence: float = 0.45,
         limit: int = 5,
     ) -> list[dict[str, Any]]:
-        q_tokens = _query_tokens(query) | {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+        has_query = bool((query or "").strip()) or bool(tags)
+        q_tokens = _query_tokens(query) | {
+            str(t).strip().lower()
+            for t in (tags or [])
+            if str(t).strip() and str(t).strip().lower() not in _QUERY_STOP_WORDS
+        }
         lang_l = (language or "").strip().lower()
+        if has_query and not q_tokens and not lang_l:
+            return []
         conn = self._connect()
         try:
             rows = conn.execute(
@@ -747,12 +778,14 @@ class SnippetStore:
                 score += 1.2 if h["language"] == lang_l else 0.4
             h_tokens = _query_tokens(f"{h['rule_text']} {h['category']} {' '.join(h['tags'])}")
             overlap = q_tokens & h_tokens
-            if q_tokens:
-                if not overlap and h["language"] not in (lang_l, "all"):
+            if has_query:
+                if q_tokens:
+                    if not overlap and not (lang_l and h["language"] == lang_l):
+                        continue
+                elif not (lang_l and h["language"] == lang_l):
                     continue
                 score += len(overlap) * 1.1
-            if not q_tokens or overlap or (lang_l and h["language"] == lang_l) or h["confidence"] >= 0.78:
-                scored.append((score, h))
+            scored.append((score, h))
 
         scored.sort(key=lambda item: (-item[0], -item[1]["evidence_count"]))
         return [h for _sc, h in scored[: max(1, limit)]]
@@ -769,9 +802,16 @@ class SnippetStore:
         """Query verified and user-corrected snippets with FTS5 BM25 + learned ranking weights."""
         t0 = time.perf_counter()
         lang_l = (language or "").strip().lower()
-        want_tags = {str(t).strip().lower() for t in (tags or []) if str(t).strip()}
+        want_tags = {
+            str(t).strip().lower()
+            for t in (tags or [])
+            if str(t).strip() and str(t).strip().lower() not in _QUERY_STOP_WORDS
+        }
+        has_query = bool((query or "").strip()) or bool(tags)
         fts_q = _build_fts_query(query)
         q_tokens = _query_tokens(query) | want_tags
+        if has_query and not q_tokens and not lang_l:
+            return {"ok": True, "snippets": [], "total_matched": 0, "latency_ms": 0.0}
 
         conn = self._connect()
         try:
@@ -827,8 +867,12 @@ class SnippetStore:
                 continue
             s_tokens = _query_tokens(f"{s['title']} {s['language']} {s['code'][:400]} {s['context']} {' '.join(s['tags'])}")
             overlap = q_tokens & s_tokens
-            if q_tokens and not overlap and bm25_rank == 0.0:
-                continue
+            if has_query:
+                if q_tokens:
+                    if not overlap:
+                        continue
+                elif not (lang_l and s["language"] == lang_l):
+                    continue
 
             # bm25() in SQLite FTS5 returns negative values where more-negative = stronger match
             lex_score = min(6.0, -bm25_rank) if bm25_rank < 0 else len(overlap) * 1.15

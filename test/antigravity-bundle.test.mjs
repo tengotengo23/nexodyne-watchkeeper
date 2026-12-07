@@ -37,7 +37,8 @@ test('the renderers: hooks become relative wk-run commands, MCP runs through sh,
   assert.throws(() => renderMcp({ mcpServers: { r: { command: '/usr/bin/python3', args: [] } } }), /no self-contained form/);
   assert.equal(renderMarkdown('Run `"{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" list`.'), 'Run `wk-task list`.');
   assert.throws(() => renderMarkdown('"{{NODE}}" "{{WK_BIN_DIR}}/wk-pin.mjs"', 'x.md'), /x\.md: no bin\/ tool for bin\/wk-pin\.mjs/);
-  assert.throws(() => renderMarkdown('see {{WK_HOME}}', 'y.md'), /y\.md: a placeholder is left: \{\{WK_HOME\}\}/);
+  assert.equal(renderMarkdown('Write it to `{{WK_HOME}}/claude-briefs/x.md`.'), 'Write it to `~/.wk/claude-briefs/x.md`.');   // P2-303: the data folder is the same on every computer
+  assert.throws(() => renderMarkdown('see {{WK_NOPE}}', 'y.md'), /y\.md: a placeholder is left: \{\{WK_NOPE\}\}/);
 });
 
 test('bundle: builds, passes its own check, carries the manifest, README, licence and zip', () => {
@@ -142,25 +143,8 @@ test('installed where Antigravity puts it, status calls the copy current', () =>
   assert.ok(agy.skills.length >= 10 && agy.hooks && agy.mcp);
 });
 
-test('P2-279 review M1: the bundled gemini-chain Stop entry offers the queued task with the Desk rules, and {} when the chain is off', () => {
+test('P2-302: the bundle has no gemini-chain Stop entry (the chain is retired: it continued long chats)', () => {
   const hooks = JSON.parse(fs.readFileSync(path.join(dest, 'hooks.json'), 'utf8'));
-  const entries = hooks['watchkeeper-gemini-chain'].Stop;
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].command, './libexec/wk-run python runtime/bin/wk-gemini-chain-hook.py');
-  assert.ok(fs.existsSync(path.join(dest, 'runtime', 'bin', 'wk-gemini-chain-hook.py')));
-  const wk = path.join(base, 'chain-wk'), id = '20261125-090000-bundle-job';
-  fs.mkdirSync(path.join(wk, 'bridge'), { recursive: true }); fs.mkdirSync(path.join(wk, 'tasks', id), { recursive: true });
-  fs.writeFileSync(path.join(wk, 'tasks', id, 'meta.json'), JSON.stringify({ id, status: 'queued', title: 'Bundle job' }));
-  const stop = JSON.stringify({ conversationId: 'chain-1', terminationReason: 'model_stop', fullyIdle: true, continuationActive: false, workspace: proj });
-  const off = sh(entries[0].command, stop, { WK_HOME: wk });
-  assert.equal(off.status, 0, off.stderr); assert.deepEqual(JSON.parse(off.stdout), {}, 'chain off: {}');
-  fs.writeFileSync(path.join(wk, 'bridge', 'gemini-chain-on'), 'on\n');
-  const t0 = Date.now(), on = sh(entries[0].command, stop, { WK_HOME: wk }), took = Date.now() - t0;
-  assert.equal(on.status, 0, on.stderr);
-  const o = JSON.parse(on.stdout);
-  assert.equal(o.decision, 'continue');
-  assert.match(o.reason, new RegExp(`Begin with /wk-take-task ${id}\\.$`));
-  const rules = JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8')).desk_rules;
-  assert.ok(o.reason.startsWith(rules), 'the Desk rules ride along word for word');
-  assert.ok(took < 3000, `ran in ${took} ms`);
+  assert.equal(hooks['watchkeeper-gemini-chain'], undefined);
+  assert.doesNotMatch(JSON.stringify(hooks), /wk-gemini-chain-hook/);
 });

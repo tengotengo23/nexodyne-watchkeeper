@@ -18,7 +18,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { gates, killOn } from './lib.mjs';
-import { askForJob, peekForJob, usedForJob } from './wk-handoff.mjs';
+import { askForJob, peekForJob, usedForJob, paceBlock } from './wk-handoff.mjs';
 import { wkHome, readRemote, JOB_ID, PROJECT_KEY, MODELS, MODES, scrub, cleanCut, readJsonFile, writePrivate } from './remote-lib.mjs';
 import { findProject } from './wk-projects.mjs';
 import { isLegal, legalLabel, inOrder, order, runPicked, config as modelConfig, EFFORTS } from './model-pick.mjs';
@@ -125,6 +125,14 @@ export function pacePct() {
     env: { ...process.env, WK_STEWARD_DIR: path.join(wkHome(), 'steward'), WK_LEDGER: path.join(wkHome(), 'ledger.jsonl') } });
   try { const lines = String(r.stdout || '').trim().split('\n'); const j = JSON.parse(lines[lines.length - 1]); return Number.isFinite(j.used) ? j.used * 100 : null; } catch { return null; }
 }
+// P2-305 R3 (pace numbers in one place): the weekly line from which no new job starts is pace.jobStopPct in the plugin's
+// config/steward.json, where the other pace numbers live. The owner's own pace_stop_pct in ~/.wk/remote.json still wins; when the key or
+// the file is missing or unusable, remote-lib's number holds, as before. A remote object a caller passes in is never changed.
+export function jobRemote(pace = paceBlock()) {
+  const remote = readRemote(), own = readJsonFile(path.join(wkHome(), 'remote.json'), {}), v = pace ? pace.jobStopPct : undefined;
+  if (typeof own.pace_stop_pct !== 'number' && typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 100) remote.pace_stop_pct = v;
+  return remote;
+}
 function orchestrationDir(remote) {
   // Only remote.json "orchestration" names it; unset means none
   return remote.orchestration ? path.resolve(remote.orchestration.replace(/^~(?=\/|$)/, os.homedir())) : null;
@@ -141,7 +149,7 @@ const defaults = () => ({
 const jobHasFakeClaude = () => Boolean(process.env.WK_CLAUDE_BIN || process.env.WK_JOB_PACE_PCT !== undefined);
 
 // Why a job may not start now, or null. The order: stop switch, LOW_RAM, free RAM, running jobs, pace, project.
-function checkCanStart({ project, remote = readRemote(), deps = defaults(), now = Date.now() }) {
+function checkCanStart({ project, remote = jobRemote(), deps = defaults(), now = Date.now() }) {
   if (stopSwitchOn()) return { block: { code: 3, text: 'The stop switch is on: no job starts until it is off.' }, pct: null };
   const p = findProject(project);
   const repo = p ? (p.kind === 'folder' && p.repo ? p.repo : p.path) : null;
@@ -174,7 +182,7 @@ export function start({ project, prompt, model = 'sonnet', mode = 'auto', max_tu
   if (prompt.length > MAX_PROMPT) bad('the prompt is over 8,000 characters');
   if (!['phone', 'panel', 'cli'].includes(from)) bad('unknown --from');
   claudeArgv({ id: 'J-00000000-0000-0000', model, mode, max_turns });   // checks the model, mode and turns
-  const remote = readRemote();
+  const remote = jobRemote();
   const { block: no, pct } = checkCanStart({ project, remote, deps, now: now.getTime() });
   if (no) throw new Stop(no.code, no.text);
   const useCarbon = Number.isFinite(pct) && pct >= remote.pace_stop_pct && canCarbonFallback({ hasFakeClaude: jobHasFakeClaude() });
@@ -215,7 +223,7 @@ export function reply(id, prompt, { deps = defaults(), now = Date.now() } = {}) 
   if (!m.session_id && !m.carbon_fallback) refuse(`Job ${id} has no session to continue.`);
   if (alive(m.runner_pid)) refuse(`Job ${id} is still running.`);   // never two runs on one session
   if (stopSwitchOn()) throw new Stop(3, 'The stop switch is on: no job runs until it is off.');
-  const pct = deps.pacePct(), remote = readRemote();
+  const pct = deps.pacePct(), remote = jobRemote();
   if (Number.isFinite(pct) && pct >= remote.pace_stop_pct && canCarbonFallback({ hasFakeClaude: jobHasFakeClaude() })) {
     m.carbon_fallback = true;
     m.provider = 'orchestrator-carbon-high';
@@ -532,7 +540,7 @@ export async function runJob(id) {
 
   // Legal wording: the newest top model the plan has (config/models.json "legal"), at xhigh effort, whatever model was picked.
   const c = modelConfig(), effort = c.legal_effort_job;
-  const deps = defaults(), remote = readRemote();
+  const deps = defaults(), remote = jobRemote();
   const paceOk = () => { const pct = deps.pacePct(); return !(Number.isFinite(pct) && pct >= remote.pace_stop_pct); };
   const note = text => { const cur = readMeta(id) || m; m.events = cur.events; appendEvents(m, [{ type: 'note', text }]); saveMeta(m); };
   const res = await runPicked('legal', async model => {

@@ -197,7 +197,7 @@ test('part B: a stuck pass makes one card, the next pass none, and a check-in cl
   assert.equal(c[0].from, 'watchkeeper');
   assert.equal(c[0].title, 'Gemini has not picked up work for 2 h');
   // P2-298: the schedule is the automation "Watchkeeper queue check"; the step says how to switch it on or set it up.
-  assert.equal(c[0].detail, '1 task waits. The Antigravity schedule has never checked in. Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.');
+  assert.equal(c[0].detail, '1 task waits. The Antigravity schedule has never checked in. In the Antigravity IDE, press Start the next task in a new chat in the W panel. In the Antigravity App, switch on "Watchkeeper queue check" under Automations (Set up for the App in the W panel).');
   assert.equal(s.watch().stuck.since, NOW.toISOString());
 
   const r2 = await inproc(s, () => W.check({ now: at(10 * MIN), config: CFG }));
@@ -364,8 +364,9 @@ test('part H: the reason sentence for other branch names both branches', async (
 
 // ---------------------------------------------------------------- after 3.10.0: Gemini turns that ended in an error
 // P2-298 changed both tails on purpose: no more /schedule timers in a chat; the automation "Watchkeeper queue check" is the schedule.
-const PLAIN_TAIL = 'Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.';
-const ERROR_TAIL = 'possibly its usage limit, which resets by itself. Open Antigravity; if "Watchkeeper queue check" is off under Automations, switch it on.';
+// P2-302 changed them again: the Antigravity IDE runs no automations, so the plain words name the W panel's Start button.
+const PLAIN_TAIL = 'In the Antigravity IDE, press Start the next task in a new chat in the W panel. In the Antigravity App, switch on "Watchkeeper queue check" under Automations (Set up for the App in the W panel).';
+const ERROR_TAIL = 'possibly its usage limit, which resets by itself. In the Antigravity App, check that "Watchkeeper queue check" is on under Automations.';
 test('after 3.10.0: the stuck alert words say that Gemini stopped with an error; without errors the plain words stay', () => {
   const base = { waitMs: 2 * HOUR, count: 1, checkinAt: at(-90 * MIN).getTime(), now: NOW.getTime() };
   const plain = W.stuckWords(base);

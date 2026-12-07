@@ -263,36 +263,93 @@ test('host: answer through the answer script, Later, money needs a second press,
     assert.equal(clip.length, 1);
   } finally { provider.stop(); Object.assign(cfg, saved); delete fakeVscode.env; delete fakeVscode.workspace.workspaceFolders; }
 });
-// P2-298: Copy Gemini prompt copies what `wk-dispatch prompt` prints, and only that. It runs plugin code, so an untrusted
-// workspace refuses it; a failing or missing script copies nothing.
-test('host: Copy Gemini prompt copies the queue check setup text', async () => {
+// P2-302: Start the next task copies the one-task prompt from `wk-dispatch next --json` and opens a new Gemini chat with the
+// IDE's own command; nothing is sent for the owner. The notice (queueTick) offers a waiting task once an hour, only in
+// Antigravity and a trusted folder. Set up for the App runs `wk-dispatch install`. Temp folders and a fake script only.
+test('host: Start the next task opens a new chat and copies the prompt; the notice offers a waiting task once an hour', async () => {
   const provider = registered['watchkeeper.panel'];
-  const saved = { ...cfg }, w = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-298-')), clip = [];
-  const plugin = path.join(w, 'plugin'), data = path.join(w, 'wk'), script = path.join(plugin, 'bin', 'wk-dispatch.mjs');
+  provider.stopQueueCheck();
+  const saved = { ...cfg }, w = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-302-')), clip = [], ran = [], notes = [];
+  const plugin = path.join(w, 'plugin'), data = path.join(w, 'wk'), script = path.join(plugin, 'bin', 'wk-dispatch.mjs'), mode = path.join(w, 'mode'), argsFile = path.join(w, 'args');
   fs.mkdirSync(path.join(plugin, 'bin'), { recursive: true }); fs.mkdirSync(data, { recursive: true });
   fs.writeFileSync(path.join(plugin, 'bin', 'wk-ledger.mjs'), 'process.exit(3);');
-  fs.writeFileSync(script, "console.log('Please set up ' + process.argv.slice(2).join(' ') + ' in ' + process.env.WK_HOME);");
+  fs.writeFileSync(script, `import fs from 'fs';
+const m = fs.readFileSync(${JSON.stringify(mode)}, 'utf8').trim();
+fs.appendFileSync(${JSON.stringify(argsFile)}, process.argv.slice(2).join(' ') + '\\n');
+if (process.argv[2] === 'install') { console.log('Wrote the file. Switch it on in the Antigravity App.'); process.exit(0); }
+if (m === 'idle') console.log(JSON.stringify({ ok: false, outcome: 'idle', reason: 'Nothing waits for Gemini.' }));
+else if (m === 'busy') console.log(JSON.stringify({ ok: false, outcome: 'busy', reason: 'Gemini is working on a task (t1).' }));
+else console.log(JSON.stringify({ ok: true, outcome: 'start', key: 'task:t1', item: { kind: 'task', id: 't1', title: 'Fix the login button' }, waiting: 1, model: 'gemini-4-hydrogen-high', prompt: 'Do t1 in ' + process.env.WK_HOME }));
+`);
+  const calls = () => fs.existsSync(argsFile) ? fs.readFileSync(argsFile, 'utf8').trim().split('\n') : [];
+  const cmds0 = { ...fakeVscode.commands }, win0 = { ...fakeVscode.window };
+  let ide = ['antigravity.startNewConversation', 'antigravity.toggleChatFocus'], pick = 'Start in a new chat';
   fakeVscode.env = { clipboard: { writeText: async t => { clip.push(t); } } };
+  fakeVscode.commands.getCommands = async () => ide;
+  fakeVscode.commands.executeCommand = async (...a) => { ran.push(a); };
+  fakeVscode.window.showInformationMessage = async (text, ...items) => { notes.push([text, ...items]); return items.length ? pick : undefined; };
   try {
     Object.assign(cfg, { pluginPath: plugin, dataDir: data });
     const view = fakeView();
     provider.resolveWebviewView(view);
     await until(() => view.posted.some(m => m.type === 'data'));
     const last = () => view.posted.filter(m => m.type === 'result').at(-1);
-    await view.send({ cmd: 'copyGeminiPrompt' });
-    assert.deepEqual(clip, [`Please set up prompt in ${data}`]);
-    assert.deepEqual([last().ok, last().where, last().text], [true, 'copy', 'Copied. In Antigravity, paste it into a new Gemini chat and send it. Then switch on "Watchkeeper queue check" under Automations.']);
-    fs.writeFileSync(script, "console.error('the record is broken'); process.exit(2);");
-    await view.send({ cmd: 'copyGeminiPrompt' });
-    assert.deepEqual([last().ok, last().where, last().text, clip.length], [false, 'copy', 'Could not make the Gemini prompt: the record is broken.', 1]);
-    fs.rmSync(script);
-    await view.send({ cmd: 'copyGeminiPrompt' });
-    assert.deepEqual([last().ok, last().text, clip.length], [false, 'Could not make the Gemini prompt: wk-dispatch.mjs is missing in the plugin folder.', 1]);
+    fs.writeFileSync(mode, 'start');
+    await view.send({ cmd: 'startNextTask' });
+    assert.deepEqual(clip, [`Do t1 in ${data}`]);
+    assert.deepEqual(ran, [['antigravity.startNewConversation'], ['antigravity.toggleChatFocus', 'focus']], 'a new chat, focused; nothing sent');
+    assert.deepEqual([last().ok, last().where], [true, 'copy']);
+    assert.match(last().text, /^A new Gemini chat is open and the prompt for "Fix the login button" is copied\. In the chat, choose Gemini 4 Hydrogen High in the model menu, then paste it \((Cmd|Ctrl)\+V\) and send\.$/);
+    assert.deepEqual(calls(), ['next --json']);
+    fs.writeFileSync(mode, 'idle');
+    await view.send({ cmd: 'startNextTask' });
+    assert.deepEqual([last().ok, last().text, clip.length], [true, 'Nothing waits for Gemini.', 1]);
+    fs.writeFileSync(mode, 'busy');
+    await view.send({ cmd: 'startNextTask' });
+    assert.deepEqual([last().ok, last().text, clip.length], [false, 'Gemini is working on a task (t1).', 1]);
+    // outside Antigravity: the prompt is copied and the text says to open a chat
+    ide = []; ran.length = 0; fs.writeFileSync(mode, 'start');
+    await view.send({ cmd: 'startNextTask' });
+    assert.deepEqual(ran, []);
+    assert.match(last().text, /^The prompt for "Fix the login button" is copied\. Open a new Gemini chat in Antigravity, choose Gemini 4 Hydrogen High in the model menu/);
+    await view.send({ cmd: 'installQueueCheck' });
+    assert.deepEqual([last().ok, last().where, last().text], [true, 'copy', 'Wrote the file. Switch it on in the Antigravity App.']);
+    // the notice: only in Antigravity, once an hour per task; Start opens the chat, Later does nothing
+    clip.length = 0; ran.length = 0;
+    const before = calls().length;
+    await provider.queueTick();
+    assert.deepEqual([notes.length, calls().length], [0, before], 'outside Antigravity the queue is not even read');
+    ide = ['antigravity.startNewConversation'];
+    await provider.queueTick();
+    assert.deepEqual(notes[0], ['A task waits for Gemini: "Fix the login button". Start it in a new chat?', 'Start in a new chat', 'Later']);
+    assert.deepEqual(ran, [['antigravity.startNewConversation']]);
+    assert.deepEqual(clip, [`Do t1 in ${data}`]);
+    assert.match(notes[1][0], /^A new Gemini chat is open and the prompt for "Fix the login button" is copied\./);
+    await provider.queueTick();
+    assert.equal(notes.length, 2, 'the same task is not offered again within the hour');
+    // P2-302 review: the offers live in one file for all Antigravity windows; another window (its own memory empty) waits too
+    const offers = path.join(data, 'gemini', 'panel-offered.json');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(offers, 'utf8'))), ['task:t1']);
+    assert.equal(fs.statSync(offers).mode & 0o777, 0o600);
+    provider.offered.clear();
+    await provider.queueTick();
+    assert.equal(notes.length, 2, 'another window does not offer the same task within the hour');
+    fs.rmSync(offers); pick = 'Later'; ran.length = 0;
+    await provider.queueTick();
+    assert.deepEqual([notes.length, ran.length, clip.length], [3, 0, 1]);
+    provider.offered.clear(); fs.rmSync(offers); fs.writeFileSync(mode, 'idle');
+    await provider.queueTick();
+    assert.equal(notes.length, 3, 'nothing waits: no notice');
+    fs.writeFileSync(mode, 'start'); provider.offered.clear();
     fakeVscode.workspace.isTrusted = false;
-    fs.writeFileSync(script, "console.log('x');");
-    await view.send({ cmd: 'copyGeminiPrompt' });
-    assert.deepEqual([last().ok, last().where, clip.length], [false, 'copy', 1]);
-  } finally { fakeVscode.workspace.isTrusted = true; provider.stop(); Object.assign(cfg, saved); delete fakeVscode.env; }
+    const n0 = calls().length;
+    await provider.queueTick();
+    await view.send({ cmd: 'startNextTask' });
+    assert.deepEqual([notes.length, calls().length, last().ok], [3, n0, false], 'an untrusted folder runs nothing');
+  } finally {
+    fakeVscode.workspace.isTrusted = true; provider.stop(); Object.assign(cfg, saved); delete fakeVscode.env;
+    fakeVscode.commands = cmds0; fakeVscode.window = win0;
+  }
 });
 function D2() { return require('../src/data'); }
 
@@ -313,7 +370,7 @@ function hostileFixture(prefix) {
   return { w, ws, orch, plugin, data, runs };
 }
 const RUN_MESSAGES = [{ cmd: 'answerQuestion', n: '3', useRecommended: true }, { cmd: 'answerQuestion', n: '3', text: 'yes' }, { cmd: 'decideSuggestion', id: 'S-20261114-100000-abcd', choice: 'ok' },
-  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'copyGeminiPrompt' }, { cmd: 'undoTask', id: '20261130-120001-aaaa', confirmed: true }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
+  { cmd: 'addTask', title: 'Fix it', text: 'x', kind: 'auto' }, { cmd: 'installAsk' }, { cmd: 'startNextTask' }, { cmd: 'installQueueCheck' }, { cmd: 'undoTask', id: '20261130-120001-aaaa', confirmed: true }, { cmd: 'jobStart', project: 'site', prompt: 'hi', model: 'sonnet', mode: 'plan' },
   { cmd: 'jobReply', job: 'J-20261114-1000-abcd', prompt: 'hi' }, { cmd: 'jobStop', job: 'J-20261114-1000-abcd' }, { cmd: 'trustKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'rejectKey', id: 'AAAAAAAAAAAAAAAA' }, { cmd: 'remoteOn' }, { cmd: 'remoteOff' },
   { cmd: 'repromptRewrite', draft: 'fix bug', target: 'antigravity', mode: 'balanced', skills: '' }, { cmd: 'repromptSend', text: 'fix bug', target: 'antigravity' }, { cmd: 'orchestrateRun', prompt: 'check logs', prefer: 'auto' }, { cmd: 'skillsSync' },
   { cmd: 'chatDraft', prompt: 'fix bug', confirmBeforeGo: true }, { cmd: 'chatConfirm', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' }, { cmd: 'chatSendToIde', sessionId: 'WKS-20261122-120000-abcd', turnId: 'T-123456', repromptedText: 'fix' },
@@ -325,7 +382,7 @@ const RUN_MESSAGES = [{ cmd: 'answerQuestion', n: '3', useRecommended: true }, {
   // P2-278: the API keys box (save, check, remove) runs something too, so an untrusted folder refuses it
   { cmd: 'apiKeySave', provider: 'gemini', key: 'AIza' + 'FAKE' + 'x'.repeat(31) }, { cmd: 'apiKeyCheck', provider: 'claude' }, { cmd: 'apiKeyRemove', provider: 'gemini' },
   // P2-295: Go-ahead to all approves cards, so an untrusted folder refuses it
-  { cmd: 'approveAll' }];
+  { cmd: 'approveAll' }, { cmd: 'radarDismiss', id: 'gh:acme/graph-tool' }];
 
 // Copy review must 7: a workspace's own orchestration/nx is never run, and its questions are not listed; only remote.json names that folder.
 test('a workspace that ships orchestration/nx: its questions are not listed and its nx never runs', async () => {

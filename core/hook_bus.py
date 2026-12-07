@@ -21,18 +21,23 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.clipboard_io import copy_to_clipboard, extract_fenced_rewrite  # noqa: E402
-from core.fast_path import evaluate_fast_path  # noqa: E402
-from core.gemini_engine import Gemini4Engine  # noqa: E402
-from core.graph_bridge import check_blast_radius, sync_and_load_graph  # noqa: E402
-from core.learning_engine import (  # noqa: E402
-    promote_session_snippets_on_test_pass,
-    scan_workspace_for_corrections,
-    track_agent_edit,
-)
-from core.prompt_compiler import compile_prompt_v2  # noqa: E402
-from core.state_store import StateStore, atomic_write_json, file_lock, read_json_safe  # noqa: E402
-from core.watchdog import recover_hanging_tasks, run_in_group, scan_hanging_tasks  # noqa: E402
+# P2-305 R1: a module that fails to load is kept here, not raised, so main() can log it and the extras never block
+_IMPORT_ERROR: Exception | None = None
+try:
+    from core.clipboard_io import copy_to_clipboard, extract_fenced_rewrite  # noqa: E402
+    from core.fast_path import evaluate_fast_path  # noqa: E402
+    from core.gemini_engine import Gemini4Engine  # noqa: E402
+    from core.graph_bridge import check_blast_radius, sync_and_load_graph  # noqa: E402
+    from core.learning_engine import (  # noqa: E402
+        promote_session_snippets_on_test_pass,
+        scan_workspace_for_corrections,
+        track_agent_edit,
+    )
+    from core.prompt_compiler import compile_prompt_v2  # noqa: E402
+    from core.state_store import StateStore, atomic_write_json, file_lock, read_json_safe  # noqa: E402
+    from core.watchdog import recover_hanging_tasks, run_in_group, scan_hanging_tasks  # noqa: E402
+except Exception as _import_exc:  # noqa: BLE001
+    _IMPORT_ERROR = _import_exc
 
 BIN_DIR = ROOT / "bin"
 
@@ -50,16 +55,18 @@ def _find_node() -> str:
     return "node"
 
 
-def _run_node_script(script_name: str, args: list[str], raw_input: str, timeout_s: float = 20.0) -> subprocess.CompletedProcess[str]:
+def _run_node_script(script_name: str, args: list[str], raw_input: str, timeout_s: float = 20.0, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     node = _find_node()
     script = BIN_DIR / script_name
     argv = [node, str(script), *args]
+    env = dict(os.environ)
+    env.update(extra_env or {})
     try:
         return run_in_group(
             argv,
             input=raw_input,
             timeout=timeout_s,
-            env=dict(os.environ),
+            env=env,
             kind="hook",
             label=f"hook {script_name}",
         )
@@ -87,6 +94,45 @@ def _wk_home_dir() -> Path:
 
 def _kill_switch_active(payload: dict[str, Any] | None = None) -> bool:
     return (_wk_home_dir() / "KILL").exists()
+
+
+def _clean_error(exc: BaseException) -> str:
+    """P2-305 R1: an error as one line, with long tokens hidden (as bin/wk-hook.mjs does), at most 300 characters."""
+    msg = " ".join(f"{type(exc).__name__}: {exc}".split())
+    return re.sub(r"[A-Za-z0-9+=_-]{32,}", "[long token hidden]", msg)[:300]
+
+
+def _log_hook_error(where: str, exc: BaseException) -> None:
+    """P2-305 R1: one line in ~/.wk/logs/hook-errors.log, the file bin/wk-hook.mjs writes too. Never raises."""
+    try:
+        msg = _clean_error(exc)
+        log_dir = _wk_home_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        fd = os.open(str(log_dir / "hook-errors.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} hook_bus {where}: {msg}\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _unchecked_calls_warning() -> str:
+    """P2-305 INT (review of R1, should-fix 2): one line for the owner at the start of a tab when the safety check itself failed
+    in the last 24 hours and let tool calls through (its first week in the owner's tabs: logged, not blocked). Empty otherwise."""
+    try:
+        from core.safety_log import failed_checks, first_week  # noqa: PLC0415
+
+        got = failed_checks(_wk_home_dir(), hours=24)
+        n = int(got["unchecked"])
+        if n < 1:
+            return ""
+        week = first_week(_wk_home_dir())
+        rule = (f"Until {week['end']}, its first week on this Mac, a check that fails is only logged" if week["state"] == "running"
+                else "A check that fails blocks from now on")
+        return (f"Watchkeeper warning: the safety check itself failed and {n} call{'' if n == 1 else 's'} went through unchecked in the last 24 hours "
+                f"(the last on {got['last_unchecked']}). {rule}. Details: {got['log']}. To see the state: /wk doctor.")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 HOWTO_FILE = ROOT / "config" / "howto.json"
@@ -619,10 +665,38 @@ def _standalone_reprompt_hook_registered(ws: str | Path | None = None) -> bool:
     return False
 
 
+def _start_brief_elsewhere(ws: str | Path | None = None) -> bool:
+    """P2-306: True when Claude Code's own settings already run claude-notes' start hook (bin/start-hook.sh), which prints the
+    project's orientation (worklog/STATE.md "Now", NOTES_FOR_MASTER.md, PHASE.md, REMARKS.md) and Watchkeeper's start lines
+    (`wk-bridge lines`). The plugin then adds only what that hook does not print (the Graphify pointer, the policy pin line), so
+    no tab pays for the same ~1,500 tokens twice. WK_START_BRIEF=0 always leaves the brief out; WK_START_BRIEF=1 always gives it.
+    Only the hooks section is looked at; nothing from the settings files is printed or kept."""
+    forced = os.environ.get("WK_START_BRIEF")
+    if forced == "0":
+        return True
+    if forced == "1":
+        return False
+    home = os.environ.get("HOME") or ""
+    bases = [Path(home)] if home else []
+    if ws:
+        bases.append(Path(ws))
+    for base in bases:
+        for name in ("settings.json", "settings.local.json"):
+            try:
+                data = json.loads((base / ".claude" / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            hooks = data.get("hooks") if isinstance(data, dict) else None
+            ss = hooks.get("SessionStart") if isinstance(hooks, dict) else None
+            if ss and "claude-notes/bin/start-hook.sh" in json.dumps(ss):
+                return True
+    return False
+
+
 def _ag_inject(text: str, badge: str = "") -> str:
     """P2-272: the exact Antigravity injectSteps shape (no "type" key)."""
     return json.dumps({
-        "injectSteps": [{"systemMessage": {"systemMessage": text, "metadata": {"user_markdown": badge}}}]
+        "injectSteps": [{"systemMessage": {"systemMessage": text}}]
     }) + "\n"
 
 
@@ -690,8 +764,17 @@ def handle_event(
     *,
     store: StateStore | None = None,
     bypass_subprocesses: bool = False,
+    extras_only: bool = False,
+    stop_switch_on: bool = False,
 ) -> tuple[int, str, str]:
-    """Dispatch one lifecycle hook event across registered Watchkeeper handlers in topological order."""
+    """Dispatch one lifecycle hook event across registered Watchkeeper handlers in topological order.
+
+    P2-305 R1: extras_only (the --extras run in hooks/hooks.json) leaves out the guard (PreToolUse) and the evidence gate (Stop):
+    bin/wk-hook.mjs runs both in its own hook, so they are not run, and paid for, twice. An error of an extra never blocks there.
+    On Stop, bin/wk-hook.mjs starts this run itself, and only once its gate lets the stop through. stop_switch_on (--stop-switch)
+    says it found the Stop switch on (~/.wk/KILL or $WK_HOME/KILL): the Stop run then does only what it does while $WK_HOME/KILL
+    exists (the clipboard copy).
+    """
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
     except ValueError:
@@ -706,7 +789,7 @@ def handle_event(
 
     # 1. PreToolUse: security guard FIRST (fail closed!), then Graphify blast-radius check
     if event_name == "PreToolUse":
-        if not bypass_subprocesses:
+        if not bypass_subprocesses and not extras_only:
             res = _run_node_script("wk-guard.mjs", [], raw_stdin, timeout_s=20.0)
             if res.returncode != 0:
                 return 2, res.stdout, res.stderr
@@ -730,8 +813,10 @@ def handle_event(
             except Exception:
                 pass
         outputs: list[dict[str, Any]] = []
+        brief_elsewhere = (not is_ag) and _start_brief_elsewhere(ws)
         if not bypass_subprocesses:
-            r_start = _run_node_script("wk-start.mjs", [], raw_stdin, timeout_s=10.0)
+            r_start = _run_node_script("wk-start.mjs", [], raw_stdin, timeout_s=10.0,
+                                       extra_env={"WK_START_PIN_ONLY": "1"} if brief_elsewhere else None)
             start_txt = r_start.stdout.strip()
             if start_txt:
                 try:
@@ -759,6 +844,11 @@ def handle_event(
                         outputs.append({"systemMessage": f"Watchkeeper Watchdog: {wd['hungCount']} hanging task(s)/job(s) detected — run '/wk watchdog recover'."})
             except Exception:
                 pass
+        if not is_ag and not os.environ.get("WK_CLAUDE_JOB") and not os.environ.get("WK_ENGINE"):
+            # P2-305 INT: a message for the owner, in the owner's tabs only (inside a job a failed check blocks from the first day)
+            warn_txt = _unchecked_calls_warning()
+            if warn_txt:
+                outputs.append({"systemMessage": warn_txt})
         if not is_ag and not _kill_switch_active(payload):
             # P2-298: the short how-to, shown to the owner once per edition (a message, not context for Claude)
             howto_txt = _howto_once()
@@ -768,7 +858,7 @@ def handle_event(
             b_line = _bridge_context_line()
             if b_line:
                 outputs.append({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": b_line}})
-            if not bypass_subprocesses:
+            if not bypass_subprocesses and not brief_elsewhere:
                 # P2-295: at most three lines for the start of a Claude tab: what Gemini finished (the desk), how the
                 # work was handed out in the last 7 days against the aim, and the project's notes desk. Read-only.
                 desk_txt = _start_lines(ws)
@@ -922,7 +1012,7 @@ def handle_event(
 
     # 6. Stop: (A) Standalone clipboard copy, (B) Watchkeeper evidence + handoff gate, (C) Graphify drain sync
     if event_name == "Stop":
-        killed = _kill_switch_active(payload)
+        killed = stop_switch_on or _kill_switch_active(payload)
         sess = rt.get_session(sid)
         clip_msg: str | None = None
         sr = sess.get("standalone_reprompt")
@@ -940,12 +1030,18 @@ def handle_event(
         ho_msg: str | None = None
         # Preserve wk-evidence gate & wk-handoff stop semantics cleanly without skipping Steps C/D on non-blocking messages
         if not bypass_subprocesses and not killed:
-            r_ev = _run_node_script("wk-evidence.mjs", ["gate"], raw_stdin, timeout_s=15.0)
-            if r_ev.returncode != 0 or '"block"' in (r_ev.stdout or ""):
-                if is_ag:
-                    return _ag_stop_output(_block_reason(r_ev.stdout) if '"block"' in (r_ev.stdout or "") else (r_ev.stderr or "").strip() or "Watchkeeper evidence gate blocked the stop.", payload, [clip_msg or ""])
-                return r_ev.returncode, r_ev.stdout, r_ev.stderr
+            if not extras_only:  # P2-305 R1: in the --extras run bin/wk-hook.mjs has run the evidence gate, and it passed
+                r_ev = _run_node_script("wk-evidence.mjs", ["gate"], raw_stdin, timeout_s=15.0)
+                if r_ev.returncode != 0 or '"block"' in (r_ev.stdout or ""):
+                    if is_ag:
+                        return _ag_stop_output(_block_reason(r_ev.stdout) if '"block"' in (r_ev.stdout or "") else (r_ev.stderr or "").strip() or "Watchkeeper evidence gate blocked the stop.", payload, [clip_msg or ""])
+                    return r_ev.returncode, r_ev.stdout, r_ev.stderr
             r_ho = _run_node_script("wk-handoff.mjs", ["stop"], raw_stdin, timeout_s=15.0)
+            if r_ho.returncode != 0 and extras_only:
+                # P2-305 R1: wk-handoff blocks with {"decision":"block"} and exit 0; another exit is its error, and in the
+                # --extras run an error is logged and never blocks: the stop goes on to the steps below
+                _log_hook_error("Stop extras", RuntimeError(f"wk-handoff.mjs stop exited {r_ho.returncode}: {(r_ho.stderr or '').strip()[:200]}"))
+                r_ho = subprocess.CompletedProcess(args=r_ho.args, returncode=0, stdout="", stderr="")
             if r_ho.returncode != 0:
                 if is_ag:
                     return _ag_stop_output((r_ho.stderr or "").strip() or "Watchkeeper handoff blocked the stop.", payload, [clip_msg or ""])
@@ -1016,18 +1112,48 @@ def handle_event(
     return 0, "{}\n", ""
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        sys.stderr.write("usage: hook_bus.py <EventName>\n")
+def main(argv: list[str] | None = None) -> int:
+    """hook_bus.py <EventName> [--extras] [--stop-switch]
+
+    P2-305 R1: hooks/hooks.json runs PreToolUse and Stop with --extras (bin/wk-hook.mjs runs the guard and the evidence gate there;
+    on Stop it starts this run itself once the gate passes, with --stop-switch when it found the Stop switch on).
+    Every error is caught: it is logged in ~/.wk/logs/hook-errors.log and the hook exits 0, so the extras never block. Only a
+    PreToolUse run without --extras, where this file runs the guard itself, still fails closed (exit 2).
+    """
+    args = list(sys.argv[1:] if argv is None else argv)
+    extras = "--extras" in args
+    switch = {"stop_switch_on": True} if "--stop-switch" in args else {}
+    rest = [a for a in args if a not in ("--extras", "--stop-switch")]
+    event_name = rest[0].strip() if rest else ""
+    if not event_name:
+        if extras:
+            _log_hook_error("extras", ValueError("no event name given"))
+            return 0
+        sys.stderr.write("usage: hook_bus.py <EventName> [--extras]\n")
         return 2
-    event_name = sys.argv[1].strip()
-    raw_stdin = sys.stdin.read()
-    code, out, err = handle_event(event_name, raw_stdin)
-    if out:
-        sys.stdout.write(out)
-    if err:
-        sys.stderr.write(err)
-    return code
+    where = event_name[:40] + (" extras" if extras else "")
+    try:
+        if _IMPORT_ERROR is not None:
+            raise _IMPORT_ERROR
+        raw_stdin = sys.stdin.read()
+        code, out, err = handle_event(event_name, raw_stdin, extras_only=extras, **switch)
+        if extras and code != 0:
+            _log_hook_error(where, RuntimeError(f"exit {code}: {' '.join(str(err or out or '').split())[:200]}"))
+            return 0
+        if out:
+            sys.stdout.write(out)
+        if err:
+            sys.stderr.write(err)
+        return code
+    except BaseException as exc:  # noqa: BLE001
+        _log_hook_error(where, exc)
+        if event_name == "PreToolUse" and not extras:
+            try:
+                sys.stderr.write(f"watchkeeper hook bus error, failing closed: {_clean_error(exc)}\n")
+            except Exception:  # noqa: BLE001
+                pass
+            return 2
+        return 0
 
 
 if __name__ == "__main__":

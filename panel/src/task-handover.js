@@ -110,20 +110,38 @@ async function takeQueuedTask(pluginPath, dataDir, { taskId = '', modelUsed = 'g
   return { ok: true, code: 0, meta, taskMarkdown, error: '' };
 }
 
-// P2-298: the text the Copy Gemini prompt button copies, from `wk-dispatch prompt` in this plugin folder. That command only
-// reads (the approvals record, the queue, the folders of an older Desk automation) and starts nothing.
-async function geminiSetupPrompt(pluginPath, dataDir, { nodeBin } = {}) {
+// P2-302: what the W panel needs from `wk-dispatch` in this plugin folder. `next --json` only reads (the queue, the Stop
+// switch, the in-flight tasks) and starts nothing; `install` writes the Antigravity App's automation file when the owner
+// presses Set up for the App (it backs up a different earlier file and never touches anything else).
+async function runDispatch(pluginPath, dataDir, args, { nodeBin } = {}) {
   const script = path.join(pluginPath, 'bin', 'wk-dispatch.mjs');
-  if (!fs.existsSync(script)) return { ok: false, text: '', error: 'wk-dispatch.mjs is missing in the plugin folder' };
-  const r = await execFileAsync(nodeBin || process.execPath, [script, 'prompt'], {
+  if (!fs.existsSync(script)) return { ok: false, out: '', error: 'wk-dispatch.mjs is missing in the plugin folder' };
+  const r = await execFileAsync(nodeBin || process.execPath, [script, ...args], {
     cwd: pluginPath,
     env: buildNodeEnv(dataDir),
     timeoutMs: 20000,
     maxBuffer: 512 * 1024,
   });
-  const text = r.stdout.trim();
-  if (!r.ok || !text) return { ok: false, text: '', error: (r.stderr.trim() || `wk-dispatch prompt exited ${r.code}`).split('\n')[0].slice(0, 200) };
-  return { ok: true, text, error: '' };
+  const out = r.stdout.trim();
+  if (!r.ok || !out) return { ok: false, out: '', error: (r.stderr.trim() || `wk-dispatch ${args[0]} exited ${r.code}`).split('\n')[0].slice(0, 200) };
+  return { ok: true, out, error: '' };
+}
+
+// The next item Gemini would take, with its one-task prompt and model; { ok: false, reason } when nothing can start now.
+async function dispatchNext(pluginPath, dataDir, opts = {}) {
+  const r = await runDispatch(pluginPath, dataDir, ['next', '--json'], opts);
+  if (!r.ok) return { ok: false, error: r.error };
+  let n; try { n = JSON.parse(r.out); } catch { return { ok: false, error: 'wk-dispatch next printed no JSON' }; }
+  if (!n || typeof n !== 'object') return { ok: false, error: 'wk-dispatch next printed no JSON' };
+  if (n.ok !== true) return { ok: false, outcome: String(n.outcome || ''), reason: String(n.reason || '').slice(0, 300) };
+  if (typeof n.prompt !== 'string' || !n.prompt.trim() || !n.item || typeof n.key !== 'string') return { ok: false, error: 'wk-dispatch next gave no prompt' };
+  return { ok: true, outcome: String(n.outcome), key: n.key, item: { kind: String(n.item.kind || ''), id: String(n.item.id || ''), title: String(n.item.title || '').slice(0, 200) },
+    model: typeof n.model === 'string' ? n.model.slice(0, 80) : '', prompt: n.prompt };
+}
+
+async function installQueueCheck(pluginPath, dataDir, opts = {}) {
+  const r = await runDispatch(pluginPath, dataDir, ['install'], opts);
+  return r.ok ? { ok: true, text: r.out.split('\n')[0].slice(0, 600), error: '' } : { ok: false, text: '', error: r.error };
 }
 
 async function finishTakenTask(pluginPath, dataDir, { taskId, modelUsed = 'gemini-pro-orchestrator', note = '', nodeBin } = {}) {
@@ -375,7 +393,8 @@ module.exports = {
   collectWorkspaceSnapshot,
   takeQueuedTask,
   finishTakenTask,
-  geminiSetupPrompt,
+  dispatchNext,
+  installQueueCheck,
   buildTakeTaskExecutionPrompt,
   buildClaudeTakeoverPrompt,
   publishSharedHandoff,

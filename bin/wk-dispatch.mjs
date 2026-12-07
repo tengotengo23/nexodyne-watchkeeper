@@ -1,15 +1,22 @@
 #!/usr/bin/env node
-// Watchkeeper's queue check (P2-298). The owner's Antigravity automation "Watchkeeper queue check" (a schedule sidecar that
-// Gemini writes when the owner pastes the Copy Gemini prompt text, and that the owner switches on) runs this file on its
-// schedule. It reads Watchkeeper's own files and spends no Gemini tokens. Only when work waits for Gemini does it start one
+// Watchkeeper's queue check (P2-298). The owner's Antigravity App automation "Watchkeeper queue check" (a schedule sidecar
+// that `wk-dispatch install` writes, P2-302, and that the owner switches on) runs this file on its schedule. The Antigravity
+// IDE runs no automations: there the W panel reads `wk-dispatch next` and the owner's click opens a new chat. It reads Watchkeeper's own files and spends no Gemini tokens. Only when work waits for Gemini does it start one
 // Gemini conversation with Antigravity's own agentapi command: once per waiting item, then again only after a growing wait
 // while the item still waits (25, 55, 115, 235, then every 355 minutes), so an item Gemini cannot take never loops.
 // Claude Code and Watchkeeper's own processes never start a conversation with it (the CLAUDECODE guard); tests point
 // WK_AGENTAPI at a fake.
 //   wk-dispatch --from-automation    the automation's run: decide, start at most one conversation, write bridge/dispatch-last
 //   wk-dispatch --dry-run [--json]   what a run would do now; writes nothing and starts nothing
-//   wk-dispatch prompt               the text to paste into a Gemini chat to set up the automation (Copy Gemini prompt)
+//   wk-dispatch next [--json]        what the W panel's Start button sends (P2-302): the next item and its one-task prompt
+//                                    for a NEW chat that the owner opens and sends; reads only, starts nothing
+//   wk-dispatch install [--dry-run]  writes the automation file for the Antigravity App (P2-302: a script, so setting it up
+//                                    costs no Gemini tokens); the owner switches it on in the App. The Antigravity IDE runs
+//                                    no automations: there the W panel checks the queue and the owner starts each chat.
+//   wk-dispatch prompt               older: the text that asked Gemini to write the automation file (use install)
 //   wk-dispatch status [--json]      the last run in one line
+// P2-302: every task runs in its own new chat (config max_tasks_per_run 1), and a task's route model never runs at
+// XHigh here (noXhigh), because a long chat re-reads its whole history on every step.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,7 +45,7 @@ const TIER_REFUSED = /unsupported model|must be one of/i;
 const CONV_ID = /Conversation ID:\s*([A-Za-z0-9._:-]{1,80})/;
 const DEFAULT_SCHEDULE = '*/30 9-21 * * *';
 export const GUARD_MSG = 'wk-dispatch: only the owner\'s Antigravity automation "Watchkeeper queue check" starts Gemini chats. Claude Code never does; use --dry-run to see what it would do.';
-const USAGE = 'usage: wk-dispatch --from-automation | --dry-run [--json] | prompt | status [--json]';
+const USAGE = 'usage: wk-dispatch --from-automation | --dry-run [--json] | next [--json] | install [--dry-run] | prompt | status [--json]';
 
 // ---------------------------------------------------------------- what waits
 const staleMs = () => { const v = Number(process.env.WK_TASK_STALE_MS ?? 45 * 60e3); return Number.isFinite(v) && v > 0 ? v : 45 * 60e3; };
@@ -74,11 +81,14 @@ export function waitingItems(now = new Date(), all = listTasks(), c = config()) 
 export const waitMinutes = attempts => RETRY_MIN[Math.min(Math.max(Number(attempts) || 1, 1), RETRY_MIN.length) - 1];
 const hhmm = ms => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 const tierFor = item => (LIGHT_KINDS.has(item.work) ? 'flash' : 'pro');
+// P2-302: queued work never runs at XHigh (181 XHigh turns in long chats spent most of the owner's quota, 29 Nov to 1 Dec).
+// Only a model chosen by the route is lowered; a model the owner sets in dispatch.model is used as it is.
+export const noXhigh = m => (typeof m === 'string' ? m.replace(/-xhigh$/i, '-high') : m);
 export function modelFor(item, c = config(), d = dispatchConf(c)) {
   if (d.model !== 'route') return d.model;
-  if (item.kind === 'task') return SAFE_MODEL.test(item.model) ? item.model : tierFor(item);
+  if (item.kind === 'task') return SAFE_MODEL.test(item.model) ? noXhigh(item.model) : tierFor(item);
   const code = c && c.routes && c.routes.code && c.routes.code.model;
-  return typeof code === 'string' && SAFE_MODEL.test(code) ? code : 'pro';
+  return typeof code === 'string' && SAFE_MODEL.test(code) ? noXhigh(code) : 'pro';
 }
 
 // The decision, in take's own order of checks. outcome: stopped | busy | idle | wait | start. Reads only.
@@ -91,7 +101,10 @@ export function decide({ now = new Date(), c = config(), all = listTasks(), reco
   const d = dispatchConf(c), alive = aliveInFlight(all, now);
   if (alive.length >= d.parallel) return { outcome: 'busy', reason: alive.length === 1 ? `Gemini is working on a task (${alive[0].id}).` : `Gemini is working on ${alive.length} tasks.`, items };
   const t0 = now.getTime();
-  if (all.some(t => { const at = Date.parse(t.done_at || ''); return Number.isFinite(at) && at <= t0 && t0 - at < DONE_GRACE_MS; }))
+  // The grace serves runs that take several tasks. With one task per run (max_tasks_per_run 1, P2-302) a run that
+  // finished its task stops, so the next task may start at once (P2-302 review).
+  const perRun = Number(c && c.max_tasks_per_run);
+  if (perRun > 1 && all.some(t => { const at = Date.parse(t.done_at || ''); return Number.isFinite(at) && at <= t0 && t0 - at < DONE_GRACE_MS; }))
     return { outcome: 'busy', reason: 'A Gemini run finished a task in the last 3 minutes and may take the next one itself.', items };
   const item = items[0], rec = records[item.key];
   if (rec && Number(rec.attempts) >= 1) {
@@ -135,7 +148,7 @@ export function startConversation(bin, { model, title, prompt }, { timeoutMs = S
 }
 
 // ---------------------------------------------------------------- the prompts the conversations start with
-export const TASK_PROMPT = 'Watchkeeper\'s queue check started this conversation because a task waits for you: "<ITEM_TITLE>". Follow the Desk rules: <desk_rules>. Take the first task with /wk-take-task --run new (without the skill: `<NODE> <ABS>/bin/wk-task.mjs take --run new`). If it exits 5 (nothing to take), reply \'Nothing queued.\' and stop. Read the brief whole, do the work in its worktree, and finish it with `<NODE> <ABS>/bin/wk-task.mjs done <id> --note "<one line>"`. Then run /wk-take-task --run <run id> again: it gives the next task while this run\'s budget of about <budget> minutes lasts, and it tells you to stop when the budget is used, too many tasks are taken at once (exit 7), a daily cap is set and reached, or nothing waits. Watchkeeper merges verified work by itself under the merge policy; you never merge, commit or push. Never run agy or agentapi.';
+export const TASK_PROMPT = 'Watchkeeper\'s queue check started this conversation because a task waits for you: "<ITEM_TITLE>". Follow the Desk rules: <desk_rules>. Take the first task with /wk-take-task --run new (without the skill: `<NODE> <ABS>/bin/wk-task.mjs take --run new`). If it exits 5 (nothing to take), reply \'Nothing queued.\' and stop. Read the brief whole, do the work in its worktree, and finish it with `<NODE> <ABS>/bin/wk-task.mjs done <id> --note "<one line>"`. This chat is for this one task: after wk-task done, reply with one line and stop. Do not take another task here; Watchkeeper starts a new chat for the next one, so no chat grows long. Watchkeeper merges verified work by itself under the merge policy; you never merge, commit or push. Never run agy or agentapi.';
 export const HANDOFF_PROMPT = 'Watchkeeper\'s queue check started this conversation because Claude Code handed work to you in <REPO>: "<ITEM_TITLE>". Run `<NODE> <ABS>/bin/wk-takeover.mjs brief --handoff --engine antigravity --consume` with <REPO> as its working folder; never add --cwd (it is refused). If it exits 5, the handoff was already taken: reply \'Nothing queued.\' and stop. Otherwise follow the brief as /wk-take-task section 6 says: continue the work in that folder and test it. When you hand the work back, publish a handoff with `<NODE> <ABS>/bin/wk-takeover.mjs publish --from antigravity --to claude`, run from that folder. You never merge or push. Never run agy or agentapi.';
 const NO_RULES = 'judge the work against the project\'s own rules and code first, and do only what is right and safe.';
 
@@ -206,14 +219,63 @@ export function runOnce({ now = new Date(), env = process.env, startTimeoutMs = 
 export function statusOf(now = new Date()) {
   const j = readJSON(lastFile(), null), at = j ? Date.parse(j.time) : NaN;
   if (!j || !Number.isFinite(at)) {
-    return { set_up: false, last: null, line: 'Queue check: no run yet. To set it up, press Copy Gemini prompt in the W panel, send it in a new Gemini chat in Antigravity, then switch on "Watchkeeper queue check" under Automations.' };
+    return { set_up: false, last: null, line: 'Queue check: no automation run yet. The Antigravity IDE runs no automations: there the W panel tells you when a task waits and opens a new chat for it. In the Antigravity App, run wk-dispatch install, then switch on "Watchkeeper queue check" under Automations.' };
   }
   const sameDay = new Date(at).toDateString() === now.toDateString();
   const when = sameDay ? hhmm(at) : `${new Date(at).toISOString().slice(0, 10)} ${hhmm(at)}`;
   return { set_up: true, last: j, line: `Queue check: last ran ${when}. ${describe(j)}` };
 }
 
-// ---------------------------------------------------------------- the setup text (Copy Gemini prompt)
+// ---------------------------------------------------------------- the W panel's Start button (P2-302)
+// What the owner's click sends: the first waiting item and its one-task prompt, for a new chat the owner opens and sends
+// (the panel uses the IDE's own New Conversation command). Reads only and starts nothing: the owner sends every chat.
+// ok is false when nothing may start now (the Stop switch, a task in progress, the daily cap, nothing waiting).
+export function nextFor({ now = new Date(), c = config(), all = listTasks(), records } = {}) {
+  if (!records) { const prev = readJSON(lastFile(), null); records = prev && prev.items && typeof prev.items === 'object' && !Array.isArray(prev.items) ? prev.items : {}; }
+  const d = decide({ now, c, all, records });
+  if (d.outcome !== 'start' && d.outcome !== 'wait') {
+    return { ok: false, outcome: d.outcome, reason: d.outcome === 'idle' ? 'Nothing waits for Gemini.' : (d.reason || describe(d)) };
+  }
+  const item = d.item;
+  return { ok: true, outcome: d.outcome, key: item.key, item: { kind: item.kind, id: item.id, title: item.title }, waiting: d.items.length,
+    model: d.model || modelFor(item, c), title: titleFor(item), prompt: promptFor(item, c) };
+}
+
+// ---------------------------------------------------------------- install (the Antigravity App's automation, P2-302)
+export const sidecarFile = (home = os.homedir()) => path.join(home, '.gemini', 'config', 'sidecars', SIDECAR_NAME, 'sidecar.json');
+function automationSpec({ home = os.homedir(), c = config() } = {}) {
+  const at = automationRoot();
+  const root = at.root, node = at.node || workerNode({ root });
+  let tz = 'UTC'; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch {}
+  const as = c && c.automation_schedule && typeof c.automation_schedule === 'object' ? c.automation_schedule : {};
+  const schedule = typeof as.default === 'string' && /^[0-9*/,\- ]{9,80}$/.test(as.default.trim()) && as.default.trim().split(/\s+/).length === 5 ? as.default.trim() : DEFAULT_SCHEDULE;
+  const words = schedule === (as.default || '').trim() && typeof as.default_words === 'string' ? oneLine(as.default_words).slice(0, 80) : schedule === DEFAULT_SCHEDULE ? 'every 30 minutes from 09:00 to 21:30' : '';
+  return { root, node, schedule, words, car: sidecarFor({ root, node, tz, schedule, words, home }), file: sidecarFile(home) };
+}
+// Writes the automation file with a script, so no Gemini chat is spent on it (the old setup chat made 395 model calls).
+// Never switches it on and never edits Antigravity's settings: the owner switches it on in the App's Automations.
+// An existing file that differs is kept beside it as sidecar.json.bak-<time>.
+export function install({ home = os.homedir(), dryRun = false, now = new Date(), c = config() } = {}) {
+  const spec = automationSpec({ home, c });
+  const text = JSON.stringify(spec.car, null, 2) + '\n';
+  let before = null; try { before = fs.readFileSync(spec.file, 'utf8'); } catch {}
+  const same = before === text;
+  if (!path.isAbsolute(spec.node)) return { ok: false, file: spec.file, reason: `node's full path was not found on this computer (got "${spec.node}")` };
+  if (dryRun || same) return { ok: true, file: spec.file, written: false, same, backup: null, dryRun };
+  let backup = null;
+  if (before != null) {
+    const b0 = `${spec.file}.bak-${now.toISOString().replace(/[-:]/g, '').slice(0, 15)}`;
+    backup = b0; for (let i = 2; fs.existsSync(backup); i++) backup = `${b0}-${i}`;   // two installs in one second keep both backups
+    fs.copyFileSync(spec.file, backup);
+  }
+  fs.mkdirSync(path.dirname(spec.file), { recursive: true });
+  const tmp = `${spec.file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text); fs.renameSync(tmp, spec.file);
+  return { ok: true, file: spec.file, written: true, same: false, backup, dryRun: false };
+}
+const INSTALL_NEXT = `Switch it on in the Antigravity App: Automations, "${DISPLAY_NAME}". The Antigravity IDE runs no automations; there the W panel tells you when a task waits and opens a new chat for it.`;
+
+// ---------------------------------------------------------------- the setup text (older: asked Gemini to write the file)
 const BAD_PATH = /['"\n\r()*\0]/;
 const isDir = p => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isExe = p => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } };
@@ -261,14 +323,7 @@ export function sidecarFor({ root, node, tz = 'UTC', schedule = DEFAULT_SCHEDULE
 }
 
 export function setupPrompt({ home = os.homedir(), now = new Date(), c = config() } = {}) {
-  const at = automationRoot();
-  const root = at.root, node = at.node || workerNode({ root });
-  let tz = 'UTC'; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch {}
-  const as = c && c.automation_schedule && typeof c.automation_schedule === 'object' ? c.automation_schedule : {};
-  const schedule = typeof as.default === 'string' && /^[0-9*/,\- ]{9,80}$/.test(as.default.trim()) && as.default.trim().split(/\s+/).length === 5 ? as.default.trim() : DEFAULT_SCHEDULE;
-  const words = schedule === (as.default || '').trim() && typeof as.default_words === 'string' ? oneLine(as.default_words).slice(0, 80) : schedule === DEFAULT_SCHEDULE ? 'every 30 minutes from 09:00 to 21:30' : '';
-  const car = sidecarFor({ root, node, tz, schedule, words, home });
-  const file = path.join(home, '.gemini', 'config', 'sidecars', SIDECAR_NAME, 'sidecar.json');
+  const { root, node, schedule, words, car, file } = automationSpec({ home, c });
   const v = version();
   const lines = [
     `Please set up Watchkeeper's queue check${v ? ` (Watchkeeper ${v})` : ''}: an Antigravity automation that checks Watchkeeper's queue ${words || `on the schedule ${schedule}`} without using Gemini, and starts one Gemini chat only when work waits. Do these steps in order.`,
@@ -292,6 +347,14 @@ if (isMain) {
   let code = 0;
   try {
     if (args[0] === 'prompt') console.log(setupPrompt());
+    else if (args[0] === 'next') {
+      const n = nextFor();
+      console.log(json ? JSON.stringify(n) : n.ok ? `Next for Gemini: "${n.item.title}" (model ${n.model}). Start it in a new chat from the W panel.` : n.reason);
+    } else if (args[0] === 'install') {
+      const r = install({ dryRun: args.includes('--dry-run') });
+      if (!r.ok) { console.error(`wk-dispatch: could not write the automation file: ${r.reason}.`); code = 1; }
+      else console.log(r.dryRun ? (r.same ? `Dry run: ${r.file} is up to date.` : `Dry run: would write ${r.file}.`) : r.same ? `${r.file} is up to date. ${INSTALL_NEXT}` : `Wrote ${r.file}${r.backup ? ` (the earlier file is kept as ${path.basename(r.backup)})` : ''}. ${INSTALL_NEXT}`);
+    }
     else if (args[0] === 'status') { const s = statusOf(); console.log(json ? JSON.stringify(s) : s.line); }
     else if (args.includes('--dry-run')) {
       const prev = readJSON(lastFile(), null);

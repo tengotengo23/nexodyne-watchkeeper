@@ -1,0 +1,9 @@
+{
+  "name": "watchkeeper-hooks",
+  "version": "1.0.0",
+  "description": "Watchkeeper's safety check and hooks for every Claude tab, without its skills: no tokens are added to a session.",
+  "author": {
+    "name": "Nexodyne"
+  },
+  "license": "MIT"
+}

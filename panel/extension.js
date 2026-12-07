@@ -50,11 +50,13 @@ const {
   collectWorkspaceSnapshot,
   takeQueuedTask,
   finishTakenTask,
-  geminiSetupPrompt,
+  dispatchNext,
+  installQueueCheck,
   buildTakeTaskExecutionPrompt,
   buildClaudeTakeoverPrompt,
   publishSharedHandoff,
 } = require('./src/task-handover');
+const G = require('./src/gemini-start');
 const {
   detectIntegrations,
   inferAutoMode,
@@ -67,11 +69,11 @@ const WORKSPACE_VIEW = 'watchkeeper.workspacePanel';
 const EVERY_MS = 30 * 1000;
 // P2-223: where a command's result shows (under the section it came from)
 const WHERE = {
-  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', undoTask: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy', copyGeminiPrompt: 'copy',
+  answerQuestion: 'waiting', laterQuestion: 'waiting', decideSuggestion: 'waiting', openTaskDiff: 'gemini', undoTask: 'gemini', addTask: 'task', copyAutomation: 'copy', copyEnvCommands: 'copy', startNextTask: 'copy', installQueueCheck: 'copy',
   // P2-227
   jobStart: 'jobs', jobReply: 'jobs', jobStop: 'jobs', removal: 'waiting', approveAll: 'waiting', watchdogScan: 'jobs', watchdogRecover: 'jobs', trustKey: 'phone', rejectKey: 'phone', remoteOn: 'phone', remoteOff: 'phone',
   // v0.8.0 + v2.1.0
-  repromptRewrite: 'reprompt', repromptSend: 'reprompt', repromptCopy: 'reprompt', repromptToggleAuto: 'reprompt', orchestrateRun: 'orchestrator', skillsSync: 'skills', skillApprove: 'skills', skillReject: 'skills',
+  repromptRewrite: 'reprompt', repromptSend: 'reprompt', repromptCopy: 'reprompt', repromptToggleAuto: 'reprompt', orchestrateRun: 'orchestrator', skillsSync: 'skills', skillApprove: 'skills', skillReject: 'skills', radarDismiss: 'radar',
   chatDraft: 'reprompt', chatConfirm: 'reprompt', chatCancel: 'reprompt', chatSendToIde: 'reprompt', chatContinueFromClaude: 'reprompt', chatTakeTask: 'reprompt', chatHandoffToClaude: 'reprompt',
   // P2-272 4B: the task splitter's plan card
   // P2-277 Bridge
@@ -83,8 +85,8 @@ const WHERE = {
 
 // The commands that run a program (the plugin's scripts, nx, or Re-Prompt/Orchestrator CLI execution). While the window's folder is not trusted, none of them runs:
 // the panel says why, and the page shows these buttons as off.
-const RUNS = new Set(['copyGeminiPrompt', 'bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'undoTask', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'approveAll', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
-  'repromptRewrite', 'repromptSend', 'orchestrateRun', 'skillsSync', 'skillApprove', 'skillReject', 'graphRefresh', 'chatDraft', 'chatConfirm', 'chatSendToIde', 'chatContinueFromClaude', 'chatTakeTask', 'chatHandoffToClaude', 'dagRun', 'dagStop', 'dagMerge', 'dagCheck',
+const RUNS = new Set(['startNextTask', 'installQueueCheck', 'bridgeOpenClaude', 'bridgeOpenAntigravity', 'answerQuestion', 'decideSuggestion', 'undoTask', 'addTask', 'installAsk', 'jobStart', 'jobReply', 'jobStop', 'removal', 'approveAll', 'watchdogScan', 'watchdogRecover', 'trustKey', 'rejectKey', 'remoteOn', 'remoteOff',
+  'repromptRewrite', 'repromptSend', 'orchestrateRun', 'skillsSync', 'skillApprove', 'skillReject', 'radarDismiss', 'graphRefresh', 'chatDraft', 'chatConfirm', 'chatSendToIde', 'chatContinueFromClaude', 'chatTakeTask', 'chatHandoffToClaude', 'dagRun', 'dagStop', 'dagMerge', 'dagCheck',
   'apiKeySave', 'apiKeyCheck', 'apiKeyRemove']);
 const UNTRUSTED = 'This folder is not trusted, so Watchkeeper runs nothing from this window. Trust the folder (Manage Workspace Trust), then try again. Nothing was run.';
 const trusted = () => vscode.workspace.isTrusted === true;
@@ -112,6 +114,7 @@ class Panel {
     this.view = null;
     this.workspacePanel = null;
     this.timer = null;
+    this.queueTimer = null; this.queueFirst = null; this.queueBusy = false; this.offered = new Map();
     this.busy = false;
     this.again = false;
     this.merging = new Set();
@@ -262,6 +265,61 @@ class Panel {
     this.refresh();
   }
   stop() { if (this.timer) clearInterval(this.timer); this.timer = null; if (this.dag) this.dag.dispose(); }
+
+  // P2-302: the IDE runs no automations, so the panel looks at Gemini's queue itself, every 5 minutes while the IDE is open
+  // (`wk-dispatch next`: local files only, no Gemini), and offers each waiting task in a notice. Only in Antigravity, only in a
+  // trusted folder; the dispatcher says no while the Stop switch is on or a task is in flight. Its own timer, so a hidden
+  // W panel does not stop it.
+  startQueueCheck() {
+    if (this.queueTimer) return;
+    const tick = () => { void this.queueTick().catch(() => { }); };
+    this.queueFirst = setTimeout(tick, G.FIRST_CHECK_MS);
+    this.queueTimer = setInterval(tick, G.CHECK_EVERY_MS);
+    for (const t of [this.queueFirst, this.queueTimer]) if (t && typeof t.unref === 'function') t.unref();
+  }
+  stopQueueCheck() {
+    if (this.queueFirst) clearTimeout(this.queueFirst);
+    if (this.queueTimer) clearInterval(this.queueTimer);
+    this.queueFirst = null; this.queueTimer = null;
+  }
+  async queueTick() {
+    if (this.queueBusy || !trusted()) return;
+    this.queueBusy = true;
+    let next = null, paths = null;
+    try {
+      paths = D.resolvePaths(this.cfg());   // inside the try (P2-302 review): a throw here must not leave queueBusy set for good
+      if (!G.inAntigravity(await this.getCommandsSet())) return;
+      next = await dispatchNext(paths.pluginPath, paths.dataDir);
+      // the offers of all Antigravity windows, from one file; this window's own memory covers a file it cannot write
+      const now = Date.now(), file = G.offeredFile(paths.dataDir), offered = G.readOffered(file, now);
+      for (const [k, v] of this.offered) if (!offered.has(k) && v <= now && now - v < G.OFFER_AGAIN_MS) offered.set(k, v);
+      if (!G.mayOffer(offered, next, now)) return;
+      offered.set(next.key, now); this.offered.set(next.key, now);
+      G.writeOffered(file, offered);
+    } catch { return; } finally { this.queueBusy = false; }
+    if (!vscode.window || typeof vscode.window.showInformationMessage !== 'function') return;
+    // The notice may wait in the notification list for a while: the click reads the queue again, so a task taken meanwhile is not offered twice.
+    const pick = await vscode.window.showInformationMessage(G.offerText(next), G.START, G.LATER);
+    if (pick !== G.START) return;
+    const r = await this.startNextGeminiTask(paths);
+    if (r.ok) vscode.window.showInformationMessage(r.text);
+    else if (typeof vscode.window.showWarningMessage === 'function') vscode.window.showWarningMessage(r.text);
+  }
+  // The owner's click (the Start button or the notice): copy the next task's one-task prompt and open a new Gemini chat.
+  // Nothing is sent: the owner chooses the model, pastes and sends.
+  async startNextGeminiTask(paths) {
+    const next = await dispatchNext(paths.pluginPath, paths.dataDir);
+    if (!next.ok) return { ok: next.outcome === 'idle', text: G.noStartText(next) };
+    if (!vscode.env || !vscode.env.clipboard) return { ok: false, text: 'Could not copy the prompt: this editor has no clipboard access.' };
+    await vscode.env.clipboard.writeText(next.prompt);
+    const cmds = await this.getCommandsSet();
+    let opened = false;
+    if (G.inAntigravity(cmds)) {
+      try { await vscode.commands.executeCommand(G.NEW_CHAT_CMD); opened = true; } catch { /* the copy still stands */ }
+      if (opened && cmds.has(G.FOCUS_CMD)) { try { await vscode.commands.executeCommand(G.FOCUS_CMD, 'focus'); } catch { } }
+    }
+    return { ok: true, text: G.startText({ title: next.item.title, model: next.model, opened }) };
+  }
 
   // Spec 3.6: archive finished sessions (moves files, never deletes) and move stale hook_sessions
   // files aside. Errors are swallowed: archiving must never break the panel's refresh.
@@ -1001,11 +1059,14 @@ class Panel {
         this.reply(true, 'Copied. In Antigravity, make a new automation and paste this as its prompt.', false, 'copy');
         return;
       }
-      if (m.cmd === 'copyGeminiPrompt') {
-        const r = await geminiSetupPrompt(paths.pluginPath, paths.dataDir);
-        if (!r.ok) { this.reply(false, `Could not make the Gemini prompt: ${r.error}.`, false, 'copy'); return; }
-        await vscode.env.clipboard.writeText(r.text);
-        this.reply(true, 'Copied. In Antigravity, paste it into a new Gemini chat and send it. Then switch on "Watchkeeper queue check" under Automations.', false, 'copy');
+      if (m.cmd === 'startNextTask') {
+        const r = await this.startNextGeminiTask(paths);
+        this.reply(r.ok, r.text, false, 'copy');
+        return;
+      }
+      if (m.cmd === 'installQueueCheck') {
+        const r = await installQueueCheck(paths.pluginPath, paths.dataDir);
+        this.reply(r.ok, r.ok ? r.text : `Could not set up the queue check: ${r.error}.`, false, 'copy');
         return;
       }
       if (m.cmd === 'copyEnvCommands') {
@@ -1106,6 +1167,7 @@ class Panel {
       if (m.cmd === 'skillsSync') return this.answer(await A.skillsSync(paths));
       if (m.cmd === 'skillApprove') return this.answer(await A.skillApprove(paths, m.slug));
       if (m.cmd === 'skillReject') return this.answer(await A.skillReject(paths, m.slug));
+      if (m.cmd === 'radarDismiss') return this.answer(await A.radarDismiss(paths, m.id));
       if (m.cmd === 'graphRefresh') { await this.graphRefresh(paths); return this.refresh(); }
       if (m.cmd === 'watchdogScan' || m.cmd === 'watchdogRecover') {
         const action = m.cmd === 'watchdogRecover' ? 'recover' : 'scan';
@@ -1664,8 +1726,9 @@ function activate(ctx) {
       }
     }),
     ...(typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function' ? [vscode.workspace.onDidGrantWorkspaceTrust(() => panel.refresh())] : []),
-    { dispose: () => panel.stop() },
+    { dispose: () => { panel.stop(); panel.stopQueueCheck(); } },
   );
+  panel.startQueueCheck();
   if (vscode.window && typeof vscode.window.registerWebviewPanelSerializer === 'function') {
     ctx.subscriptions.push(vscode.window.registerWebviewPanelSerializer(WORKSPACE_VIEW, {
       async deserializeWebviewPanel(webviewPanel) {

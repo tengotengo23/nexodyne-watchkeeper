@@ -3,6 +3,7 @@
 //   /wk  /wk status  /wk graph  /wk sync  /wk stop  /wk go  /wk task "..."  /wk take-task
 // Old names stay as aliases. Everything else goes to core/wk_cli.py as before.
 // Nothing here starts agy or calls Gemini: `task` only writes a queue file, `sync` only indexes approved sources.
+// P2-305 R3: /wk engine start|stop|status|tick (and live, practice) goes to bin/wk-engine.mjs, the week engine.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { findPython, findNode, applyAutonomy, autonomyWords, writePass, passWords } from './antigravity-lib.mjs';
 import { detectEnv, envText } from './env-lib.mjs';
 import { howtoText } from './howto-lib.mjs';
+import { allOn, status as allOnStatus, tableText as allOnText } from './wk-allon.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin');
@@ -43,27 +45,45 @@ const HELP = `Watchkeeper /wk command family
   /wk take-task --handoff --cwd <repo>   take only that repo's unread handoff (Bridge uses this)
   /wk take-task --run new|<run id>      automation run: about 60 min, at most 6 tasks; exit 6 when it is used
   /wk watch [check|install|uninstall|status]   the 30 s checker: notifies, starts no agent
+  /wk engine [status]       the week engine: what it is doing and why (read-only)
+  /wk engine start --owner-pid <pid>   start it from this window (your go-ahead for the week); it runs while that window stays open
+                            (a job already running when the window closes or the week resets still finishes)
+  /wk engine stop           stop the engine and every running Claude job
+  /wk engine tick [--json]  one look by hand: what the engine would do now and why; starts nothing
+  /wk engine live|practice  live: it starts orders (needs your approval line in docs/TERMS-REGISTER.md); practice: it only lists them
   /wk env [--json]          this computer (system, shell, node, python, folders) and the commands that suit it
-  /wk setup [--keep|--full] [--dry-run]   set Antigravity for unattended work (no permission prompts, no "Accept all"; routine Watchkeeper commands approved beforehand); reopen Antigravity after
+  /wk setup [--keep|--full] [--dry-run]   switch every feature on (safety check in tabs, Antigravity plugin, Graphify, daily skill check, daily extension radar, updates, task watcher, W panel; none calls a model in the background) and set Antigravity for unattended work; reopen Antigravity after
+  /wk features [--json]     what is on and what is off (read-only)
 
 Old names still work: /wk-status, /wk-take-task, /wk-add-task, /wk-suggest, and the
 subcommands overview, heal, tasks, handoff, watchdog, learn, mode, brain, skills, doctor.
-The Stop switch is the file KILL in the Watchkeeper home folder. While it is on, sync and task refuse.
+The Stop switch is the file KILL in the Watchkeeper home folder. While it is on, sync and task refuse, and the week engine stops.
 `;
 
 const withHowto = text => { const h = howtoText(); return h ? `${h}\n\n${text}` : text; };
 
 // P2-289: the one setup step, for every kind of install (the Marketplace plugin has no install command): Antigravity's
 // settings for unattended work, then the hook's pass decision. --keep leaves the settings alone and is remembered.
-function setup(rest) {
+async function setup(rest) {
   const dryRun = rest.includes('--dry-run');
   const a = applyAutonomy({ mode: rest.includes('--keep') ? 'keep' : rest.includes('--full') ? 'full' : undefined, dryRun });
   console.log(autonomyWords(a));
   if (!dryRun) console.log(passWords(writePass({})));
+  // P2-306: every feature on (each by its own installer, idempotent, with its undo), none of them a model call in the background
+  // WK_ALLON=0 (tests in a sandbox) leaves the features as they are
+  const all = process.env.WK_ALLON === '0' ? { code: 0 } : await allOn({ dryRun });
+  if (all.rows) console.log(`\n${allOnText(all)}`);
   // P2-298: the short how-to, after the one setup step
   const h = howtoText();
   if (!dryRun && h) console.log(`\n${h}`);
-  return a.state === 'unreadable' ? 1 : 0;
+  return a.state === 'unreadable' ? 1 : all.code;
+}
+
+// P2-306: what is on and what is off, read-only
+async function featuresCmd(rest) {
+  const rows = await allOnStatus();
+  console.log(rest.includes('--json') ? JSON.stringify({ rows }) : allOnText({ rows }));
+  return 0;
 }
 
 // P2-282: what computer this is and the commands that suit it (Linux, Windows, macOS). Read-only.
@@ -147,9 +167,12 @@ const table = {
   'wk-take-task': () => takeTask(rest),
   env: () => env(rest),
   setup: () => setup(rest),
+  features: () => featuresCmd(rest),
   'wk-env': () => env(rest),
   watch: () => script('wk-watch.mjs', rest),
   'wk-watch': () => script('wk-watch.mjs', rest),
+  // P2-305 R3: the week engine. `start` needs the pid of the window that starts it (--owner-pid); a bare `engine` shows its status
+  engine: () => script('wk-engine.mjs', rest),
   status: () => script('wk-status.mjs', rest),
   'wk-status': () => script('wk-status.mjs', rest),
   notes: () => script('wk-notes.mjs', rest),
@@ -161,5 +184,5 @@ const table = {
   '--help': () => { process.stdout.write(withHowto(HELP)); return 0; },
   '-h': () => { process.stdout.write(HELP); return 0; },
 };
-const code = table[sub] ? table[sub]() : cli(argv.length ? [sub, ...rest] : ['overview']);
+const code = await (table[sub] ? table[sub]() : cli(argv.length ? [sub, ...rest] : ['overview']));
 process.exit(code);

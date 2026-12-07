@@ -60,6 +60,7 @@ function renderer(src) {
     '{{PYTHON}}': python,
     '{{WK_BIN}}': path.join(bin, 'wk-ask-claude.mjs'),
     '{{WK_BIN_DIR}}': bin,
+    '{{WK_HOME}}': wkHome(),
     '{{WK_REPROMPT_DIR}}': repromptDir,
   };
   return rel => {
@@ -156,19 +157,27 @@ export const GRANT_TABLE = Object.freeze({
     'wk-suggest.mjs': Object.freeze(['add', 'list']),   // never decide: answering a card is the owner's step (it can merge a task kept for the owner)
     'wk-status.mjs': null,
     'wk-ask-claude.mjs': Object.freeze(['ask', 'list', 'show']),
+    // P2-303: Gemini hands the owner's project work to Claude Code and waits for the result
+    'wk-claude.mjs': Object.freeze(['run', 'wait', 'list', 'show', 'stop']),
   }),
   readDirs: Object.freeze(['bin', 'core', 'config', 'skills', 'antigravity']),
-  wkReadWrite: Object.freeze(['worktrees']),
+  wkReadWrite: Object.freeze(['worktrees', 'claude-briefs']),   // P2-303: Gemini writes its briefs for wk-claude in claude-briefs/
   wkReadOnly: Object.freeze(['tasks', 'bridge', 'runs', 'handoff', 'gemini', 'learning', 'advice', 'ledger.jsonl', 'suggestions.jsonl', '.suggest.lock', 'shared-workspace.json', 'shared-workspace.lock', 'KILL', 'watchdog', 'steward', 'watch.json', 'ask.json']),
 });
 // Flags the hook refuses after a granted sub (exact word or flag=value): Gemini's own task never sets its test, merge or
-// class, and the takeover never names another folder.
+// class, the takeover never names another folder, and Gemini's Claude job never names an order or a done-test (both are
+// the week engine's, from the owner's board; wk-claude has no --test at all. P2-305 R2 review, must-fix 1).
 export const FORBID_FLAGS = Object.freeze({
   'wk-task.mjs add --from gemini': Object.freeze(['--test', '--merge', '--class', '--from']),
   'wk-takeover.mjs': Object.freeze(['--cwd']),
+  'wk-claude.mjs run': Object.freeze(['--test', '--order']),
 });
 // Never granted, whatever a table edit or a hand-made grant says (the tests prove each one absent).
-const NEVER_PROGRAMS = /^(?:wk\.mjs|wk-ask\.mjs|wk-release[\w.-]*|wk-sign[\w.-]*|wk-pin[\w.-]*|wk-skill-sync[\w.-]*|publish-public[\w.-]*|wk-remote[\w.-]*)$/;
+// P2-305 (R3 review, open point 1, and the integration's pass over the board): the week engine and the owner's board join
+// them. The engine starts paid work and runs each order's done-test without the owner's press, and the board holds those
+// done-tests, so no grant ever lets Gemini run either without a press (bin/wk-guard-agy.mjs refuses the engine outright
+// and, on the board, everything but reading and add --from gemini).
+export const NEVER_PROGRAMS = /^(?:wk\.mjs|wk-ask\.mjs|wk-release[\w.-]*|wk-sign[\w.-]*|wk-pin[\w.-]*|wk-skill-sync[\w.-]*|publish-public[\w.-]*|wk-remote[\w.-]*|wk-engine[\w.-]*|wk-board[\w.-]*)$/;
 // Every remote-control file is protected by its name's start (remote.json, remote-keys.json, remote-push.json with the phones' push
 // addresses, remote-seen.jsonl, remote-status.json and any later one): the worker has no business with the owner's phone.
 const NEVER_WK_NAMES = /^(?:remote(?:[.-].*)?|api-drive|backups|owner-inbox\.jsonl|chat-sessions\.json|update\.json|antigravity-hook\.json|antigravity-autonomy\.json|antigravity-grants\.json)$|key|secret|token|vapid/i;
@@ -249,8 +258,8 @@ export function safeGrant(s, ctx = {}) {
     if (inside(p, h)) {
       // every part of the path is checked, so a protected name deeper down is refused too
       if (path.relative(h, p).split(path.sep).some(part => NEVER_WK_NAMES.test(part))) return no('a protected ~/.wk file');
-      // fix B-S3: only the worktrees are written through the file tool; the rest of ~/.wk is read-only
-      if (kind === 'write_file' && !inside(p, path.join(h, 'worktrees'))) return no('only worktrees/ is written through the file tool');
+      // fix B-S3: only the worktrees (and, P2-303, the briefs for Claude) are written through the file tool; the rest of ~/.wk is read-only
+      if (kind === 'write_file' && !GRANT_TABLE.wkReadWrite.some(n => inside(p, path.join(h, n)))) return no('only worktrees/ and claude-briefs/ are written through the file tool');
       return { ok: true };
     }
     // outside ~/.wk: only Watchkeeper's own code folders, and only to read
@@ -518,6 +527,7 @@ export function installAntigravity({ dest = defaultDest(), dryRun = false, now =
   if (dryRun) return { target, state: same ? 'current' : fs.existsSync(target) ? 'would-update' : 'would-install', files, autonomy: ownConfig ? applyAutonomy({ mode: autonomy, dryRun: true, now }) : null };
   const autonomyRow = ownConfig ? applyAutonomy({ mode: autonomy, now }) : null;   // first, so the pass detection below sees it
   const passRow = writePass({ pass, now });   // again on every install and update: the owner can change the preset
+  fs.mkdirSync(path.join(wkHome(), 'claude-briefs'), { recursive: true, mode: 0o700 });   // P2-303: Gemini's briefs for wk-claude
   const removedDuplicates = [
     ...tidyStandaloneGraphify(dest, now),
     ...tidyStandaloneRePrompt(dest, now),

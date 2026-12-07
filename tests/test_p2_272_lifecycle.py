@@ -104,7 +104,7 @@ class AntigravityHookOutputTests(_TempHome):
         self.assertEqual(list(step.keys()), ["systemMessage"])
         self.assertNotIn("type", step)
         self.assertEqual(step["systemMessage"]["systemMessage"], "Hello")
-        self.assertEqual(step["systemMessage"]["metadata"]["user_markdown"], "badge")
+        self.assertNotIn("metadata", step["systemMessage"])  # P2-302
 
     def test_session_start_with_conversation_id_answers_json(self) -> None:
         rc, out, _ = hook_bus.handle_event("SessionStart", json.dumps({"conversationId": "c1", "cwd": str(self.repo)}), bypass_subprocesses=True)

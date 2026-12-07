@@ -207,7 +207,6 @@ def main() -> int:
                         {
                             "systemMessage": {
                                 "systemMessage": f"[Re-Prompt Skill Auto-Judge]\n{directive_md}",
-                                "metadata": {"user_markdown": user_summary},
                             }
                         }
                     ]

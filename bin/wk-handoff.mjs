@@ -36,7 +36,23 @@ import { spawnSync } from 'node:child_process';
 import { wkHome, writePrivate, readJsonFile } from './remote-lib.mjs';
 import { resolveDataDir } from './rp-dir.mjs';
 
-export const DEFAULTS = { enabled: true, contextTokens: 150000, fiveHour: 0.85, weekly: 0.92, meterMaxAgeH: 3, maxAgeH: 12, requestHours: 2, minBytes: 300, maxInject: 12000 };
+// P2-305 R3 (pace numbers in one place): the two usage thresholds are read from pace.handoff in the plugin's config/steward.json, where
+// the other pace numbers live. PACE_OLD is what holds when the file or a key is missing or unusable, so deleting the key gives the old
+// behaviour. Only the plugin's own file is read (a hook must never fail a session, and the steward's owner file resolves by HOME, not by
+// WK_HOME); the owner's ~/.wk/handoff.json still wins over both, as before.
+const PACE_OLD = { fiveHour: 0.85, weekly: 0.92 };
+const paceFiles = () => [process.env.CLAUDE_PLUGIN_ROOT, path.join(path.dirname(fileURLToPath(import.meta.url)), '..')].filter(Boolean).map((r) => path.join(r, 'config', 'steward.json'));
+// The pace block of the plugin's config: the first file that reads as a config decides; {} when none does. wk-job reads pace.jobStopPct through it.
+export function paceBlock(files = paceFiles()) {
+  for (const f of [].concat(files)) { const j = readJsonFile(f, null); if (j) return j.pace && typeof j.pace === 'object' && !Array.isArray(j.pace) ? j.pace : {}; }
+  return {};
+}
+export function paceDefaults(files = paceFiles()) {
+  const out = { ...PACE_OLD }, h = paceBlock(files).handoff;
+  if (h && typeof h === 'object') for (const k of Object.keys(PACE_OLD)) if (typeof h[k] === 'number' && Number.isFinite(h[k]) && h[k] > 0 && h[k] <= 1) out[k] = h[k];
+  return out;
+}
+export const DEFAULTS = { enabled: true, contextTokens: 150000, ...paceDefaults(), meterMaxAgeH: 3, maxAgeH: 12, requestHours: 2, minBytes: 300, maxInject: 12000 };
 export const END = 'WK-HANDOFF-END';
 const SID = /^[A-Za-z0-9_-]{1,80}$/;
 const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : d);

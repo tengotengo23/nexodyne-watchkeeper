@@ -480,15 +480,13 @@ class InlineHooksTests(unittest.TestCase):
             self.assertIn("## Goal", sys_msg["systemMessage"])
             self.assertIn("## Verification", sys_msg["systemMessage"])
             # P2-272 (owner, A4): the chat shows one line; the full rewrite stays in the system message.
-            md_rp = sys_msg["metadata"]["user_markdown"]
-            self.assertTrue(md_rp.startswith("✨ Re-prompted · "), md_rp)
-            self.assertNotIn("\n", md_rp)
-            self.assertNotIn("## Goal", md_rp)
+            # P2-302: Antigravity panics on a string-valued `metadata` map, so there is none.
+            self.assertNotIn("metadata", sys_msg)
             self.assertIn("stays authoritative", sys_msg["systemMessage"])
             self.assertNotIn("Do NOT pause", sys_msg["systemMessage"])
             # Antigravity PreInvocation shape (owner, 23 Nov): no "type" key anywhere in the step.
             self.assertEqual(set(steps[0].keys()), {"systemMessage"})
-            self.assertEqual(set(sys_msg.keys()), {"systemMessage", "metadata"})
+            self.assertEqual(set(sys_msg.keys()), {"systemMessage"})  # P2-302
             routes = store.load_routes()
             self.assertEqual(routes["conv-1"]["route"], "reprompt")
             self.assertEqual(routes["conv-1"]["engine"], "antigravity")
@@ -512,8 +510,7 @@ class InlineHooksTests(unittest.TestCase):
                     {"conversationId": "conv-2", "lastUserInput": f"{prefix}: inspect cache invalidation"},
                     env,
                 )
-                md = res_mode["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-                self.assertIn(expected_mode, md)
+                self.assertNotIn("metadata", res_mode["injectSteps"][0]["systemMessage"])  # P2-302
 
             # P2-272: ":rp ", ":re-prompt " and "re-prompt:" work like "rp:"
             for i, text in enumerate(
@@ -557,9 +554,7 @@ class InlineHooksTests(unittest.TestCase):
                 env,
             )
             self.assertIn("Raw Mode", res_raw["injectSteps"][0]["systemMessage"]["systemMessage"])
-            self.assertEqual(
-                res_raw["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "⚡ Raw · sent as typed"
-            )
+            self.assertNotIn("metadata", res_raw["injectSteps"][0]["systemMessage"])  # P2-302
             self.assertEqual(store.load_routes()["conv-4"]["route"], "raw")
             res_colon_raw = self._run_hook(
                 hook_script, {"conversationId": "conv-4b", "lastUserInput": ":raw just say hi"}, env
@@ -833,7 +828,7 @@ class WordRuleTests(unittest.TestCase):
             res = self._run(hook, {"conversationId": "w-31", "lastUserInput": self.W31}, env)
             step = res["injectSteps"][0]["systemMessage"]
             self.assertIn("[Re-Prompt ·", step["systemMessage"])
-            self.assertTrue(step["metadata"]["user_markdown"].startswith("✨ Re-prompted · 31 words ·"), step["metadata"])
+            self.assertNotIn("metadata", step)  # P2-302
             self.assertNotIn("type", res["injectSteps"][0])
             self.assertEqual(store.load_routes()["w-31"]["trigger"], "words")
             self.assertEqual(self._run(hook, {"conversationId": "w-30", "lastUserInput": self.W30}, env), {})

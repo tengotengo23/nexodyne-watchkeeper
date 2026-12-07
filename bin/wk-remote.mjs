@@ -22,7 +22,7 @@ import { wkHome, FILES, readRemote, writeRemote, readKeys, writeKeys, readPendin
   CRED_ID, JOB_ID, p256Key, scrub, cleanCut, readJsonFile, writePrivate, INTERRUPTED, questionHash, serverProblem, serverPatch, SET_COMMAND, COMMAND_RE } from './remote-lib.mjs';
 import { sshArgv, openLink, keepLinked } from './bridge-link.mjs';
 import { addSubscription, removeSubscription, pushSummary, sendAll, vapidKeys, readPush, failingLine } from './push-lib.mjs';
-import { decide as remindDecide, needsFromModel, unsentState } from './remind-lib.mjs';
+import { decide as remindDecide, needsFromModel, unsentState, settingsFrom, localParts } from './remind-lib.mjs';
 import { freeMb } from './wk-job.mjs';
 
 const SELF = new URL(import.meta.url).pathname;
@@ -75,6 +75,109 @@ const keygen = () => process.env.WK_SSH_KEYGEN || 'ssh-keygen';
 const status = () => readJsonFile(FILES.status(), {});
 const setStatus = patch => { try { writePrivate(FILES.status(), JSON.stringify({ ...status(), ...patch }, null, 2) + '\n'); } catch { /* the status is a convenience */ } };
 
+// ---------------------------------------------------------------- the log, on change only (P2-305 R5)
+// remote-log.jsonl got a line on every model build (every 10 s): the count of hidden strings, each cut step, a failing build's
+// error, and two lines for every try while the link was down. Now a line that can repeat is written only when it says
+// something new:
+// - What the model has at every build (strings hidden, steps cut): a line when it changes, at most once in 10 minutes. A
+//   change inside them is written by the first build after them, so none is lost.
+// - The error of something that is tried again and again (a build, a reminder or notice check, the link's set-up): written
+//   once and held while it goes on; it is news again after 10 minutes without it (quietOk says when the thing worked).
+// - Any other line that can repeat (a refused key, a failed command, a line the Mac could not read): the same line at most
+//   once in 10 minutes, so a line that keeps coming says so every 10 minutes, with its count.
+// - A different error or line is written at once (review R5, should-fix 1: it used to wait, and one that did not come
+//   again was never written). A flood stays short: at most 3 lines of a kind in 10 minutes; the rest are counted.
+// - The link writes a drop, then holds the drops that follow for the same reason while it stays down (the retries); it says
+//   it is up once it has stayed up a minute, and a drop after that is always written, so the last link line always says
+//   what the link does.
+// - A notice no phone got is tried again every 15 minutes for up to 24 hours: the first try that failed is written, and the
+//   tries that fail again in the same way are held. The try that arrives is always written, and a notice given up without
+//   arriving writes one "notice-dropped" line (review R5, should-fix 2: every try wrote a line, up to 96 a day).
+// Each line written says how many lines of its kind were held before it ("held"). Commands, keys and reminders are written
+// as they happen (logLine). A new run starts with a clean memory, so its first lines are always written.
+export const QUIET_MIN = 10;
+const MIN = 60000, HOUR = 60 * MIN;
+const LINK_UP_S = 60, LINK_LONG_S = 600;
+const QUIET = new Set(['model-hidden', 'model-cut', 'push-error', 'remind-error', 'notice-error', 'link-error', 'push-key-error',
+  'send-too-large', 'line-dropped', 'line-not-json', 'line-not-object', 'unknown-line', 'key-refused', 'cmd-error']);
+const STATE = new Set(['model-hidden', 'model-cut']);                                   // what the model has at every build
+const SIGNAL = new Set(['push-error', 'remind-error', 'notice-error', 'link-error']);   // quietOk says when these work again
+const BURST = 3;
+const NOISE = new Set(['ev', 'at', 'bytes', 'up_s', 'held']);
+const gist = o => JSON.stringify(Object.keys(o).filter(k => !NOISE.has(k)).sort().map(k => [k, o[k]]));
+// nothing hidden and nothing cut is the normal state: it writes no line, and is not counted as held
+const NORMAL = new Map([['model-hidden', gist({ count: 0 })], ['model-cut', gist({ steps: [] })]]);
+let quiet = null;
+export function resetQuietLog() {
+  quiet = { kinds: new Map([...NORMAL].map(([ev, g]) => [ev, { gist: g, at: 0, held: 0, ok: 0, wrote: [] }])), link: { state: 'none', why: null, held: 0 }, notices: new Map() };
+}
+resetQuietLog();
+// What a kind's error line was about works again (a build, a reminder check, a link): from now on its error is news again
+// once 10 minutes have passed without it.
+export function quietOk(ev, now = Date.now()) { const k = quiet.kinds.get(ev); if (k && !k.ok) k.ok = now; }
+function kindLog(o, now) {
+  const g = gist(o), k = quiet.kinds.get(o.ev);
+  const young = t => now - t >= 0 && now - t < QUIET_MIN * MIN;   // a clock set back writes
+  const wrote = k && Array.isArray(k.wrote) ? k.wrote.filter(w => young(w.at)) : [];   // this kind's lines of the last 10 minutes
+  if (k) {
+    let hold;
+    if (STATE.has(o.ev)) hold = g === k.gist || young(k.at);
+    else if (SIGNAL.has(o.ev) && g === k.gist) hold = !(k.ok > 0 && now - k.ok >= QUIET_MIN * MIN);   // the error goes on
+    else hold = wrote.some(w => w.g === g) || wrote.length >= BURST;
+    if (hold) { if (NORMAL.get(o.ev) !== g) k.held++; k.ok = 0; k.wrote = wrote; return false; }
+  }
+  logLine(k && k.held ? { ...o, held: k.held } : o, now);
+  quiet.kinds.set(o.ev, { gist: g, at: now, held: 0, ok: 0, wrote: [...wrote, { g, at: now }].slice(-BURST) });
+  return true;
+}
+function linkLog(o, now) {
+  const L = quiet.link;
+  const write = x => { logLine(L.held ? { ...x, held: L.held } : x, now); L.held = 0; return true; };
+  if (o.ev === 'link-closed') {
+    const why = typeof o.why === 'string' ? o.why : '';
+    // Held: only the retries of a link the log already calls down, failing for the reason it gave. A drop after the log
+    // said "up" is always written, or the log would say the link is up while it is down (review R5, must-fix 1).
+    if (L.state !== 'up' && why === L.why && !(Number(o.up_s) >= LINK_LONG_S)) { L.held++; return false; }
+    L.why = why; L.state = 'down';
+    return write(o);
+  }
+  if (o.ev === 'link-up') {
+    if (L.state === 'up') return false;
+    L.state = 'up';
+    return write({ ev: 'link-open', ...(Number.isFinite(o.up_s) ? { up_s: o.up_s } : {}) });
+  }
+  return false;   // link-open: a link counts as up once it has stayed up a minute (link-up)
+}
+// One try to send a notice (o.kind: the group; o.sent: the phones that got it). The memory holds, for each group, what the
+// failed tries in the log said: it is there from the first failed try until the notice arrives or is given up.
+function noticeLog(o, now) {
+  const k = quiet.notices.get(o.kind), g = gist(o);
+  if (!(o.sent > 0) && k && k.seen.has(g)) { k.held++; return false; }
+  logLine(k && k.held ? { ...o, held: k.held } : o, now);
+  if (o.sent > 0) quiet.notices.delete(o.kind);
+  else if (k) { k.seen.add(g); k.held = 0; }
+  else quiet.notices.set(o.kind, { seen: new Set([g]), held: 0 });
+  return true;
+}
+// pending: what still waits to be sent. A group with failed tries and nothing waiting any more was given up: 24 hours
+// passed, the reminders went off or the phone left, or the news got old (the engine checked in again).
+function noticeDropped(pending, now) {
+  const waits = Array.isArray(pending) ? pending : [];
+  for (const [group, k] of [...quiet.notices]) {
+    if (waits.some(p => isObj(p) && p.kind === group)) continue;
+    logLine({ ev: 'notice-dropped', kind: group, ...(k.held ? { held: k.held } : {}) }, now);
+    quiet.notices.delete(group);
+  }
+}
+// Returns true when the line was written.
+export function quietLog(o, now = Date.now()) {
+  if (!isObj(o) || typeof o.ev !== 'string') return false;
+  if (o.ev === 'link-open' || o.ev === 'link-closed' || o.ev === 'link-up') return linkLog(o, now);
+  if (QUIET.has(o.ev)) return kindLog(o, now);
+  logLine(o, now);
+  return true;
+}
+
 // ---------------------------------------------------------------- the model the Mac pushes
 const lowRam = remote => { const o = orchestrationDir(remote); return !!o && fs.existsSync(path.join(o, 'LOW_RAM')); };
 // Over 1.5 MB: the oldest ledger and session detail go first, then the rest of the long lists; each step is logged.
@@ -101,9 +204,10 @@ export function modelHash(model) {
   if (m.mac) m.mac.free_mb = Math.round((m.mac.free_mb || 0) / 100) * 100;
   return hash(JSON.stringify(m));
 }
-export async function buildModel(remote, now = Date.now(), { freeMbFn = freeMb } = {}) {
+// collect: the panel's (tests pass a fake). The jobs carry wk-claude's too (Gemini route, week engine; panel data.js, P2-305 R5).
+export async function buildModel(remote, now = Date.now(), { freeMbFn = freeMb, collect = D.collect } = {}) {
   const p = panelPaths(remote);
-  const m = await D.collect({ pluginPath: p.pluginPath, dataDir: p.dataDir, claudeDir: p.claudeDir, orchestrationDir: p.orchestrationDir }, now, { home: p.home });
+  const m = await collect({ pluginPath: p.pluginPath, dataDir: p.dataDir, claudeDir: p.claudeDir, orchestrationDir: p.orchestrationDir }, now, { home: p.home });
   delete m.host;   // each host sets its own when it renders
   delete m.paths;  // the Mac's folders are not the phone's business
   delete m.apiKeys;  // P2-278: the API keys card (saved or not, last four characters) stays on the Mac
@@ -114,7 +218,7 @@ export async function buildModel(remote, now = Date.now(), { freeMbFn = freeMb }
   m.bridge = { version: VERSION, pushed_at: now };
   const counter = { hidden: 0 };
   const clean = scrub(m, { home: p.home, counter });
-  if (counter.hidden) logLine({ ev: 'model-hidden', count: counter.hidden });
+  quietLog({ ev: 'model-hidden', count: counter.hidden }, now);   // a line when the count changes (P2-305 R5)
   // each question carries the hash of its text exactly as pushed; an answer must send it back (args.q)
   if (clean.questions && Array.isArray(clean.questions.items)) for (const q of clean.questions.items) if (isObj(q) && typeof q.text === 'string') q.h = questionHash(q.text, typeof q.rec === 'string' ? q.rec : '');
   // P2-295: each suggestion carries the hash of its title and detail as pushed; Go-ahead to all from the phone sends it back
@@ -123,7 +227,11 @@ export async function buildModel(remote, now = Date.now(), { freeMbFn = freeMb }
   // Added after the scrub: the public key is long random text the scrub would hide, and it is public by design.
   // C-N3: only read here: the key is made by `wk-remote setup` and when the service starts, never by building a model.
   if (isObj(clean.phone)) clean.phone.push = pushSummary();
-  return fitModel(clean, MAX_MODEL, logLine);
+  // P2-305 R5: the cut steps of this build in one line, written when they change
+  const cuts = [];
+  const fitted = fitModel(clean, MAX_MODEL, o => cuts.push(o));
+  quietLog({ ev: 'model-cut', steps: cuts.map(c => c.what), ...(cuts.length ? { bytes: cuts[0].bytes } : {}) }, now);
+  return fitted;
 }
 
 // ---------------------------------------------------------------- phone keys
@@ -171,6 +279,131 @@ export function reject(id) {
   return `Rejected "${k.label}". That key can never sign a command.`;
 }
 
+// ---------------------------------------------------------------- notices (P2-305 R5)
+// One push in each case: a job ends (wk-job, its turn done or failed; or wk-claude's, from the Gemini route and the week engine);
+// the week engine stops; the week engine's state is over 30 minutes old while it says it runs (it ticks every 15). Jobs that end
+// at the same time share one push. The first look only records what is there (no push for old news), except an engine whose
+// process is gone.
+// An end the Mac missed while it slept or wk-remote was down still pushes, within 24 hours; after such a gap a live engine
+// gets its 30 minutes again. Quiet hours (remote.json "reminders", as for reminders) hold a notice until they end; a push no
+// phone got is tried again after 15 minutes, for 24 hours. No phone with reminders on, or reminders off: nothing is sent or
+// kept, only what was seen. The text is fixed: no job title or engine text reaches the phone's lock screen.
+export const NOTICE = { staleMin: 30, gapMin: 3, retryMin: 15, keepH: 24, recentH: 24, max: 300 };
+const NOTICE_KINDS = ['job', 'engine-stop', 'engine-stale'];
+const FINAL_JOB = new Set(['done', 'failed', 'stopped']);
+const ENDED_JOB = new Set(['waiting', ...FINAL_JOB]);   // wk-job: "waiting" is a turn that ended well; a reply runs it again
+const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// a time another writer wrote: ms, seconds (below 1e11) or an ISO string; anything else is 0
+export const timeMs = v => {
+  if (typeof v === 'string' && /^\d{9,13}$/.test(v.trim())) v = Number(v);
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? (v < 1e11 ? v * 1000 : v) : 0;
+  if (typeof v === 'string' && v.trim()) { const x = Date.parse(v); return Number.isFinite(x) && x > 0 ? x : 0; }
+  return 0;
+};
+// the engine's reason in a few fixed words, or none
+export const engineWhy = why => {
+  const s = String(why || '');
+  if (/stop.?switch|kill/i.test(s)) return 'the Stop switch is on';
+  if (/low.?ram|memory/i.test(s)) return 'the Mac ran low on memory';
+  if (/reset|new week/i.test(s)) return 'the week reset';
+  if (/owner|parent|tab|window|panel/i.test(s) && /gone|exit|closed|ended|away|died/i.test(s)) return 'the tab or panel that started it closed';
+  return '';
+};
+const quietHour = (h, f, t) => (f === t ? false : f > t ? (h >= f || h < t) : (h >= f && h < t));
+function noticeState(s, now) {
+  const o = isObj(s) ? s : {};
+  const t = v => (Number.isFinite(v) && v > 0 && v <= now + MIN ? v : 0);   // C-N1: a time ahead of the clock is not trusted
+  const ids = a => (Array.isArray(a) ? a : []).filter(x => typeof x === 'string' && x && x.length <= 80).slice(-NOTICE.max);
+  const str = v => (typeof v === 'string' ? v.slice(0, 300) : '');
+  return {
+    v: 1, base: o.base === true, ended: ids(o.ended), live: ids(o.live), engine_stop: str(o.engine_stop), engine_stale: str(o.engine_stale),
+    looked_at: t(o.looked_at), woke_at: t(o.woke_at),
+    retry_at: Number.isFinite(o.retry_at) && o.retry_at > now && o.retry_at <= now + NOTICE.retryMin * MIN ? o.retry_at : 0,
+    pending: (Array.isArray(o.pending) ? o.pending : []).filter(p => isObj(p) && NOTICE_KINDS.includes(p.kind) && t(p.at)).slice(-50).map(p => ({
+      kind: p.kind, at: p.at,
+      ...(typeof p.id === 'string' ? { id: p.id.slice(0, 80) } : {}),
+      ...(FINAL_JOB.has(p.state) ? { state: p.state } : {}),
+      ...(typeof p.why === 'string' ? { why: p.why.slice(0, 80) } : {}),
+      ...(p.dead === true ? { dead: true } : {}),
+      ...(typeof p.key === 'string' ? { key: p.key.slice(0, 300) } : {}),
+    })),
+  };
+}
+function noticeBody(group, items) {
+  const last = items[items.length - 1];
+  if (group === 'engine-stop') return last.why ? `The week engine stopped: ${last.why}.` : 'The week engine stopped.';
+  if (group === 'engine-stale') return `The week engine has not checked in for over ${NOTICE.staleMin} minutes${last.dead ? '; its process is gone' : ''}.`;
+  if (items.length === 1) {
+    return last.state === 'done' ? 'A job is done; the result is under Jobs.'
+      : last.state === 'failed' ? 'A job failed; the reason is under Jobs.' : 'A job was stopped; the reason is under Jobs.';
+  }
+  const n = { done: 0, failed: 0, stopped: 0 };
+  for (const i of items) n[FINAL_JOB.has(i.state) ? i.state : 'stopped']++;
+  return `${items.length} jobs ended (${Object.entries(n).filter(([, c]) => c).map(([k, c]) => `${c} ${k}`).join(', ')}); see Jobs.`;
+}
+// jobs: the model's (state, ended_at, started_at); engine: ~/.wk/engine/state.json or null; engineMtime: its file time;
+// engineAlive: its pid answers (null: no pid); state: what the last call returned (or nothing); settings: remote.json "reminders";
+// off: no phone to tell (reminders off, or no phone subscribed). Returns { sends: [{group, title, body, tag, count}], state, reason }.
+export function noticeDecide({ jobs, engine = null, engineMtime = 0, engineAlive = null, state = null, now = Date.now(), settings, off = false, parts = localParts } = {}) {
+  const st = noticeState(state, now), first = !st.base, events = [];
+  if (first || (st.looked_at && now - st.looked_at > NOTICE.gapMin * MIN)) st.woke_at = now;
+  const ended = new Set(st.ended), live = new Set(st.live), nowLive = [];
+  for (const j of Array.isArray(jobs) ? jobs : []) {
+    if (!isObj(j) || typeof j.id !== 'string' || !j.id || j.id.length > 80) continue;
+    if (!ENDED_JOB.has(j.state)) { nowLive.push(j.id); ended.delete(j.id); continue; }   // a job that runs again (a reply) can end again
+    if (ended.has(j.id)) continue;
+    ended.add(j.id);
+    const t = Math.max(timeMs(j.ended_at), timeMs(j.started_at));
+    const recent = t > 0 && t <= now + MIN && now - t <= NOTICE.recentH * HOUR;
+    if (!first && (live.has(j.id) || recent)) events.push({ kind: 'job', id: j.id, state: j.state === 'waiting' ? 'done' : j.state, at: now });
+  }
+  st.ended = [...ended].slice(-NOTICE.max);
+  st.live = nowLive.slice(-NOTICE.max);
+  const e = isObj(engine) ? engine : null;
+  if (e) {
+    const started = timeMs(e.startedAt), stoppedAt = timeMs(e.stoppedAt);
+    const why = typeof e.stoppedReason === 'string' ? e.stoppedReason.slice(0, 200) : '';
+    if (e.running !== true && (stoppedAt || why)) {
+      const key = `${started}|${stoppedAt}|${why}`;
+      if (key !== st.engine_stop) {
+        st.engine_stop = key;
+        const old = stoppedAt > 0 && now - stoppedAt > NOTICE.recentH * HOUR;
+        if (!first && !old) events.push({ kind: 'engine-stop', why: engineWhy(why), key, at: now });
+      }
+      st.pending = st.pending.filter(p => p.kind !== 'engine-stale');   // stopped: "has not checked in" has nothing to add
+    } else if (e.running === true) {
+      const mtime = Number.isFinite(engineMtime) && engineMtime > 0 && engineMtime <= now + MIN ? engineMtime : 0;   // C-N1, as above
+      const tick = Math.max(timeMs(e.lastTickAt), started, mtime);
+      const dead = engineAlive === false;
+      const since = dead ? tick : Math.max(tick, st.woke_at);
+      const key = `${started}|${tick}`;
+      st.pending = st.pending.filter(p => p.kind !== 'engine-stale' || p.key === key);   // it checked in since: old news
+      if (tick > 0 && now - since > NOTICE.staleMin * MIN && key !== st.engine_stale) {
+        st.engine_stale = key;
+        events.push({ kind: 'engine-stale', ...(dead ? { dead: true } : {}), key, at: now });
+      }
+    }
+  }
+  st.pending = [...st.pending, ...events].filter(p => p.at <= now + MIN && now - p.at <= NOTICE.keepH * HOUR).slice(-50);
+  st.looked_at = now; st.base = true;
+  if (off) { st.pending = []; st.retry_at = 0; return { sends: [], state: st, reason: 'no phone to tell' }; }
+  if (!st.pending.length) return { sends: [], state: st, reason: 'nothing new' };
+  const cfg = settingsFrom(settings);
+  if (quietHour(parts(now).hour, cfg.quietFrom, cfg.quietTo)) return { sends: [], state: st, reason: `quiet hours: held until ${String(cfg.quietTo).padStart(2, '0')}:00` };
+  if (st.retry_at && now < st.retry_at) return { sends: [], state: st, reason: 'the last push did not arrive: trying again later' };
+  const sends = [];
+  for (const group of NOTICE_KINDS) {
+    const items = st.pending.filter(p => p.kind === group);
+    if (items.length) sends.push({ group, title: 'Watchkeeper', body: noticeBody(group, items), tag: `wk-notice-${group}-${now}`, count: items.length });
+  }
+  return { sends, state: st, reason: '' };
+}
+// After the pushes (got: group -> a phone got it): what arrived is done; the rest is tried again in 15 minutes.
+export function noticeAfter(state, got, now = Date.now()) {
+  const pending = (Array.isArray(state && state.pending) ? state.pending : []).filter(p => !(got && got[p.kind]));
+  return { ...state, pending, retry_at: pending.length ? now + NOTICE.retryMin * MIN : 0 };
+}
+
 // ---------------------------------------------------------------- the protocol
 // P2-272: ~/.wk/KILL (or $WK_HOME/KILL, or the file gates.json names) halts every remote action except these
 export const STOP_SWITCH_ON = 'Stop switch is on; the Mac did nothing. Turn it off on the Mac or from the phone first.';
@@ -182,9 +415,10 @@ export const stopSwitchOn = p => {
   try { return fs.existsSync(D.killFilePath(p.pluginPath, p.home)); } catch { return false; }
 };
 export class Bridge {
-  constructor({ send, now = () => Date.now(), freeMbFn = freeMb, pushRequest } = {}) {
+  constructor({ send, now = () => Date.now(), freeMbFn = freeMb, pushRequest, collect } = {}) {
     this.send = send; this.now = now; this.freeMbFn = freeMbFn;
     this.pushRequest = pushRequest;   // P2-295: tests pass a fake; undefined uses push-lib's https request
+    this.collect = collect;   // P2-305 R5: tests pass a fake panel collect; undefined uses the panel's
     this.seen = new Seen();
     this.lastHash = null; this.lastPushAt = 0; this.pushing = false; this.dirty = false;
     this.keysHash = null; this.queue = Promise.resolve(); this.hits = [];
@@ -197,9 +431,9 @@ export class Bridge {
     return this.pushState(true);
   }
   onLine(o) {
-    if (o.t === 'cmd') { this.queue = this.queue.then(() => this.command(o.envelope)).catch(e => logLine({ ev: 'cmd-error', why: cleanCut(e.message, 200) })); return this.queue; }
-    if (o.t === 'key') { const r = takeKey(o.key, this.now()); if (r.ok && r.answered) this.sendKeys(true); else if (r.ok) this.dirty = true; else logLine({ ev: 'key-refused', why: r.why }); return null; }
-    logLine({ ev: 'unknown-line', t: cleanCut(o.t, 20) });
+    if (o.t === 'cmd') { this.queue = this.queue.then(() => this.command(o.envelope)).catch(e => quietLog({ ev: 'cmd-error', why: cleanCut(e.message, 200) })); return this.queue; }
+    if (o.t === 'key') { const r = takeKey(o.key, this.now()); if (r.ok && r.answered) this.sendKeys(true); else if (r.ok) this.dirty = true; else quietLog({ ev: 'key-refused', why: r.why }); return null; }
+    quietLog({ ev: 'unknown-line', t: cleanCut(o.t, 20) });
     return null;
   }
   sendKeys(force = false) {
@@ -307,15 +541,17 @@ export class Bridge {
     this.pushing = true;
     try {
       const remote = readRemote();
-      const model = await buildModel(remote, now, { freeMbFn: this.freeMbFn });
+      const model = await buildModel(remote, now, { freeMbFn: this.freeMbFn, ...(this.collect ? { collect: this.collect } : {}) });
+      quietOk('push-error', now);
       await this.remind(model, now);
+      await this.notice(model, now);   // P2-305 R5
       const h = modelHash(model);
       if (!force && h === this.lastHash && now - this.lastPushAt < HEARTBEAT()) return false;
       if (this.send({ t: 'state', model }) === false) return false;
       this.lastHash = h; this.lastPushAt = now; this.dirty = false;
       setStatus({ last_push_at: now });
       return true;
-    } catch (e) { logLine({ ev: 'push-error', why: cleanCut(e.message, 200) }); return false; } finally { this.pushing = false; }
+    } catch (e) { quietLog({ ev: 'push-error', why: cleanCut(e.message, 200) }, now); return false; } finally { this.pushing = false; }
   }
   // P2-295: phone reminders. Runs on every model build, also when nothing changed for the web page and while the Stop switch is
   // on (a reminder changes nothing). Counts only; the text is scrubbed and cut to 160 characters. Never breaks pushState.
@@ -340,8 +576,42 @@ export class Bridge {
         if (!r.sent) keep = unsentState({ state: prior, out, now });
       }
       writePrivate(file, JSON.stringify(keep) + '\n');
+      quietOk('remind-error', now);
       return out;
-    } catch (e) { logLine({ ev: 'remind-error', why: cleanCut(e.message, 200) }); return null; }
+    } catch (e) { quietLog({ ev: 'remind-error', why: cleanCut(e.message, 200) }, now); return null; }
+  }
+  // P2-305 R5: notices. One push when a job ends, when the week engine stops, and when the engine's state is over 30 minutes
+  // old while it says it runs (noticeDecide). Runs on every model build, like remind; never breaks pushState. The state file
+  // (remote-notice.json) is written when it changes, or once a minute (the time of the last look tells a sleep from a gap).
+  async notice(model, now) {
+    try {
+      const raw = readJsonFile(FILES.remote(), {});
+      const settings = isObj(raw) ? raw.reminders : undefined;
+      const off = (isObj(settings) && settings.on === false) || !pushSummary().on;
+      const ef = path.join(wkHome(), 'engine', 'state.json');
+      const engine = readJsonFile(ef, null);
+      let engineMtime = 0; try { engineMtime = fs.statSync(ef).mtimeMs; } catch { /* no week engine yet */ }
+      const engineAlive = isObj(engine) && Number.isInteger(engine.pid) && engine.pid > 0 ? pidAlive(engine.pid) : null;
+      const file = path.join(wkHome(), 'remote-notice.json');
+      const prior = readJsonFile(file, null);
+      const out = noticeDecide({ jobs: isObj(model) ? model.jobs : [], engine, engineMtime, engineAlive, state: prior, now, settings, off });
+      let keep = out.state;
+      if (out.sends.length) {
+        const remote = readRemote(), got = {};
+        for (const n of out.sends) {
+          const r = await sendAll({ title: n.title, body: cleanCut(scrub(n.body), 160), tag: n.tag }, { subject: remote.origin || undefined, request: this.pushRequest, now });
+          noticeLog({ ev: 'notice', kind: n.group, count: n.count, sent: r.sent, failed: r.failed, removed: r.removed }, now);
+          got[n.group] = r.sent > 0;
+        }
+        keep = noticeAfter(keep, got, now);
+      }
+      const age = isObj(prior) ? now - prior.looked_at : -1;
+      const same = isObj(prior) && age >= 0 && age < MIN && JSON.stringify({ ...prior, looked_at: 0 }) === JSON.stringify({ ...keep, looked_at: 0 });
+      if (!same) writePrivate(file, JSON.stringify(keep) + '\n');
+      noticeDropped(keep.pending, now);   // after the state is saved: the log never comes between a push and its record
+      quietOk('notice-error', now);
+      return out;
+    } catch (e) { quietLog({ ev: 'notice-error', why: cleanCut(e.message, 200) }, now); return null; }
   }
   // Job events: the new ones since the last push, batched (one message per job per second at most).
   pushJobs() {
@@ -389,34 +659,39 @@ export async function run({ once = false, transportCmd = null } = {}) {
   const quit = () => { stopping = true; if (link) link.close(); };
   process.on('SIGTERM', quit); process.on('SIGINT', quit);
   setStatus({ pid: process.pid, started_at: Date.now(), connected: false });
+  resetQuietLog();   // P2-305 R5: a new run writes its first lines
   // C-N3: the push key pair is made here and in setup, never while building the model
-  try { vapidKeys(); } catch (e) { logLine({ ev: 'push-key-error', why: cleanCut(e.message, 120) }); }
+  try { vapidKeys(); } catch (e) { quietLog({ ev: 'push-key-error', why: cleanCut(e.message, 120) }); }
   const connect = async () => {
     const remote = readRemote();
     let file, args;
     const noServer = serverProblem(remote);
-    if (noServer) { logLine({ ev: 'link-error', why: 'no server set' }); setStatus({ connected: false, last_error: noServer }); return; }
+    if (noServer) { quietLog({ ev: 'link-error', why: 'no server set' }); setStatus({ connected: false, last_error: noServer }); return; }
     if (transportCmd) { file = transportCmd; args = []; }
     else {
       const key = path.resolve(expand(remote.key));
-      if (!fs.existsSync(key)) { logLine({ ev: 'link-error', why: 'no key: run wk-remote setup' }); setStatus({ connected: false, last_error: 'No key yet: run wk-remote setup.' }); return; }
-      try { args = sshArgv(remote, key); } catch (e) { logLine({ ev: 'link-error', why: e.message }); setStatus({ connected: false, last_error: e.message }); return; }
+      if (!fs.existsSync(key)) { quietLog({ ev: 'link-error', why: 'no key: run wk-remote setup' }); setStatus({ connected: false, last_error: 'No key yet: run wk-remote setup.' }); return; }
+      try { args = sshArgv(remote, key); } catch (e) { quietLog({ ev: 'link-error', why: e.message }); setStatus({ connected: false, last_error: e.message }); return; }
       file = process.env.WK_SSH_BIN || 'ssh';
     }
     const bridge = new Bridge({ send: o => (link ? link.send(o) : false) });
-    link = openLink({ file, args, onLine: o => bridge.onLine(o), log: o => logLine(o) });
+    link = openLink({ file, args, onLine: o => bridge.onLine(o), log: o => quietLog(o) });
     const t0 = Date.now();
     setStatus({ connected: true, connected_at: t0, last_error: null });
-    logLine({ ev: 'link-open' });
-    let ticking = false;
-    const timer = setInterval(async () => { if (ticking || !link.open) return; ticking = true; try { await bridge.tick(); } finally { ticking = false; } }, Number(process.env.WK_BRIDGE_TICK_MS) || 1000);
+    quietOk('link-error'); quietLog({ ev: 'link-open' });   // written as "link-open" once the link has stayed up a minute
+    let ticking = false, upSaid = false;
+    const timer = setInterval(async () => {
+      if (!upSaid && link && link.open && Date.now() - t0 >= LINK_UP_S * 1000) { upSaid = true; quietLog({ ev: 'link-up', up_s: Math.round((Date.now() - t0) / 1000) }); }
+      if (ticking || !link.open) return;
+      ticking = true; try { await bridge.tick(); } finally { ticking = false; }
+    }, Number(process.env.WK_BRIDGE_TICK_MS) || 1000);
     bridge.start().catch(() => {});
     const end = await link.closed;
     clearInterval(timer);
     await bridge.queue.catch(() => {});
     link = null;
     const why = end.err || (end.code != null ? `the link ended (exit ${end.code})` : `the link ended (${end.signal || 'closed'})`);
-    logLine({ ev: 'link-closed', why: cleanCut(why, 200), up_s: Math.round((Date.now() - t0) / 1000) });
+    quietLog({ ev: 'link-closed', why: cleanCut(why, 200), up_s: Math.round((Date.now() - t0) / 1000) });
     setStatus({ connected: false, last_close_at: Date.now(), last_error: cleanCut(why, 200) });
   };
   if (once) await connect();

@@ -707,7 +707,7 @@ function renderGemini(m) {
 // belong to. Times are relative, so the phone page (drawn on the server) says the same as the panel.
 function queueCheckLine(g, now) {
   const q = g && g.queueCheck;
-  if (!q) return `<p class="hint queue-check">Queue check: no run yet. To set it up, press Copy Gemini prompt in the W panel. Once you switch it on, its next run shows here.</p>`;
+  if (!q) return `<p class="hint queue-check">Queue check in the Antigravity App: no run yet. In the Antigravity IDE, the W panel looks at the queue itself and offers a waiting task in a notice.</p>`;
   const t = q.title ? `"${q.title}"` : 'the waiting work', end = x => (/[.!?]$/.test(x) ? x : `${x}.`);
   const why = q.reason ? `: ${q.reason.replace(/[.\s]+$/, '')}` : '';
   // review M1 and M4: a wait after a start that failed is a warning too; a run that failed with no item failed as a whole
@@ -958,6 +958,25 @@ function renderSkillReview(lib) {
           + ` <button type="button" class="btn btn-secondary btn-small" data-cmd="skillReject" data-slug="${esc(ref)}">Reject</button></span>`
           : ` <span class="hint">This source has no valid slug in sources.json, so it cannot be approved here.</span>`) + `</li>`;
     }).join('') + `</ul></div>`;
+}
+
+// P2-306 (C): the extension radar's finds (bin/wk-radar.mjs, daily, no model). Open is a plain link; nothing is installed from here.
+function renderRadar(radar) {
+  const r = radar || {};
+  if (!r.ran) return '<p class="empty">The radar has not run yet.</p><p class="hint">It runs once a day. To run it now: <code>node bin/wk-radar.mjs run --force</code>.</p>';
+  const list = Array.isArray(r.finds) ? r.finds : [];
+  if (!list.length) return '<p class="empty">No finds right now.</p>';
+  return `<ul class="radar-list">` + list.map(f => {
+    const id = typeof f.id === 'string' && D.RADAR_ID.test(f.id) ? f.id : '';
+    return `<li class="radar-item"><span class="skill-name">${esc(f.name || f.id)}</span>`
+      + (f.breakout ? ` <span class="badge">Breakout</span>` : '')
+      + (f.description ? ` <span class="hint">${esc(f.description)}</span>` : '')
+      + (f.why ? `<br><span class="hint">${esc(f.why)}</span>` : '')
+      + `<span class="actions">`
+      + (f.link && D.RADAR_LINK.test(f.link) ? `<a href="${esc(f.link)}" title="Open its page">Open</a> ` : '')
+      + (id ? `<button type="button" class="btn btn-secondary btn-small" data-cmd="radarDismiss" data-id="${esc(id)}">Dismiss</button>` : '')
+      + `</span></li>`;
+  }).join('') + `</ul>`;
 }
 
 function renderSkills(m, { withReview = true } = {}) {
@@ -1372,7 +1391,10 @@ function renderBridge(m) {
   const status = !b.on ? '<p class="bridge-state">Bridge is off. <code>wk-bridge on</code> turns it on.</p>'
     : `<p class="bridge-state">Bridge is on. Waiting in Claude: <strong>${esc(b.routes && b.routes.claude_wait || 'nobody')}</strong>; hooks are ${esc(b.routes && b.routes.hooks || 'off')}.</p>`;
   const gc = (b.routes && b.routes.gemini_chain) || { on: false, offered_1h: 0 };
-  const chainLine = `<p class="bridge-chain">Gemini chain: ${gc.on ? 'on' : 'off'}${gc.on ? ` (${esc(String(gc.offered_1h || 0))} offers in the last hour, all conversations)` : ''} · <code>wk-bridge gemini-chain ${gc.on ? 'off' : 'on'}</code></p>`;
+  // P2-302: the chain is retired (it continued long chats); an old marker still shows, with the command that removes it.
+  const chainLine = gc.on
+    ? `<p class="bridge-chain">Gemini chain: on (${esc(String(gc.offered_1h || 0))} offers in the last hour, all conversations) · <code>wk-bridge gemini-chain off</code></p>`
+    : '<p class="bridge-chain">Gemini chain: retired. Each task gets a new chat.</p>';
   const heldIds = Array.isArray(b.held) ? b.held : [];
   const heldLine = heldIds.length ? `<p class="bridge-held"><span class="bridge-chip tone-amber held-chip">held</span> ${esc(heldIds.length === 1 ? '1 task on hold' : heldIds.length + ' tasks on hold')}: ${heldIds.map(id => `<code>${esc(id)}</code>`).join(', ')}. <code>wk-task release &lt;id&gt;</code> lifts a hold.</p>` : '';
   const towers = `<div class="bridge-counts">
@@ -1435,6 +1457,7 @@ function renderSections(m, open) {
     orchestrator: lite ? '' : renderOrchestrator(m),
     skills: lite ? '' : renderSkills(m, { withReview: false }),
     // P2-272 (P3-A): the frame. The review queue sits in the Ops drawer; the status bar and the limits footer's label.
+    radar: lite ? '' : renderRadar(m.radar),
     skillReview: lite ? '' : (renderSkillReview(m.skillLibrary || {}) || '<p class="empty">Nothing to review.</p>'),
     statusbar: lite ? '' : renderStatusBar(m),
     // P2-298: the short how-to after install, the Mac's panel only, until Got it
@@ -1525,11 +1548,15 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
     <div class="actions"><button type="button" class="btn" data-cmd="addTask">Add to Gemini's queue</button></div>
     <p class="hint" id="task-help">The task is for the first folder open in this window. Gemini works in a copy. Watchkeeper checks the changed files, and the test when one is set, before it asks you.</p>
     <p class="feedback" id="feedback-task" aria-live="polite"></p>
-    <h3 id="h-queue-check">Check the queue every 30 minutes</h3>
-    <p class="hint" id="gemini-prompt-help">Press Copy Gemini prompt, paste it into a new Gemini chat in Antigravity and send it. Then switch on "Watchkeeper queue check" under Automations. It checks the queue every 30 minutes from 09:00 to 21:30 without using Gemini, and starts a Gemini chat only when work waits.</p>
-    <div class="actions"><button type="button" class="btn" data-cmd="copyGeminiPrompt" aria-describedby="gemini-prompt-help">Copy Gemini prompt</button></div>
+    <h3 id="h-queue-check">Start Gemini's next task</h3>
+    <p class="hint" id="gemini-start-help">Each task gets its own new Gemini chat, so no chat grows long and costly. The button opens a new chat and copies the task's prompt: you choose the model, paste and send. While Antigravity is open, Watchkeeper looks at the queue every 5 minutes without using Gemini and offers a waiting task in a notice.</p>
+    <div class="actions"><button type="button" class="btn" data-cmd="startNextTask" aria-describedby="gemini-start-help">Start the next task in a new chat</button></div>
     <p class="feedback" id="feedback-copy" aria-live="polite"></p>
-    <p class="hint">To have Gemini take the next task now, type /wk-take-task in Antigravity.</p>
+    <p class="hint">Or open a new Gemini chat yourself and type /wk-take-task.</p>
+    <details class="queue-app" id="queue-app" data-id="wk-queue-app"><summary>Using the Antigravity App?</summary>
+    <p class="hint" id="queue-app-help">The App can check the queue on a schedule and start the chat itself. Press Set up for the App, then switch on "Watchkeeper queue check" under Automations in the App. The Antigravity IDE runs no automations.</p>
+    <div class="actions"><button type="button" class="btn btn-secondary" data-cmd="installQueueCheck" aria-describedby="queue-app-help">Set up for the App</button></div>
+    </details>
     <div class="slot" data-slot="automation"></div>
     <div class="slot" data-slot="routes"></div>
   </section>
@@ -1547,6 +1574,8 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
   </section>
   <section id="sec-review" aria-labelledby="h-review" data-plugin-only="1" hidden><h2 id="h-review">Library review</h2><div class="slot" data-slot="skillReview"></div>
     <p class="feedback" id="feedback-review" aria-live="polite"></p></section>
+  <section id="sec-radar" aria-labelledby="h-radar" data-plugin-only="1" hidden><h2 id="h-radar">Radar</h2><p class="hint">New extensions and tools that many people use. Nothing is installed from here.</p><div class="slot" data-slot="radar"></div>
+    <p class="feedback" id="feedback-radar" aria-live="polite"></p></section>
   </details>
   <details class="ops-group" id="ops-work" data-id="ops-work" data-ops-group><summary>Projects, spend and advice</summary>
   <section aria-labelledby="h-projects" data-needs="projects" hidden><h2 id="h-projects">Projects</h2><div class="slot" data-slot="projects"></div></section>
@@ -1667,4 +1696,4 @@ ${styleUris.map(u => `<link rel="stylesheet" href="${esc(u)}">`).join('\n')}
 </html>`;
 }
 
-module.exports = { renderHowto, goAheadSplit, leftReasons, WAITS_OWNER, OWNER_CALL, renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };
+module.exports = { renderHowto, goAheadSplit, leftReasons, WAITS_OWNER, OWNER_CALL, renderAutomation, renderApiKeys, GEMINI_FREE_NOTICE, renderBridge, BRIDGE_TONE, dagCard, renderChannel, renderChannelUpdate, statusLineText, renderUsage, resetLine, promptBadge, repromptDrawer, ICONS, geminiLabelOf, renderStatusBar, waitingCount, renderSkillReview, renderRadar, limitsLabel, isArchivedWk, graphBadgeText, renderJobs, renderProjects, renderPhone, renderOrchestrator, renderSkills, renderRail, renderChatThread, eventLine, isLocal, LOCAL_LINE, JOB_WORDS, renderWaiting, renderGemini, renderRoutes, expandable, sessionsOnly, renderAbout, esc, when, ago, span, pct, usd, tok, lockSince, reasonWords, status, paceSentence, renderStatus, renderPace, renderSpend, renderSessions, renderAdvice, renderUpdate, renderInbox, renderControls, renderSections, renderPage };

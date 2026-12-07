@@ -443,7 +443,7 @@
     keepField(t);
   });
 
-  const RUNS = /^(apiKeySave|apiKeyCheck|apiKeyRemove|okQuestion|sendAnswer|decide|removal|approveAll|installAsk|jobStart|jobReply|jobStop|watchdogScan|watchdogRecover|trustKey|rejectKey|remoteOn|remoteOff|undoTask|addTask|repromptRewrite|repromptSend|orchestrateRun|skillsSync|graphRefresh|chatDraft|chatConfirm|chatSendToIde|chatContinueFromClaude|chatTakeTask|chatHandoffToClaude|skillApprove|skillReject|dagRun|dagStop|dagMerge|dagCheck|bridgeOpenClaude|bridgeOpenAntigravity)$/;
+  const RUNS = /^(apiKeySave|apiKeyCheck|apiKeyRemove|okQuestion|sendAnswer|decide|removal|approveAll|installAsk|jobStart|jobReply|jobStop|watchdogScan|watchdogRecover|trustKey|rejectKey|remoteOn|remoteOff|undoTask|addTask|repromptRewrite|repromptSend|orchestrateRun|skillsSync|graphRefresh|chatDraft|chatConfirm|chatSendToIde|chatContinueFromClaude|chatTakeTask|chatHandoffToClaude|skillApprove|skillReject|radarDismiss|dagRun|dagStop|dagMerge|dagCheck|bridgeOpenClaude|bridgeOpenAntigravity)$/;
   window.addEventListener('message', e => {
     const m = e.data;
     if (!m || typeof m !== 'object') return;
@@ -671,6 +671,9 @@
       if (gb) gb.textContent = 'Graph: updating…';
       b.disabled = true;
       vscode.postMessage({ cmd });
+    } else if (cmd === 'radarDismiss') {
+      say('Dismissing…', true, 'radar');
+      vscode.postMessage({ cmd, id: b.getAttribute('data-id') || '' });
     } else if (cmd === 'skillApprove' || cmd === 'skillReject') {
       say(cmd === 'skillApprove' ? 'Approving and indexing…' : 'Rejecting…', true, b.closest('#sec-review') ? 'review' : 'skills');
       vscode.postMessage({ cmd, slug: b.getAttribute('data-slug') || '' });

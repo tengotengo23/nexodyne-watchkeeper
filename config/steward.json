@@ -9,8 +9,10 @@
   "pace": {
     "ceiling": 0.80, "landTo": 0.98, "lastHours": 24, "aheadSlack": 0.03,
     "meterMaxAgeH": 12, "meterFreshMin": 20, "ownerActiveMin": 10, "unknownMaxCallsPerDay": 2, "fiveHourHold": 0.9,
+    "fiveHourSlow": 0.75, "handoff": { "fiveHour": 0.85, "weekly": 0.92 }, "jobStopPct": 90,
     "phase": "shadow", "ramp": { "shadow": 0.25, "half": 0.5, "full": 1 }
   },
+  "engine": { "_comment": "P2-305 R3, the week engine (bin/wk-engine.mjs): one look every tickMin minutes, and no model is called in any look. mode practice (the default): the engine only logs what it would start. Live needs `wk engine live`, and that is refused until docs/TERMS-REGISTER.md carries the owner's approval line. Once live, the engine works a quarter, half, then all of each day (the pace.ramp values, one step up every stepHours without a safety bypass). smallSizes: the order sizes that may start on a usage reading older than pace.meterFreshMin. lastDaySizes: the sizes that may start in the last pace.lastHours of the week. The pace numbers above are the only ones: pace.fiveHourSlow is the five-hour share from which the pace reading says slow; pace.handoff holds the handoff thresholds (the owner's ~/.wk/handoff.json still wins); pace.jobStopPct is the weekly percentage from which a remote job is refused (pace_stop_pct in ~/.wk/remote.json still wins).", "mode": "practice", "tickMin": 15, "smallSizes": ["S"], "lastDaySizes": ["S", "M"], "stepHours": 24 },
   "maintenance": { "_comment": "P2-273, widened by P2-295: automatic work may use at most maxWeekShare of the week. scope all (the default): every automatic steward visit to any project and the steward's usage probe count, and every automatic visit waits once the share is used; tasks are never counted or held. scope own: the earlier rule, only visits to the projects listed here or inside the plugin folder and the probe count, and only those projects wait. items are further ledger item names or prefixes that count.", "scope": "all", "maxWeekShare": 0.10, "projects": ["watchkeeper"], "items": ["steward:probe"] },
   "rotation": { "window": 42 },
   "inbox": { "perProject": 5, "total": 12, "autoMax": 40 },

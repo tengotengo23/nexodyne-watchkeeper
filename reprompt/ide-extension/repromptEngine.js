@@ -709,7 +709,7 @@ async function rewriteWithProvider({
         {
           systemInstruction: { parts: [{ text: sysPrompt }] },
           contents: [{ role: "user", parts: [{ text: usrPrompt }] }],
-          generationConfig: { maxOutputTokens: 65536, thinkingConfig: { thinkingLevel: "high" } },
+          generationConfig: { maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: "low" } },
         }
       );
       const parts = (((data.candidates || [])[0] || {}).content || {}).parts || [];

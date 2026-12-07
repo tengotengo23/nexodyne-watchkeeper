@@ -341,8 +341,9 @@ test('render: the page has the two new sections, hidden until the data says so; 
   assert.ok(html.indexOf('</header>') < html.indexOf('h-waiting'));
   // P2-298 changed these two on purpose: Copy Gemini prompt (the queue check, which spends no Gemini turn on an empty queue)
   // replaced the automation prompt button; that button now sits in the older automation's closed box (renderAutomation).
-  assert.match(html, /To have Gemini take the next task now, type \/wk-take-task in Antigravity\./);
-  assert.match(html, /data-cmd="copyGeminiPrompt" aria-describedby="gemini-prompt-help">Copy Gemini prompt</);
+  // P2-302 changed them again: Start the next task opens a new chat per task (the Antigravity IDE runs no automations).
+  assert.match(html, /Or open a new Gemini chat yourself and type \/wk-take-task\./);
+  assert.match(html, /data-cmd="startNextTask" aria-describedby="gemini-start-help">Start the next task in a new chat</);
   assert.match(html, /<option value="auto">Let Watchkeeper choose<\/option>/);
   assert.equal((html.match(/<option value="(read|quick|code|ui|plan|hard|review)">/g) || []).length, 7);
   // a stranger: no plugin, an orchestration folder with questions is not read and the new parts are empty

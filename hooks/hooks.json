@@ -28,7 +28,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/core/hook_bus.py\" PreToolUse"
+            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/bin/wk-hook.sh\" PreToolUse",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/core/hook_bus.py\" PreToolUse --extras"
           }
         ]
       }
@@ -80,7 +91,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/core/hook_bus.py\" Stop"
+            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/bin/wk-hook.sh\" Stop --then \"${CLAUDE_PLUGIN_ROOT}/core/hook_bus.py\"",
+            "timeout": 600
           }
         ]
       }

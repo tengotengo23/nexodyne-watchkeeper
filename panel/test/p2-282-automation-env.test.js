@@ -30,7 +30,8 @@ test('automationText fills <budget>, <ABS> and the schedule from the config', ()
   assert.ok(t.trimEnd().endsWith('an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).'));
   assert.ok(!t.includes('your review and merge'));
   // P2-298 changed this line on purpose: the /schedule timer spent Gemini turns on every check; the queue check spends none.
-  assert.ok(t.includes('A lighter way: the queue check. Press Copy Gemini prompt in the W panel, send it in a new Gemini chat in Antigravity, then switch on "Watchkeeper queue check" under Automations. It checks the queue without using Gemini and starts a Gemini chat only when work waits.'));
+  // P2-302: the setup is a script now (Set up for the App), and the IDE runs no automations
+  assert.ok(t.includes('A lighter way: the queue check. In the W panel, press Set up for the App, then switch on "Watchkeeper queue check" under Automations in the Antigravity App. It checks the queue without using Gemini and starts a Gemini chat only when work waits. The Antigravity IDE runs no automations: there the W panel offers each waiting task in a notice.'));
   assert.ok(!t.includes('/schedule'));
 });
 

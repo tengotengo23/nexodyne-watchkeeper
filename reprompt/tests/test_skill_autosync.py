@@ -415,12 +415,11 @@ class SkillAutoSyncAndJudgmentTests(unittest.TestCase):
             )
             out2 = json.loads(p2.stdout)
             sys_msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
-            summary2 = out2["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertNotIn("metadata", out2["injectSteps"][0]["systemMessage"])  # P2-302
             self.assertIn("**Load", sys_msg2)
             self.assertIn("**Unload", sys_msg2)
             self.assertIn("stride-threat-model", sys_msg2)
             self.assertIn("stitch-ui", sys_msg2)
-            self.assertIn("Unloaded: stitch-ui", summary2)
 
             # Claude Code UserPromptSubmit non-rp Turn 1 -> Load stitch-ui
             c1 = subprocess.run(

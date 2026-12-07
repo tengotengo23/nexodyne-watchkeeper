@@ -1,12 +1,12 @@
 {
-  "_comment": "P2-298: the short how-to after install. wk setup, wk help, wk-antigravity install, wk-graphify install, the first Claude Code session (once per edition) and the W panel's card (once per edition, Got it) all show this one text. Raise edition when the steps change, so everyone sees them once more.",
-  "edition": 1,
+  "_comment": "P2-298: the short how-to after install. wk setup, wk help, wk-antigravity install, wk-graphify install, the first Claude Code session (once per edition) and the W panel's card (once per edition, Got it) all show this one text. Raise edition when the steps change, so everyone sees them once more. Edition 4 (P2-306, Watchkeeper 4.0.0): step 1 says that wk setup switches everything on and that /wk features shows it; the two ways to give work are one step.",
+  "edition": 4,
   "title": "How to use Watchkeeper",
   "steps": [
-    "The W panel (the W in the sidebar) shows what waits, what Gemini and Claude are doing, and what needs you.",
-    "Queue work for Gemini: in a project that uses git, type /wk task \"what to do\". Claude can queue work too.",
-    "To check the queue every 30 minutes (09:00 to 21:30): press Copy Gemini prompt in the W panel, paste it into a new Gemini chat in Antigravity and send it, then switch on \"Watchkeeper queue check\" under Automations.",
-    "Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it. You can undo a merge in the W panel.",
-    "/wk shows the overview. /wk stop turns on the Stop switch, so no new work starts; /wk go turns it off."
+    "After wk setup, everything runs by itself: the safety check in every new Claude tab, the task watcher and, on macOS, signed updates, the daily skill check and the extension radar. /wk features shows what is on and how to switch on the rest. Nothing in the background spends model tokens.",
+    "The W panel (the W in the sidebar) shows what waits, what Gemini and Claude are doing, and what needs you. /wk shows the overview; /wk stop turns on the Stop switch, so no new work starts; /wk go turns it off.",
+    "For project work, tell Gemini in Antigravity (pick Gemini 4 Carbon High) what you want built, fixed or changed: it briefs Claude Code, which directs the work, tests it and reports back. Or queue work for Gemini to do itself: in a project that uses git, type /wk task \"what to do\".",
+    "Gemini takes each waiting task in a new chat: press Start the next task in a new chat in the W panel (or answer its notice), choose the model it names, paste and send. In the Antigravity App, press Set up for the App and switch on \"Watchkeeper queue check\" under Automations.",
+    "Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it. You can undo a merge in the W panel."
   ]
 }

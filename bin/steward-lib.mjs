@@ -4,7 +4,7 @@
 // State lives in WK_STEWARD_DIR (default ~/.wk/steward). Order of every visit: policy, kill switch, lock, recovery, backoff, caps,
 // owner activity, project, privacy scan, meter and pace, call, validation. Any doubt means hold; the steward never guesses.
 import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import { spawn, spawnSync } from 'node:child_process';
-import { scanPII, gates, killOn, killFile, homeWk, readJSON, root } from './lib.mjs';
+import { scanPII, gates, killOn, killFile, homeWk, readJSON, root, SYSTEM_ENV, PS_BIN } from './lib.mjs';
 import { isLegal } from './model-pick.mjs';
 import { canCarbonFallback, runCarbonHigh } from './wk-carbon-fallback.mjs';
 
@@ -82,6 +82,14 @@ export function validateConfig(c) {
   chk(num(p.meterMaxAgeH, 0.1, 168), 'pace.meterMaxAgeH'); chk(num(p.meterFreshMin, 0, 1440), 'pace.meterFreshMin'); chk(num(p.ownerActiveMin, 0, 1440), 'pace.ownerActiveMin');
   chk(int(p.unknownMaxCallsPerDay, 0, 48), 'pace.unknownMaxCallsPerDay'); chk(num(p.fiveHourHold, 0.1, 1), 'pace.fiveHourHold');
   chk(isObj(p.ramp) && Object.values(p.ramp).every(v => num(v, 0.01, 1)) && Object.hasOwn(p.ramp, p.phase), 'pace.phase');
+  // P2-305 R3: the pace numbers that lived in code (0.75 here, 0.85 and 0.92 in wk-handoff, 90 in remote-lib) and the week engine's block.
+  // Each is optional: a deleted key gives the old number back (the pace keys) or no engine at all (the engine block).
+  const opt = (v, ok) => v === undefined || ok(v), sizes = v => Array.isArray(v) && v.length > 0 && v.every(x => ['S', 'M', 'L'].includes(x));
+  chk(opt(p.fiveHourSlow, v => num(v, 0.1, 1)), 'pace.fiveHourSlow'); chk(opt(p.jobStopPct, v => num(v, 1, 100)), 'pace.jobStopPct');
+  chk(opt(p.handoff, v => isObj(v) && opt(v.fiveHour, x => num(x, 0.1, 1)) && opt(v.weekly, x => num(x, 0.1, 1))), 'pace.handoff');
+  const E = c.engine;
+  chk(opt(E, v => isObj(v) && ['practice', 'live'].includes(v.mode)), 'engine.mode'); chk(opt(E, v => isObj(v) && num(v.tickMin, 1, 240)), 'engine.tickMin');
+  chk(opt(E, v => isObj(v) && opt(v.smallSizes, sizes) && opt(v.lastDaySizes, sizes)), 'engine sizes (S, M or L)'); chk(opt(E, v => isObj(v) && opt(v.stepHours, x => num(x, 1, 168))), 'engine.stepHours');
   chk(int(c.rotation.window, 3, 1000), 'rotation.window');
   chk(int(c.inbox.perProject, 1, 100), 'inbox.perProject'); chk(int(c.inbox.total, 1, 500), 'inbox.total'); chk(int(c.inbox.autoMax, 1, 5000), 'inbox.autoMax');
   chk(num(c.dedupe.jaccard, 0.3, 1), 'dedupe.jaccard');
@@ -230,7 +238,7 @@ export function paceReading(cfg, now, meter) {
   let decision = 'run', reason = null;
   if (!d.go) { decision = 'hold'; reason = d.reason; }
   else if (meter.utilization > win.elapsed) { decision = 'slow'; reason = 'ahead'; }
-  else if (Number.isFinite(five) && five >= 0.75) { decision = 'slow'; reason = 'five_hour'; }
+  else if (Number.isFinite(five) && five >= (p.fiveHourSlow ?? 0.75)) { decision = 'slow'; reason = 'five_hour'; }
   return { decision, reason, reprobe: false, code: decision === 'hold' ? 3 : 0, used: d.used, elapsed: d.elapsed, target: d.elapsed, behindPoints: round((win.elapsed - meter.utilization) * 100, 1), limit: d.limit, fiveHour: five,
     reservePoints: round((1 - p.ceiling) * 100, 1), reserveHeld: !d.lastStretch, reserveReleaseAt: iso(releaseAt), hoursLeft: d.hoursLeft, resetsAt: iso(win.end), meterAgeMin: ageMin };
 }
@@ -241,10 +249,14 @@ export function paceDecision({ cfg, win, used, fiveHour }) {
   else if (Number.isFinite(fiveHour) && fiveHour >= p.fiveHourHold) reason = 'five_hour';
   return { go: !reason, reason, used: round(used), elapsed: round(win.elapsed), limit, headroom: round(Math.max(0, limit - used)), behind: round(win.elapsed - used), lastStretch: last, hoursLeft: round(win.hoursLeft, 1) };
 }
-// the owner's own Claude sessions leave transcripts; any written in the last few minutes means "the owner is working": hold
-export function ownerActive(cfg, now) {
+// the owner's own Claude sessions leave transcripts; any written in the last few minutes means "the owner is working": hold.
+// P2-305 R3: excludeSessionIds names the sessions that are not the owner's (the week engine's own and every job's). A transcript is
+// <projects>/<folder>/<session id>.jsonl, so those files are skipped and the engine's own work never reads as "the owner is working".
+// Without the third argument the answer is the same as before.
+export function ownerActive(cfg, now, { excludeSessionIds } = {}) {
+  const skip = new Set(); for (const s of excludeSessionIds || []) if (typeof s === 'string' && s) skip.add(s + '.jsonl');
   const dir = path.join(process.env.WK_CLAUDE_HOME || path.join(os.homedir(), '.claude'), 'projects'); let newest = 0, n = 0;
-  try { for (const d of fs.readdirSync(dir, { withFileTypes: true })) { if (!d.isDirectory()) continue; let fl = []; try { fl = fs.readdirSync(path.join(dir, d.name)); } catch {} for (const f of fl) { if (!f.endsWith('.jsonl') || ++n > 20000) continue; try { const m = fs.statSync(path.join(dir, d.name, f)).mtimeMs; if (m > newest) newest = m; } catch {} } } } catch {}
+  try { for (const d of fs.readdirSync(dir, { withFileTypes: true })) { if (!d.isDirectory()) continue; let fl = []; try { fl = fs.readdirSync(path.join(dir, d.name)); } catch {} for (const f of fl) { if (!f.endsWith('.jsonl') || skip.has(f) || ++n > 20000) continue; try { const m = fs.statSync(path.join(dir, d.name, f)).mtimeMs; if (m > newest) newest = m; } catch {} } } } catch {}
   const ageMin = newest ? (now - newest) / 60000 : null; return { active: ageMin !== null && ageMin < cfg.pace.ownerActiveMin, ageMin };
 }
 
@@ -520,7 +532,7 @@ export function ingest({ cfg, ctx, res, recovered }) {
 export const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const LOCK_GRACE_MS = 5000;   // an unreadable lock younger than this may be one being written: it holds
 // is this live pid a steward visit? null when ps cannot tell (then the lock holds: never steal from what may be a live visit)
-const stewardPid = pid => { const r = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 }); if (r.error || r.status === null) return null; return r.status === 0 ? /wk-steward/.test(r.stdout) : false; };
+const stewardPid = pid => { const r = spawnSync(PS_BIN, ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', env: SYSTEM_ENV, timeout: 3000 }); if (r.error || r.status === null) return null; return r.status === 0 ? /wk-steward/.test(r.stdout) : false; };
 // what the current lock means: { gone } (released meanwhile), { held, pid } or { stale, raw, ino }
 function lockView(f, cfg, now) {
   let raw, ino, mtime; try { const st = fs.statSync(f); ino = st.ino; mtime = st.mtimeMs; raw = fs.readFileSync(f, 'utf8'); } catch (e) { return e.code === 'ENOENT' ? { gone: true } : { held: true, pid: null }; }

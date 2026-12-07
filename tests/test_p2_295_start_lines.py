@@ -35,6 +35,11 @@ class _Base(_TempHome):
         super().setUp()
         self._prev_graph = os.environ.get("WK_GRAPHIFY_DEFAULT")
         os.environ["WK_GRAPHIFY_DEFAULT"] = "0"
+        # P2-306: these tests cover the plugin printing the start lines itself; the real ~/.claude settings (HOME is not
+        # moved here) may run claude-notes' start hook, which makes the plugin step aside (tests/test_p2_306_start_brief.py).
+        brief = mock.patch.dict(os.environ, {"WK_START_BRIEF": "1"})
+        brief.start()
+        self.addCleanup(brief.stop)
 
     def tearDown(self) -> None:
         if self._prev_graph is None:
@@ -52,7 +57,7 @@ class _Base(_TempHome):
     def _run(self, event: str, payload: dict, lines_out: str = "", lines_code: int = 0, bypass: bool = False):
         calls: list[tuple[str, list[str], str]] = []
 
-        def fake(script, args, raw, timeout_s=20.0):
+        def fake(script, args, raw, timeout_s=20.0, extra_env=None):  # P2-306 A: the runner takes extra_env
             calls.append((script, list(args), raw))
             if script == "wk-bridge.mjs" and list(args)[:1] == ["lines"]:
                 return _proc(lines_out, lines_code)

@@ -418,6 +418,79 @@ class ContinuousLearningEndToEndTests(unittest.TestCase):
             if argv[0] == "doctor":
                 self.assertTrue(any(c["name"] == "autonomous_learning_db" for c in payload["checks"]))
 
+    def test_unrelated_prompts_skip_noise_and_over_30_words_yields(self) -> None:
+        store = SnippetStore(self.db_path)
+        store.save_snippet(
+            title="Resilient error handling in rust (trash)",
+            code="pub struct TrashEntry { pub err: &'static str }\n// EXDEV rename fallback\n",
+            language="rust",
+            context="Guard EXDEV rename failure paths in rust",
+            tags=["rust", "error-handling"],
+            verification_status="verified_pass",
+            queue_sync=False,
+        )
+        store.save_snippet(
+            title="BillingGateway Kotlin helper",
+            code="fun chargePlan(): Boolean { return true }\n",
+            language="kotlin",
+            context="Android billing helper",
+            tags=["kotlin", "billing"],
+            verification_status="verified_pass",
+            queue_sync=False,
+        )
+        store.upsert_heuristic(
+            rule_text="Bind spawned child processes in detached process groups, .unref() background timers, and enforce idle watchdogs.",
+            category="cleanup_lifecycle",
+            language="all",
+            tags=["watchdog", "cleanup", "timers"],
+            confidence_delta=0.45,
+        )
+        store.upsert_heuristic(
+            rule_text="Sanitize/escape untrusted inputs and enforce strict permissions before persisting or rendering in text.",
+            category="security_sanitization",
+            language="text",
+            tags=["security", "sanitization"],
+            confidence_delta=0.25,
+        )
+
+        for idx, prompt in enumerate(
+            (
+                "my gemini limits are spending too quickly, make sure that watchkeeper is not at blame",
+                "wtf is with the promts ?",
+                "Please set up Watchkeeper's queue check",
+            )
+        ):
+            ctx = build_learning_context(prompt, workspace_dir=self.ws, store=store)
+            self.assertFalse(ctx["has_context"], f"unexpected context for {prompt!r}: {ctx}")
+            self.assertEqual(ctx["snippets"], [])
+            self.assertEqual(ctx["heuristics"], [])
+            hook_out = self._run_hook(
+                "PreInvocation",
+                {"conversationId": f"noise_{idx}", "cwd": str(self.ws), "lastUserInput": prompt},
+            )
+            self.assertEqual(hook_out, {})
+
+        # Matching Rust prompt still surfaces Rust snippet
+        rust_ctx = build_learning_context(
+            "Guard EXDEV rename error handling in rust trash module",
+            workspace_dir=self.ws,
+            store=store,
+        )
+        self.assertTrue(rust_ctx["has_context"])
+        self.assertEqual(rust_ctx["snippets"][0]["language"], "rust")
+
+        # Plain prompt > 30 words yields to reprompt_inline_hook to avoid duplicate injection
+        long_prompt = (
+            "Guard EXDEV rename error handling in rust trash module while carefully checking "
+            "every single conditional branch in the implementation and making sure no extra "
+            "temporary file descriptor or open lock handle remains leaked on disk today"
+        )
+        long_out = self._run_hook(
+            "PreInvocation",
+            {"conversationId": "long_yield_1", "cwd": str(self.ws), "lastUserInput": long_prompt},
+        )
+        self.assertEqual(long_out, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1176,8 +1176,8 @@ def _run_gemini_api(system_prompt: str, user_prompt: str, settings: dict[str, An
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
-                "maxOutputTokens": 65536,
-                "thinkingConfig": {"thinkingLevel": "high"},
+                "maxOutputTokens": 4096,
+                "thinkingConfig": {"thinkingLevel": "low"},
             },
         },
     )

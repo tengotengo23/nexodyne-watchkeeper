@@ -84,6 +84,8 @@ export function topFolders(repo) {
   const o = gitOut(repo, ['ls-tree', '-d', '--name-only', 'HEAD']);
   return (o ? o.split('\n').filter(Boolean) : []).filter(f => !leftOut(f));
 }
+// P2-305 R4: the four groups of the ranking as one number: 0 places you set, 1 worked on in the last 7 days, 2 the rest, 3 parked.
+export const tierOf = r => (r.setBy === 'place' ? 0 : r.setBy === 'park' ? 3 : r.minutes7 > 0 ? 1 : 2);
 // The ranking. Order: places you set, then folders worked on in the last 7 days, then the rest, then parked ones; by score inside each.
 export function ranking(repoDir, { now = new Date() } = {}) {
   const repo = repoRoot(repoDir);
@@ -105,7 +107,7 @@ export function ranking(repoDir, { now = new Date() } = {}) {
     if (set) reason = `set by you: ${set}; ${reason}`;
     rows.push({ folder: f, score, minutes7: Math.round(g.min7), minutes30: Math.round(g.min30), files10: g.files10.size, files30: g.files30.size, lastCommit: last ? new Date(last * 1000).toISOString() : null, quiet, setBy: set, reason });
   }
-  const tier = r => (r.setBy === 'place' ? 0 : r.setBy === 'park' ? 3 : r.minutes7 > 0 ? 1 : 2);
+  const tier = tierOf;
   // Inside "worked on this week" the week's own time decides first; the score (which also counts older work) only breaks ties
   rows.sort((a, b) => tier(a) - tier(b) || (tier(a) === 1 ? b.minutes7 - a.minutes7 : 0) || b.score - a.score || a.folder.localeCompare(b.folder));
   rows.forEach((r, i) => { r.rank = i + 1; });
@@ -117,4 +119,11 @@ export function rank(folder, opts = {}) {
   if (!r) return null;
   const row = r.places.find(p => p.folder === folder);
   return row ? { ...row, of: r.places.length } : null;
+}
+// P2-305 R4: the board's weights for one repository: folder -> { tier, minutes7, score, rank }, or null when it is no git repository.
+// One ranking per call. The board sorts its ready orders the way ranking() does: lower tier first; inside "worked on this week"
+// the week's minutes; then the higher score.
+export function weights(repoDir, opts = {}) {
+  const r = ranking(repoDir, opts);
+  return r ? { repo: r.repo, of: r.places.length, by: new Map(r.places.map(p => [p.folder, { tier: tierOf(p), minutes7: p.minutes7, score: p.score, rank: p.rank }])) } : null;
 }

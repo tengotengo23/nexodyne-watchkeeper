@@ -147,13 +147,15 @@ const realish = p => {
   }
 };
 const under = (p, dir) => p === dir || p.startsWith(dir + path.sep);
+// The folders inside it that Gemini writes in: worktrees/ and (P2-303) claude-briefs/, the approvals table's own list. A folder
+// that is itself a link gets no exception at all.
+const openFolders = home => GRANT_TABLE.wkReadWrite.map(n => path.join(home, n)).filter(d => realish(d) === d);
 export function dataWrite(name, args, cwd) {
   if (!(['write_to_file', 'write_file', 'replace_file_content', 'edit_file', 'multi_replace_file_content'].includes(name) || (!KNOWN.includes(name) && WRITE_TOOL.test(name)))) return null;
-  const home = realish(wkHome()), trees = path.join(home, 'worktrees');
-  const treesOk = realish(trees) === trees;   // worktrees/ itself a link: no exception at all
+  const home = realish(wkHome()), open = openFolders(home);
   for (const raw of pathsIn(args)) {
     const p = realish(path.resolve(cwd || os.homedir(), raw.replace(/^~(?=\/|$)/, os.homedir())));
-    if (under(p, home) && !(treesOk && p !== trees && under(p, trees))) return p;
+    if (under(p, home) && !open.some(d => p !== d && under(p, d))) return p;
   }
   return null;
 }
@@ -191,7 +193,10 @@ export function keyTouch(call, cwd) {
 }
 
 // ---------------------------------------------------------------- which conversations do Watchkeeper work
-const WK_SCRIPT = /(^|[^A-Za-z0-9_-])wk-(task|suggest|state|ask-claude|ask|keys)(\.mjs)?(?![A-Za-z0-9_-])/;
+// P2-305: the owner's board and the week engine count too (wk-board, wk-engine, and the engine through the wk.mjs front), so a
+// chat that names them by a relative path meets the rules below instead of passing as the owner's own chat.
+const WK_SCRIPT = /(^|[^A-Za-z0-9_-])wk-(task|suggest|state|ask-claude|ask|keys|claude|board|engine)(\.mjs)?(?![A-Za-z0-9_-])/;
+const ENGINE_FRONT = /(^|[^A-Za-z0-9_-])wk(\.mjs)?[\\"']*\s+[\\"']*\/?engine(?![A-Za-z0-9_-])/i;
 const guardedFile = () => path.join(wkHome(), 'gemini', 'guarded.jsonl');
 const convOf = ev => (ev && typeof ev.conversationId === 'string' && ev.conversationId && ev.conversationId.length <= 200 ? ev.conversationId : null);
 export function isWkWork(ev, call, cwd) {
@@ -206,7 +211,8 @@ export function isWkWork(ev, call, cwd) {
   if (pathsIn(call.args).some(inData)) return true;
   if (isCommandTool(call.name)) {
     const text = JSON.stringify(call.args);
-    if (WK_SCRIPT.test(text) || text.includes(BIN)) return true;
+    // also on the text with quotes and backslashes taken out, the way the shell reads wk-bo""ard (as for OWNER_STEP)
+    if ([text, text.replace(/['"\\]/g, '')].some(t => WK_SCRIPT.test(t) || ENGINE_FRONT.test(t)) || text.includes(BIN)) return true;
     const names = [home, real, '~/.wk', '$HOME/.wk', '${HOME}/.wk', '$WK_HOME', '${WK_HOME}'];
     if (home.startsWith(os.homedir() + path.sep)) names.push('~' + home.slice(os.homedir().length));
     if (names.some(n => text.includes(n))) return true;
@@ -222,6 +228,52 @@ export function mark(conv, now = new Date()) {
   lines.push(JSON.stringify({ at: now.toISOString(), conversation_id: conv }));
   const tmp = `${f}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, lines.slice(-500).join('\n') + '\n', { mode: 0o600 }); fs.chmodSync(tmp, 0o600); fs.renameSync(tmp, f);
+}
+
+// P2-302: one task per chat, and no task in a chat that is already long. Every model call re-reads the whole chat, so a
+// task taken in a long chat, or a second task in the same chat, costs several times what a new chat costs (P2-302 audit:
+// three chats of 62 to 161 turns made 1,133 calls at about 230k tokens each). Returns the refusal, or null.
+export const LONG_CHAT_TURNS = 8;
+const TAKE_CMD = /\bwk-task(?:\.mjs)?["']?\s+["']?take\b|\bwk-takeover(?:\.mjs)?["']?\s+["']?brief\b[^\n]*\s--claim\b/;
+const takesFile = () => path.join(wkHome(), 'gemini', 'takes.jsonl');
+const jsonLines = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
+// Stop turns of this chat so far, from the Stop hook's log (one line per finished turn; the log keeps the last 500)
+export const turnsOf = conv => jsonLines(path.join(wkHome(), 'gemini', 'sessions.jsonl')).filter(o => o && o.conversation_id === conv).length;
+// A take call from this chat counts once a task was taken within 2 minutes after it; a refused take (exit 5 or 7) does not.
+// Each taken task belongs to the nearest take call before it, from any chat (P2-302 review): a chat whose take was refused
+// is not charged with a task another chat took a moment later. A call up to 1 s after the take still counts (clock rounding).
+export function tookInChat(conv) {
+  const calls = jsonLines(takesFile()).map(o => ({ conv: o && o.conversation_id, at: Date.parse(o && o.at) })).filter(o => Number.isFinite(o.at));
+  if (!calls.some(o => o.conv === conv)) return false;
+  const dir = path.join(wkHome(), 'tasks');
+  let ids = []; try { ids = fs.readdirSync(dir); } catch { return false; }
+  for (const id of ids) {
+    let m; try { m = JSON.parse(fs.readFileSync(path.join(dir, id, 'meta.json'), 'utf8')); } catch { continue; }
+    const t = Date.parse(m && m.taken_at);
+    if (!Number.isFinite(t)) continue;
+    const near = calls.filter(o => t >= o.at - 1000 && t <= o.at + 120000);
+    if (!near.length) continue;
+    const before = near.filter(o => o.at <= t);
+    const from = before.length ? before.reduce((x, y) => (y.at > x.at ? y : x)) : near.reduce((x, y) => (y.at < x.at ? y : x));
+    if (from.conv === conv) return true;
+  }
+  return false;
+}
+export function recordTake(conv, now = new Date()) {
+  const f = takesFile(); fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+  const lines = jsonLines(f).slice(-499).map(o => JSON.stringify(o));
+  lines.push(JSON.stringify({ at: now.toISOString(), conversation_id: conv }));
+  const tmp = `${f}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, lines.join('\n') + '\n', { mode: 0o600 }); fs.renameSync(tmp, f);
+}
+export const NEW_CHAT = "Take it in a new chat: the W panel's Start button opens one with the task's prompt (or open a new chat and run /wk-take-task there).";
+export function takeRule(cmd, conv) {
+  if (!conv || ![cmd, cmd.replace(/['"\\]/g, '')].some(t => TAKE_CMD.test(t))) return null;
+  const turns = turnsOf(conv);
+  if (turns >= LONG_CHAT_TURNS) return `watchkeeper blocked (gemini): this chat is already long (${turns} turns), and every model call re-reads the whole chat. ${NEW_CHAT}`;
+  if (tookInChat(conv)) return `watchkeeper blocked (gemini): this chat already took a task. One task per chat: reply with one line and stop. ${NEW_CHAT}`;
+  try { recordTake(conv); } catch {}
+  return null;
 }
 
 // P2-295 fix B-S2 and B-M1: the stricter reading of Gemini's shell commands. Returns the refusal, or null.
@@ -268,9 +320,10 @@ const CD_LEAD = /^(?:\{|then|do|else|builtin|command|time|!)$/;
 export function shellWritesData(cmd, cwd) {
   const u = noNullWrites(String(cmd ?? ''));
   if (!lineWrites(u)) return false;
-  const home = realish(wkHome()), trees = path.join(home, 'worktrees'), treesOk = realish(trees) === trees;
-  // in the data folder and outside worktrees/; worktrees/ itself counts too, except as a place the line goes to stand in
-  const inData = (p, stand) => { const q = realish(p); return under(q, home) && !(treesOk && under(q, trees) && (stand || q !== trees)); };
+  const home = realish(wkHome()), open = openFolders(home);
+  // in the data folder and outside worktrees/ and claude-briefs/; those folders themselves count too, except as a place the
+  // line goes to stand in
+  const inData = (p, stand) => { const q = realish(p); return under(q, home) && !open.some(d => under(q, d) && (stand || q !== d)); };
   const expand = (w, cur) => w.replace(/^~(?=\/|$)/, os.homedir()).replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir())
     .replace(/^\$\{?WK_HOME\}?(?=\/|$)/, wkHome()).replace(/^\$\{?PWD\}?(?=\/|$)/, cur || '$PWD');
   // every word is read as a path: an absolute one as it is, any other against the folder the line stands in, when known
@@ -320,7 +373,67 @@ export function geminiCommandRule(cmd, cwd) {
     const bad = sub === null ? null : forbiddenFlag(name, sub, rest.slice(sub ? sub.split(' ').length : 0));
     if (bad && name === 'wk-takeover.mjs') return 'watchkeeper blocked (gemini): run wk-takeover from the workspace folder, without --cwd.';
     if (bad) return `watchkeeper blocked (gemini): ${name.replace(/\.mjs$/, '')} ${sub} never takes ${bad.split('=')[0]} from Gemini.`;
+    if (name === 'wk-claude.mjs' && sub === 'run') { const why = claudeRunRule(rest.slice(1)); if (why) return `watchkeeper blocked (gemini): ${why}`; }
   }
+  return null;
+}
+// P2-305 (the integration's security pass; R3 review, open point 1; R4): the week engine and the owner's board.
+// The engine starts paid Claude work and runs each order's done-test without the owner's press. So Gemini never runs
+// wk-engine (by any path, also through the wk.mjs front), and on the board it changes nothing the engine trusts: with
+// wk-board it reads (list, show, sync, next, brief) and adds orders only as its own (add --from gemini, these words first,
+// so a done-test it names waits for the owner). test, move and try are the owner's, a Claude tab's and the engine's.
+// Read by words, the way a shell joins them (readCommand), in every simple command of the line and in a line handed to a
+// shell (sh -c '...', eval '...'); a line with an inline script (python -c, node -e ...) never names either program.
+// Returns the refusal, or null. A text check like the rest of this file, not a wall: a script file or a name built at
+// run time is not seen. The board and the engine have their own second check (the job mark, the start check).
+const ENGINE_MSG = 'watchkeeper blocked (gemini): Gemini never starts, stops or steers the week engine (wk-engine, wk engine). The owner starts it from a Claude tab or the W panel, and Stop ends it.';
+const BOARD_MSG = "watchkeeper blocked (gemini): on the owner's board Gemini reads (wk-board list, show, next, brief, sync) and adds orders only as its own: wk-board add --from gemini ..., with these words first. A done-test is given or confirmed by the owner or a Claude tab, and they move the orders.";
+const LEAD_WORD = /^(?:node(?:js)?(?:\.exe)?|env|sudo|nohup|time|command|exec|nice|caffeinate|g?timeout|xargs|npx|bun|deno|(?:ba|z|da|k)?sh|eval)$/;
+const SHELL_WORD = /^(?:(?:ba|z|da|k)?sh|eval)$/;
+// a word that may stand before a program and still leave it the program that runs: a runner, an option, VAR=value, a duration
+const isLead = w => w.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || /^\d+(?:\.\d+)?[smhd]?$/.test(w) || LEAD_WORD.test(path.basename(w));
+const ENGINE_SUBS = ['start', 'stop', 'status', 'tick', 'live', 'practice', '_loop'];
+const BOARD_SUBS = ['add', 'list', 'show', 'sync', 'next', 'test', 'move', 'try', 'brief'];
+const BOARD_READS = ['list', 'show', 'sync', 'next', 'brief', 'help', '--help', '-h'];
+export function ownerProgramRule(cmd, depth = 0) {
+  const text = String(cmd ?? '');
+  if (depth === 0) {
+    const named = [text, text.replace(/['"\\]/g, '')].find(t => INLINE_SCRIPT.test(t) && /(?<![\w-])wk-(?:engine|board)(?![\w-])/.test(t));
+    if (named) return /(?<![\w-])wk-engine(?![\w-])/.test(named) ? ENGINE_MSG : BOARD_MSG;
+  }
+  for (const words of readCommand(text).parts) {
+    const shell = words.some(w => SHELL_WORD.test(path.basename(w)));
+    for (let k = 0; k < words.length; k++) {
+      const w = words[k];
+      // a line handed to a shell is read as a line of its own
+      if (/\s/.test(w)) { if (shell && depth < 3) { const inner = ownerProgramRule(w, depth + 1); if (inner) return inner; } continue; }
+      const base = path.basename(w), before = words.slice(0, k), next = words[k + 1];
+      // node --check <file> only reads the file, so it is no run
+      const lead = before.every(isLead) && !before.some(x => x === '--check');
+      if (/^wk-engine(?:\.mjs)?$/.test(base) && (lead || ENGINE_SUBS.includes(next))) return ENGINE_MSG;
+      // the front lowers its first word and drops a leading slash (bin/wk.mjs), so /engine and ENGINE are the engine too
+      if (/^wk(?:\.mjs)?$/.test(base) && typeof next === 'string' && next.replace(/^\//, '').toLowerCase() === 'engine' && (lead || base === 'wk.mjs')) return ENGINE_MSG;
+      if (/^wk-board(?:\.mjs)?$/.test(base) && (lead || BOARD_SUBS.includes(next))) {
+        const rest = words.slice(k + 1);
+        if (!rest.length || BOARD_READS.includes(rest[0])) continue;
+        if (rest[0] === 'add' && rest[1] === '--from' && rest[2] === 'gemini' && !rest.slice(3).some(x => x === '--from' || x.startsWith('--from='))) continue;
+        return BOARD_MSG;
+      }
+    }
+  }
+  return null;
+}
+// P2-303 review: Gemini hands Claude a brief only from ~/.wk/claude-briefs/ and only as itself (--from gemini). wk-claude
+// checks the same again (a plain file, not a link), so this is the first of two walls.
+export function claudeRunRule(args) {
+  const a = Array.isArray(args) ? args : [];
+  const i = a.indexOf('--file'), j = a.indexOf('--from');
+  if (j >= 0 && a[j + 1] !== 'gemini') return 'wk-claude run takes --from gemini only.';
+  if (i < 0 || typeof a[i + 1] !== 'string') return 'wk-claude run takes the brief with --file, a file you wrote in ~/.wk/claude-briefs/.';
+  const f = a[i + 1].replace(/^~(?=\/|$)/, os.homedir()).replace(/^\$\{?HOME\}?(?=\/|$)/, os.homedir()).replace(/^\$\{?WK_HOME\}?(?=\/|$)/, wkHome());
+  const briefs = path.join(wkHome(), 'claude-briefs'), dir = path.dirname(path.resolve(f));
+  if (!path.isAbsolute(f) || !(dir === briefs || realish(dir) === realish(briefs)))
+    return 'wk-claude run reads a brief only from ~/.wk/claude-briefs/: write it there with your file tool, then give that path.';
   return null;
 }
 // P2-295 fix B-N1: the node Antigravity runs is not the one the grants were written for. One line in guarded.jsonl per
@@ -362,7 +475,7 @@ export function main(raw) {
   if (!g.tool_name) return deny('Watchkeeper got a tool call without a name, so it refused it.');
   const call = callOf(ev);
   const hit = dataWrite(call.name, call.args, g.cwd);
-  if (hit) return deny(`watchkeeper blocked (gemini): ${hit} is in Watchkeeper's data folder. Only Watchkeeper's own commands write there; work in your worktree.`);
+  if (hit) return deny(`watchkeeper blocked (gemini): ${hit} is in Watchkeeper's data folder. Only Watchkeeper's own commands write there; work in your worktree, and write a brief for Claude in ~/.wk/claude-briefs/.`);
   const sk = skillWrite(call.name, call.args, g.cwd);
   if (sk) return deny(`watchkeeper blocked (gemini): ${sk} is in the skill vault; skill folders are read-only.`);
   // wk-guard checks two paths (file_path, path); a tool with more path arguments has the rest checked here
@@ -387,8 +500,13 @@ export function main(raw) {
       // P2-295 (director): in one plain command that runs a granted Watchkeeper program, "git ... push" can only be words of a note or a title
       if (!ownPlainCommand(cmd) && forms.some(t => GIT_PUSH.test(t))) return deny('watchkeeper blocked (gemini): Gemini never pushes. Finish with wk-task done: Watchkeeper merges verified work by itself, and pushing stays with the owner.');
       if (forms.some(t => OWNER_STEP.test(t))) return deny("watchkeeper blocked (gemini): Gemini never merges, undoes, discards or answers the owner's cards. Finish with wk-task done: Watchkeeper merges verified work by itself, and the owner answers in the W panel, on the phone or in a terminal.");
+      // P2-305: the week engine and the owner's board (ownerProgramRule). In one plain command that runs a granted program,
+      // their names can only be words of a note or a title, as with "git ... push" above.
+      if (!ownPlainCommand(cmd)) { const own = ownerProgramRule(cmd); if (own) return deny(own); }
       const rule = geminiCommandRule(cmd, g.cwd);
       if (rule) return deny(rule);
+      const one = takeRule(cmd, convOf(ev));
+      if (one) return deny(one);
     }
     return say(pass(passDecision(call.name), call));
   }

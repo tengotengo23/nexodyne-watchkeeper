@@ -106,6 +106,35 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _yields_to_reprompt_inline(user_input: str) -> bool:
+    """Return True when reprompt_inline_hook handles or raw-bypasses this prompt, avoiding duplicate injection."""
+    try:
+        scripts_dir = ROOT / "reprompt" / "scripts"
+        reprompt_dir = ROOT / "reprompt"
+        if not (scripts_dir / "reprompt_inline_hook.py").is_file():
+            return False
+        for p in (str(reprompt_dir), str(scripts_dir)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        from prompt_prefix import auto_over_words  # noqa: E402
+        from reprompt_inline_hook import parse_inline_trigger  # noqa: E402
+        from server.reprompt_engine import RePromptStore, default_data_dir, parse_raw_bypass  # noqa: E402
+
+        if parse_raw_bypass(user_input) is not None:
+            return True
+        settings = RePromptStore(default_data_dir()).load_settings()
+        return (
+            parse_inline_trigger(
+                user_input,
+                auto_all=bool(settings.get("hookAutoAll", False)),
+                over_words=auto_over_words(settings.get("autoRewriteOverWords")),
+            )
+            is not None
+        )
+    except Exception:
+        return False
+
+
 def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if is_kill_switch_active():
         return {}
@@ -116,6 +145,8 @@ def _handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if not user_input or TRIVIAL_ACK_RE.match(user_input):
         return {}
     if re.match(r"^\s*(?:raw|rp-raw|rp-spec|rp-deep|rp-bug|rp-refactor|rp-concise|rp-short|reprompt|rp)\s*:", user_input, re.IGNORECASE):
+        return {}
+    if _yields_to_reprompt_inline(user_input):
         return {}
     if "[WK-SPEC-V2:" in user_input or "Learned Guardrails & Verified Snippets" in user_input:
         return {}

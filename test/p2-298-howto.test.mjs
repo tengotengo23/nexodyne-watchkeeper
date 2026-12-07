@@ -15,7 +15,7 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'wk-298h-'));
 function sandbox() {
   const base = tmp(), home = path.join(base, 'home');
   fs.mkdirSync(home);
-  const env = { ...process.env, HOME: home, WK_HOME: path.join(home, '.wk'), WK_NODE: process.execPath };
+  const env = { ...process.env, HOME: home, WK_HOME: path.join(home, '.wk'), WK_NODE: process.execPath, WK_ALLON: '0' };  // P2-306: no real installers from a sandbox
   delete env.CLAUDE_PLUGIN_ROOT;
   const run = (bin, args) => spawnSync(process.execPath, [path.join(root, 'bin', bin), ...args], { cwd: base, env, encoding: 'utf8' });
   return { base, home, run };
@@ -31,7 +31,7 @@ test('the file: a whole edition, five short numbered steps that name the real bu
   assert.equal(h.steps.length, 5);
   assert.ok(h.steps.every(s => s.length <= 300));
   assert.deepEqual(TEXT.split('\n').map(l => l.slice(0, 3)), ['How', '1. ', '2. ', '3. ', '4. ', '5. ']);
-  for (const words of ['Copy Gemini prompt', '/wk task "', '"Watchkeeper queue check"', '/wk stop', '/wk go']) assert.ok(TEXT.includes(words), words);
+  for (const words of ['Start the next task in a new chat', 'Set up for the App', '/wk task "', '"Watchkeeper queue check"', '/wk stop', '/wk go']) assert.ok(TEXT.includes(words), words);
   assert.ok(!/enabled|agentapi/.test(TEXT), 'no setting names and no tools the owner never types');
 });
 

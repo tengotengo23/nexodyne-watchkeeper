@@ -30,7 +30,8 @@ test('automationText: the shipped prompt carries the Desk rules, inbox --brief a
   const sc = real.automation_schedule;
   assert.ok(t.includes(`Schedule (custom cron): CRON_TZ=Asia/Tbilisi ${sc.default}`));
   assert.ok(t.includes(`Quieter: ${sc.quiet}`));
-  assert.ok(!t.includes('<budget>') && t.includes(`about ${real.run_budget_minutes} minutes`));
+  // P2-302: one task per run by default (max_tasks_per_run 1), so the budget sentence gives way to one plain line
+  assert.ok(!t.includes('<budget>') && real.max_tasks_per_run === 1 && t.includes(' A run with work takes one task.') && !t.includes('at most 1.'));
   assert.match(t, /Watchkeeper never installs or switches on an automation/);
   assert.match(t, /Model: the strongest one your plan offers/);
   assert.ok(!/Agent Manager|Flash|Pro \(/.test(t), 'no claims about the IDE\'s menus or model names');
@@ -54,10 +55,10 @@ test('readGeminiConfig reads desk_rules from the plugin folder', () => {
   assert.equal(D.readGeminiConfig(dir).desk_rules, '');
 });
 
-test('Bridge card: the chain line says off by default and on with the hour count', () => {
+test('Bridge card: the chain line says retired by default (P2-302) and on with the hour count for an old marker', () => {
   const now = Date.parse('2026-11-25T10:00:00Z');
   const base = { ...D.EMPTY_BRIDGE, found: true, on: true };
-  assert.match(R.renderBridge({ now, bridge: base }), /Gemini chain: off · <code>wk-bridge gemini-chain on<\/code>/);
+  assert.match(R.renderBridge({ now, bridge: base }), /Gemini chain: retired\. Each task gets a new chat\./);
   const on = { ...base, routes: { ...base.routes, gemini_chain: { on: true, offered_1h: 2 } } };
   assert.match(R.renderBridge({ now, bridge: on }), /Gemini chain: on \(2 offers in the last hour, all conversations\) · <code>wk-bridge gemini-chain off<\/code>/);
 });

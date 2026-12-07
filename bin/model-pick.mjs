@@ -26,7 +26,11 @@ export const configFile = () => path.join(root(), 'config', 'models.json');
 export const MODEL_ID = /^[a-z][a-z0-9.-]{1,63}$/;
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const HOUR = 3600000;
-const DEFAULTS = { legal: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'], legal_effort_job: 'xhigh', legal_effort_ask: 'max', cache_hours: 24 };
+// "work" (P2-303): the model a Claude job of wk-claude starts on (the owner's choice, 6 Dec 2026: Fable 5.1), and at a Fable
+// usage limit the "work_fallback" model at its own effort (the owner's rule of 19 Nov 2026: Opus at max, never Sonnet).
+const DEFAULTS = { legal: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'], legal_effort_job: 'xhigh', legal_effort_ask: 'max', cache_hours: 24,
+  work: ['claude-fable-5-1', 'claude-fable-5-2', 'opus'], work_effort: 'xhigh', work_fallback: ['opus'], work_fallback_effort: 'max' };
+const EFFORT_KEYS = ['legal_effort_job', 'legal_effort_ask', 'work_effort', 'work_fallback_effort'];
 
 export function config() {
   let c = {}; try { c = JSON.parse(fs.readFileSync(configFile(), 'utf8')); } catch { /* the defaults */ }
@@ -35,7 +39,7 @@ export function config() {
     for (const [k, v] of Object.entries(c)) {
       if (Array.isArray(v) && v.length && v.length <= 12 && v.every(x => typeof x === 'string' && MODEL_ID.test(x))) o[k] = [...new Set(v)];
     }
-    for (const k of ['legal_effort_job', 'legal_effort_ask']) if (EFFORTS.includes(c[k])) o[k] = c[k];
+    for (const k of EFFORT_KEYS) if (EFFORTS.includes(c[k])) o[k] = c[k];
     if (Number.isFinite(c.cache_hours) && c.cache_hours >= 1 && c.cache_hours <= 720) o.cache_hours = c.cache_hours;
   }
   return o;

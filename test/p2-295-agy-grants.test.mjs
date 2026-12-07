@@ -29,9 +29,11 @@ const EXPECTED_PLAIN = [
   ...['add', 'list'].map(s => `command(${NODE} ${ROOT}/bin/wk-suggest.mjs ${s})`),
   `command(${NODE} ${ROOT}/bin/wk-status.mjs)`,
   ...['ask', 'list', 'show'].map(s => `command(${NODE} ${ROOT}/bin/wk-ask-claude.mjs ${s})`),
+  // P2-303: Gemini hands project work to Claude Code (never the internal _job step)
+  ...['run', 'wait', 'list', 'show', 'stop'].map(s => `command(${NODE} ${ROOT}/bin/wk-claude.mjs ${s})`),
   ...['bin', 'core', 'config', 'skills', 'antigravity'].map(d => `read_file(${ROOT}/${d})`),
-  // P2-295 fix B-S3: write_file only for worktrees; the rest of the home is read-only
-  `read_file(${WKH}/worktrees)`, `write_file(${WKH}/worktrees)`,
+  // P2-295 fix B-S3: write_file only for worktrees (and, P2-303, the briefs for Claude); the rest of the home is read-only
+  `read_file(${WKH}/worktrees)`, `write_file(${WKH}/worktrees)`, `read_file(${WKH}/claude-briefs)`, `write_file(${WKH}/claude-briefs)`,
   ...['tasks', 'bridge', 'runs', 'handoff', 'gemini', 'learning', 'advice', 'ledger.jsonl', 'suggestions.jsonl', '.suggest.lock', 'shared-workspace.json', 'shared-workspace.lock'].map(n => `read_file(${WKH}/${n})`),
   ...['KILL', 'watchdog', 'steward', 'watch.json', 'ask.json'].map(n => `read_file(${WKH}/${n})`),
 ];

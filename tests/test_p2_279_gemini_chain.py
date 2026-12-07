@@ -61,7 +61,7 @@ class GeminiChainTests(_ChainBase):
     def test_desk_rules_stored_word_for_word(self) -> None:
         self.assertTrue(RULES.startswith("Gemini Desk rules (the owner's standing instruction). A proposal from Claude waits"))
         # P2-282: "One task per turn" became one task at a time with a run budget.
-        self.assertTrue(RULES.endswith("One task at a time; in an automation run, after done, take the next task while the run's budget lasts (the take command says when to stop). Never run agy. Stop when nothing waits."))
+        self.assertTrue(RULES.endswith("One task per chat: after done, reply with one line and stop; the next task gets a new chat. Never run agy. Stop when nothing waits."))
 
     def test_offers_first_queued_task_with_rules(self) -> None:
         self.task("20261125-090000-first-job", title="First job")
@@ -162,14 +162,12 @@ class GeminiChainFixRoundTests(_ChainBase):
 
     HOOKS = ROOT / "antigravity" / "plugins" / "watchkeeper" / "hooks.json"
 
+    # P2-302: the chain is retired and hooks.json no longer installs it; the script stays and is run the way the old
+    # entry ran it, so an old marker still behaves as documented.
+    ENTRY = {"type": "command", "command": '"{{PYTHON}}" "{{WK_BIN_DIR}}/wk-gemini-chain-hook.py"', "timeout": 3}
+
     def _entry(self) -> dict:
-        hooks = json.loads(self.HOOKS.read_text(encoding="utf-8"))
-        block = hooks["watchkeeper-gemini-chain"]
-        self.assertTrue(block.get("enabled"))
-        stop = block["Stop"]
-        self.assertIsInstance(stop, list)
-        self.assertEqual(len(stop), 1)
-        return stop[0]
+        return dict(self.ENTRY)
 
     def _run_entry(self, payload: dict) -> tuple[subprocess.CompletedProcess, float]:
         e = self._entry()
@@ -179,16 +177,12 @@ class GeminiChainFixRoundTests(_ChainBase):
         r = subprocess.run(cmd, shell=True, input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=30)
         return r, time.perf_counter() - t0
 
-    def test_hooks_json_structure_matches_the_documented_form(self) -> None:
+    def test_hooks_json_no_longer_installs_the_chain(self) -> None:
+        # P2-302: the chain continued long chats (every model call re-reads the whole chat), so hooks.json drops it.
         hooks = json.loads(self.HOOKS.read_text(encoding="utf-8"))
-        e = self._entry()
-        self.assertEqual(e["type"], "command")
-        self.assertLessEqual(e["timeout"], 3)
-        self.assertEqual(e["command"], '"{{PYTHON}}" "{{WK_BIN_DIR}}/wk-gemini-chain-hook.py"')
-        self.assertNotIn("hooks", e, "handlers sit directly under Stop, with no matcher wrapper")
-        self.assertNotIn("node", e["command"])
+        self.assertNotIn("watchkeeper-gemini-chain", hooks)
+        self.assertNotIn("wk-gemini-chain-hook", json.dumps(hooks))
         self.assertTrue((ROOT / "bin" / "wk-gemini-chain-hook.py").is_file())
-        self.assertNotIn("wk-gemini-chain-hook", json.dumps(hooks["watchkeeper"]), "the evidence entry stays as it was")
 
     def test_stop_entry_run_as_antigravity_runs_it_offers_the_task(self) -> None:
         self.task("20261125-090000-first-job", title="First job")

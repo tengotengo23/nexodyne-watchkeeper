@@ -8,15 +8,18 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { root, proj, readJSON, gates, policyPin, killOn } from './lib.mjs';
 import { antigravityStatus, findPython } from './antigravity-lib.mjs';
 import { graphifyStatus } from './wk-graphify.mjs';
 import { state as readWkState } from './wk-state.mjs';
 import { readSyncStatus } from './wk-skill-sync.mjs';
+import { readRadarStatus } from './wk-radar.mjs';
 import { statusLine } from './wk-handoff.mjs';
 import { statusLine as watchLine } from './wk-watch.mjs';
 import { loadConfig, loadProjects, upkeepReading, meterFile, nowMs } from './steward-lib.mjs';
 import { resolveDataDir } from './rp-dir.mjs';
+import { scrub } from './remote-lib.mjs';
 
 function parseArgs(argv) {
   let json = false;
@@ -138,6 +141,37 @@ function summarizeWorkspaceGraph(cwd) {
   };
 }
 
+// P2-305 R5: Claude jobs (wk-claude: from the Gemini route and the week engine), read as the W panel and the phone read them
+// (panel/src/data.js readClaudeJobs: the newest 10, with state, project, order and result). Read-only; never breaks the status.
+// Scrubbed as the phone's copy is: the home folder reads ~, and a text with a secret-shaped string reads [hidden].
+const PANEL_DATA = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel', 'src', 'data.js');
+export function readClaudeJobsStatus(wkHome, { now = Date.now() } = {}) {
+  try {
+    const D = createRequire(import.meta.url)(PANEL_DATA);
+    let total = 0;
+    try { total = fs.readdirSync(path.join(wkHome, 'claude-work')).filter(x => D.CLAUDE_JOB_ID.test(x)).length; } catch { /* no job yet */ }
+    const counter = { hidden: 0 }, jobs = scrub(D.readClaudeJobs(wkHome, { now }), { home: os.homedir(), counter });
+    const n = s => jobs.filter(j => j.state === s).length;
+    return { available: true, total, shown: jobs.length, running: n('running'), queued: n('queued'), ended: jobs.length - n('running') - n('queued'),
+      hidden: counter.hidden, jobs };
+  } catch (e) {
+    return { available: false, error: String((e && e.message) || e).slice(0, 200), total: 0, shown: 0, running: 0, queued: 0, ended: 0, hidden: 0, jobs: [] };
+  }
+}
+const oneLine = (s, n) => { const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+const JOB_ROWS = 5, PAD = '                ';
+export function claudeJobsLines(cj) {
+  if (!cj || !cj.available) return [`  Claude jobs : not read (${oneLine((cj && cj.error) || 'no data', 120)})`];
+  if (!cj.total) return ['  Claude jobs : none yet (a job from Gemini or the week engine shows here, in the W panel under Jobs and on the phone)'];
+  const lines = [`  Claude jobs : ${cj.running} running, ${cj.queued} queued, ${cj.ended} ended${cj.total > cj.shown ? ` (the newest ${cj.shown} of ${cj.total})` : ''}`];
+  for (const j of cj.jobs.slice(0, JOB_ROWS)) {
+    lines.push(`${PAD}${oneLine(`${j.id} · ${j.state} · ${j.project || 'no project'}${j.order ? ` · order ${j.order}` : ''} · ${j.title}`, 160)}`);
+    lines.push(`${PAD}  ${oneLine(j.last_text, 160)}`);   // from, order, and the result or the reason
+  }
+  if (cj.shown > JOB_ROWS) lines.push(`${PAD}${cj.shown - JOB_ROWS} more: wk-claude.mjs list`);
+  return lines;
+}
+
 export function buildUnifiedStatus(opts = {}) {
   const pluginRoot = root();
   const cwd = proj();
@@ -239,9 +273,11 @@ export function buildUnifiedStatus(opts = {}) {
       ...pySub.skill_vault,
     },
     skill_sync: readSyncStatus(),
+    radar: radarSummary(),
     learning,
     watchdog,
     watch: readJSON(path.join(wkHome, 'watch.json'), null),
+    claude_jobs: readClaudeJobsStatus(wkHome),
     orchestrator: pySub.orchestrator,
     pipeline_stages: [
       { stage: 1, name: 'Hook Multiplexer Bus', detail: 'core/hook_bus.py topological dispatcher + PreToolUse/Stop guards' },
@@ -253,9 +289,17 @@ export function buildUnifiedStatus(opts = {}) {
     commands: {
       claude_code: ['/wk', '/wk-status', '/re-prompt', '/orchestrate', '/optimise', '/spend'],
       antigravity: ['/wk', '/wk-status', '/re-prompt', '/duo-orchestrator', '/profession-skill-vault', '/graphify', '/wk-take-task', '/wk-add-task', '/wk-suggest', '/ask-claude'],
-      cli: ['wk.mjs', 'wk-status.mjs', 'wk-skill-sync.mjs', 'wk-antigravity.mjs', 'wk-graphify.mjs', 'wk-pin.mjs', 'wk-task.mjs', 'wk-suggest.mjs', 'wk-state.mjs', 'wk-watchdog.mjs', 'wk-watch.mjs'],
+      cli: ['wk.mjs', 'wk-status.mjs', 'wk-skill-sync.mjs', 'wk-antigravity.mjs', 'wk-graphify.mjs', 'wk-pin.mjs', 'wk-task.mjs', 'wk-suggest.mjs', 'wk-state.mjs', 'wk-watchdog.mjs', 'wk-watch.mjs', 'wk-radar.mjs'],
     },
   };
+}
+
+// P2-306 C: the extension radar's one line, read from ~/.wk/radar.json (no network, no model).
+function radarSummary() {
+  try {
+    const r = readRadarStatus();
+    return { line: r.line, new_finds: r.newCount, finds: r.count, top: r.top, breakouts: r.breakouts, last_good_at: r.lastGoodAt, scheduled_daily: r.installed, paused: r.paused };
+  } catch (e) { return { line: 'Radar: unreadable', error: String(e.message || e).slice(0, 120) }; }
 }
 
 function formatText(rep) {
@@ -278,9 +322,11 @@ function formatText(rep) {
     `                prefixes: ${rp.inline_prefixes.join(', ')} (bypass: ${rp.raw_bypass_prefixes.join(', ')})`,
     `                pins: ${rp.skill_pin_syntax.join(', ')}`,
     `  Skill Vault : indexed=${Boolean(sv?.indexed)} | skills=${sv?.skill_count ?? 0} | daily_sync=${Boolean(ss.scheduled_daily)} (last=${ss.last_sync_at || 'never'})`,
+    `  ${rep.radar?.line || 'Radar: not run yet'}`,
     `  Learning DB : snippets=${rep.learning?.snippetCount ?? 0} (${rep.learning?.verifiedCount ?? 0} verified) | corrections=${rep.learning?.correctionCount ?? 0} | heuristics=${rep.learning?.heuristicCount ?? 0}`,
     `  Watchdog    : hung=${rep.watchdog?.hungCount ?? 0} | warning=${rep.watchdog?.warningCount ?? 0} | active=${rep.watchdog?.activeCount ?? 0}`,
     `  Task watch  : ${watchLine(rep.watch)}`,
+    ...claudeJobsLines(rep.claude_jobs),
     `  Orchestrator: status=${or?.overall_status || 'unknown'} | gemini=queued for Antigravity | claude_savings=$${Number(or?.claude_savings_usd || 0).toFixed(4)}`,
     `  Runtime v2.0: hook_bus=active | brain=Claude Code here; Gemini work queued for Antigravity (wk-task) | /wk doctor ready`,
   ];

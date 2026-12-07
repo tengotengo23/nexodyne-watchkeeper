@@ -180,7 +180,7 @@ class HookOutputs(unittest.TestCase):
             out = json.loads(r.stdout)
             sm = out["injectSteps"][0]["systemMessage"]
             self.assertTrue(sm["systemMessage"].startswith("[Graphify Structural Context]"))
-            self.assertEqual(sm["metadata"]["user_markdown"], "")
+            self.assertNotIn("metadata", sm)  # P2-302: Antigravity panics on a string-valued map
             self.assertNotIn("type", out["injectSteps"][0])
 
     def test_post_tool_use_records_and_stop_prints_empty(self):

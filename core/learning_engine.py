@@ -9,12 +9,14 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from core.sanitizer import anonymize_author, sanitize_path, sanitize_text
 from core.snippet_store import (
     SnippetStore,
+    _query_tokens,
     is_kill_switch_active,
     resolve_db_path,
     resolve_learning_dir,
@@ -546,6 +548,97 @@ def promote_session_snippets_on_test_pass(
     return {"ok": True, "promoted": promoted, "snippet_ids": candidate_ids}
 
 
+_PROMPT_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rust", re.compile(r"(?:\b(?:rust|cargo|rustc)\b|\.rs\b)", re.IGNORECASE)),
+    ("kotlin", re.compile(r"(?:\b(?:kotlin|gradle)\b|\.kts?\b)", re.IGNORECASE)),
+    ("swift", re.compile(r"(?:\b(?:swift|xcodebuild)\b|\.swift\b)", re.IGNORECASE)),
+    ("python", re.compile(r"(?:\b(?:python|pytest|unittest)\b|\.py\b)", re.IGNORECASE)),
+    ("javascript", re.compile(r"(?:\b(?:javascript|node(?:js)?|npm|vitest|jest)\b|\.[cm]?jsx?\b)", re.IGNORECASE)),
+    ("typescript", re.compile(r"(?:\b(?:typescript|tsc)\b|\.tsx?\b)", re.IGNORECASE)),
+    ("go", re.compile(r"(?:\bgolang\b|\.go\b)", re.IGNORECASE)),
+    ("sql", re.compile(r"(?:\b(?:sql|sqlite|postgres|postgresql|mysql)\b|\.sql\b)", re.IGNORECASE)),
+)
+
+
+def _detect_prompt_languages(prompt_text: str, explicit_language: str = "") -> set[str]:
+    langs: set[str] = set()
+    if explicit_language and explicit_language.strip():
+        langs.add(explicit_language.strip().lower())
+    for lang, pat in _PROMPT_LANG_PATTERNS:
+        if pat.search(prompt_text or ""):
+            langs.add(lang)
+    if "typescript" in langs:
+        langs.add("javascript")
+    return langs
+
+
+_RELEVANCE_GENERIC = frozenset({
+    "code", "file", "files", "test", "tests", "error", "errors", "function", "functions", "snippet", "snippets",
+    "verified", "verify", "learned", "heuristic", "heuristics", "logic", "pattern", "patterns", "follow",
+    "corrected", "recent", "edits", "edit", "text", "data", "thing", "things", "check", "checks", "make",
+    "watchkeeper", "claude", "agent", "prompt", "prompts", "user", "default", "general", "hook", "hooks",
+    "that", "this", "with", "from", "have", "what", "when", "your", "please", "need", "needs", "want",
+    "about", "should", "would", "could", "there", "their", "them", "then", "some", "just", "also", "like",
+    "does", "into", "only", "more", "very", "much", "many", "make", "made", "work", "works", "working",
+})
+_FILE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]*\.[A-Za-z0-9]{1,6}\b")
+
+
+def _relevance_words(text: str) -> set[str]:
+    return {
+        w
+        for w in re.findall(r"[a-z]{4,}", (text or "").lower())
+        if w not in _RELEVANCE_GENERIC and w not in _QUERY_STOP_WORDS_LOCAL
+    }
+
+
+try:  # stopwords shared with the snippet store
+    from core.snippet_store import _QUERY_STOP_WORDS as _QUERY_STOP_WORDS_LOCAL
+except Exception:  # pragma: no cover
+    _QUERY_STOP_WORDS_LOCAL = frozenset()
+
+
+def learning_item_is_relevant(
+    prompt_text: str,
+    *,
+    language: str = "",
+    tags: Iterable[str] | None = None,
+    title: str = "",
+    summary: str = "",
+    file_hints: Iterable[str] | None = None,
+    prompt_langs: set[str] | None = None,
+) -> bool:
+    """P2-302: a snippet or heuristic is injected only when this prompt calls for it.
+
+    Relevant when (a) the prompt names the item's file or basename, (b) the prompt's
+    language matches the item's language (a language word or a file extension) and
+    at least one non-generic word of 4+ letters, other than the language's name, is
+    shared between the prompt and the item's tags, title or summary, or (c) at least
+    two such words are shared. The language alone is not enough (P2-302 review): in a
+    repository of one language nearly every prompt names it, so every prompt would
+    carry snippets.
+    """
+    prompt = prompt_text or ""
+    low = prompt.lower()
+    tag_list = [str(t) for t in (tags or [])]
+    # (a) file or basename named in the prompt
+    hints: list[str] = [str(h) for h in (file_hints or []) if h]
+    for text in (title, summary, " ".join(tag_list)):
+        hints.extend(_FILE_NAME_RE.findall(text or ""))
+    for h in hints:
+        h = h.strip().lower()
+        base = h.replace("\\", "/").rsplit("/", 1)[-1]
+        if (base and len(base) >= 3 and base in low) or (h and "/" in h and h in low):
+            return True
+    # (b) language word or extension in the prompt, plus one shared word; (c) otherwise two shared words
+    langs = prompt_langs if prompt_langs is not None else _detect_prompt_languages(prompt, "")
+    item_lang = (language or "").strip().lower()
+    same_lang = item_lang not in ("", "text", "all") and item_lang in langs
+    overlap = _relevance_words(prompt) & _relevance_words(" ".join([title or "", summary or "", " ".join(tag_list)]))
+    overlap.discard(item_lang)
+    return len(overlap) >= (1 if same_lang else 2)
+
+
 def build_learning_context(
     prompt_text: str,
     *,
@@ -568,10 +661,53 @@ def build_learning_context(
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
 
+    q_tokens = _query_tokens(prompt_text)
+    prompt_langs = _detect_prompt_languages(prompt_text, language)
+    if not q_tokens and not prompt_langs:
+        return {
+            "has_context": False,
+            "snippets": [],
+            "heuristics": [],
+            "ranking_boosts": {},
+            "markdown": "",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
     db = store or SnippetStore(db_path=db_file)
-    snip_res = db.query_snippets(prompt_text, language=language, verified_only=False, limit=max_snippets)
-    snippets = snip_res.get("snippets") or []
-    heuristics = db.query_heuristics(prompt_text, language=language, min_confidence=0.45, limit=max_heuristics)
+    snip_res = db.query_snippets(prompt_text, language=language, verified_only=False, limit=max_snippets * 2)
+    raw_snippets = snip_res.get("snippets") or []
+    raw_heuristics = db.query_heuristics(prompt_text, language=language, min_confidence=0.45, limit=max_heuristics * 2)
+
+    snippets: list[dict[str, Any]] = []
+    for s in raw_snippets:
+        if not learning_item_is_relevant(
+            prompt_text,
+            language=str(s.get("language") or ""),
+            tags=s.get("tags") or [],
+            title=str(s.get("title") or ""),
+            summary=str(s.get("context") or ""),
+            file_hints=[s.get("file_path") or ""],
+            prompt_langs=prompt_langs,
+        ):
+            continue
+        snippets.append(s)
+        if len(snippets) >= max_snippets:
+            break
+
+    heuristics: list[dict[str, Any]] = []
+    for h in raw_heuristics:
+        if not learning_item_is_relevant(
+            prompt_text,
+            language=str(h.get("language") or ""),
+            tags=h.get("tags") or [],
+            title=str(h.get("category") or ""),
+            summary=str(h.get("rule_text") or ""),
+            prompt_langs=prompt_langs,
+        ):
+            continue
+        heuristics.append(h)
+        if len(heuristics) >= max_heuristics:
+            break
 
     ranking_boosts: dict[str, float] = {}
     for h in heuristics:

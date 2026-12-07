@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { findPython } from './antigravity-lib.mjs';
 import { testShell } from './env-lib.mjs';
+import { SYSTEM_ENV, PS_BIN } from './lib.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const CPU_ACTIVE_THRESHOLD = 5.0;
@@ -25,8 +26,10 @@ export function inspectProcessTree(pid, pgid = null) {
     return { alive: false, totalCpu: 0, pids: [], zombie: false, stopped: false };
   }
   try {
-    const out = execFileSync('ps', ['-eo', 'pid=,ppid=,pgid=,pcpu=,state='], {
+    // ps by its absolute path, with a system PATH and the C locale alone (pcpu is parsed: no decimal comma may reach it)
+    const out = execFileSync(PS_BIN, ['-eo', 'pid=,ppid=,pgid=,pcpu=,state='], {
       encoding: 'utf8',
+      env: SYSTEM_ENV,
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });

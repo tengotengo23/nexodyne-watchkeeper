@@ -56,7 +56,7 @@ const NOW = (() => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; })
 const at = (ms, from = NOW) => new Date(from.getTime() + ms);
 const MIN = 60e3, HOUR = 3600e3;
 const CFG = { quiet_hours: [0, 0] };
-const PLAIN_TAIL = 'Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.';
+const PLAIN_TAIL = 'In the Antigravity IDE, press Start the next task in a new chat in the W panel. In the Antigravity App, switch on "Watchkeeper queue check" under Automations (Set up for the App in the W panel).';
 
 // ---------------------------------------------------------------- the queue check's check-in
 test('readDispatch: each outcome of the queue check in the shape of a check-in; the newer check-in answers', async () => {

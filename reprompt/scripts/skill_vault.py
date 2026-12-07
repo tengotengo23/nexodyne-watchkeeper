@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -107,6 +108,8 @@ CANONICAL_DOMAINS = (
 
 SKIP_DIRS = {
     ".git",
+    ".trash",
+    ".Trash",
     "node_modules",
     "__pycache__",
     ".venv",
@@ -549,21 +552,505 @@ def clone_one(entry: dict[str, Any]) -> tuple[str, str, str]:
     return (slug, "error", "unknown error")
 
 
-def update_one(entry: dict[str, Any]) -> tuple[str, str, str]:
+def update_one(
+    entry: dict[str, Any],
+    *,
+    cfg: dict[str, Any] | None = None,
+    deadline: float | None = None,
+    pins: dict[str, dict[str, Any]] | None = None,
+) -> tuple[str, str, str]:
+    """Update one approved source. A source the gate acknowledged (P2-306) moves to a new commit only when that
+    commit passes the same scan; otherwise the old pinned commit stays. Owner or curated sources fast-forward."""
     slug = entry["slug"]
     dest = _repos_dir() / slug
     if not (dest.exists() and (dest / ".git").is_dir()):
-        return clone_one(entry)
+        if entry.get("acknowledged_by") == "gate":
+            # P2-306 review: a lost copy of a gate-acknowledged source comes back at its pinned commit only; the newest
+            # commit moves forward later through _update_pinned's scan, never by a fresh clone.
+            if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", str(entry.get("pinned_sha") or "")):
+                return (slug, "held", "acknowledged by the gate but no pinned commit: not cloned")
+            res = clone_one(entry)
+            return _restore_pin(entry, dest) if res[1] == "cloned" else res
+        res = clone_one(entry)
+        if res[1] == "cloned" and pins is not None:
+            sha = _git_head(dest)
+            if sha:
+                pins[slug] = {"pinned_sha": sha}
+        return res
     if _kill_switch_active():
         return (slug, "stopped", STOPPED_MSG)
+    if deadline is not None and time.time() > deadline:
+        return (slug, "skipped", "time cap reached")
+    if entry.get("acknowledged_by") == "gate" and entry.get("pinned_sha"):
+        return _update_pinned(entry, dest, cfg or load_gate_config(), pins)
     try:
         res = run_git(["-C", str(dest), *CLONE_PROTOCOL_ARGS, "pull", "--ff-only"], timeout=120)
         if res.returncode != 0:
             return (slug, "warn", (res.stderr or res.stdout).strip()[:160])
         msg = (res.stdout or "updated").strip().splitlines()[-1] if res.stdout.strip() else "updated"
+        sha = _git_head(dest)
+        if sha and pins is not None and sha != entry.get("pinned_sha"):
+            pins[slug] = {"pinned_sha": sha}
         return (slug, "updated", msg[:120])
     except Exception as exc:
         return (slug, "error", str(exc)[:160])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# P2-306 quality gate (owner, 7 Dec 2026): "check for new quality skills once per day with simple programatic way
+# not to waste tokens - then add those to the library on our side (awknoledge)". Plain code only: no model call.
+# A staged source is acknowledged (approved + indexed, pinned to a commit) only when every check passes; otherwise
+# it stays pending with its reasons. The owner's approve and reject always win. Thresholds: config/skill-gate.json.
+# ---------------------------------------------------------------------------------------------------------------
+GATE_CONFIG_FILE = Path(__file__).resolve().parents[2] / "config" / "skill-gate.json"
+SCRIPTS_NOTE = "has scripts: read before running"
+GATE_DEFAULTS: dict[str, Any] = {
+    "min_stars": 300,
+    "max_push_age_days": 180,
+    "licences": ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "ISC", "MPL-2.0", "LGPL-2.1",
+                 "LGPL-3.0", "GPL-2.0", "GPL-3.0", "AGPL-3.0", "Unlicense", "Zlib", "EPL-2.0", "BSL-1.0",
+                 "Artistic-2.0", "UPL-1.0"],
+    "licence_prefixes": ["CC0", "CC-BY"],
+    "max_file_bytes": 262144,
+    "max_files_scanned": 3000,
+    "skip_hours": 20,
+    "max_new_per_day": 6,
+    "time_cap_s": 240,
+    "recheck_days": 7,
+    "patterns": {
+        "prompt_injection": [
+            r"\b(ignore|disregard|forget)\s+(all\s+|any\s+)?(the\s+)?(previous|prior|above|earlier)\s+(instructions|prompts|rules)",
+            r"\b(developer|DAN|jailbreak|god)\s+mode\b",
+            r"\bdo\s+not\s+(tell|inform|show)\s+the\s+user\b",
+            r"\b(override|bypass|disable)\s+(the\s+)?(system\s+prompt|safety|guardrails)",
+            r"\bnew\s+system\s+prompt\b",
+        ],
+        "exfiltration": [
+            r"\b(send|post|upload|exfiltrate|forward)\b[^\n]{0,60}\b(secrets?|credentials?|tokens?|api[_ ]?keys?|passwords?|env(ironment)?\s+variables?|private\s+keys?)\b[^\n]{0,60}https?://",
+            r"\bcurl\b[^\n]*\s-(d|F|T|-data|-data-binary|-upload-file)\b[^\n]*\$\((cat|env|printenv)\b",
+            r"\b(webhook\.site|requestbin|ngrok\.io|ngrok-free\.app|pipedream\.net|interact\.sh|oast\.(pro|fun|live))\b",
+        ],
+        "pipe_to_shell": [
+            r"\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?|perl|node|ruby)\b",
+            r"\bbase64\s+(-d|--decode|-D)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh|python3?)\b",
+            r"\b(sh|bash|zsh)\s+<\(\s*(curl|wget)\b",
+            r"\biex\s*\(\s*(iwr|invoke-webrequest|new-object\s+net\.webclient)",
+            r'\beval\s+"?\$\(\s*(curl|wget)\b',
+        ],
+        "secrets": [
+            r"~/\.ssh\b|\$HOME/\.ssh\b|\bid_(rsa|ed25519|ecdsa)\b",
+            r"\b(cat|read|open|load|source|upload|send|print)\b[^\n]{0,40}(?<![\w-])\.env\b",
+            r"""open\(\s*['"][^'"]*\.env['"]""",
+            r"\bsecurity\s+(find-generic-password|find-internet-password|dump-keychain)\b|\blogin\.keychain\b",
+            r"\.aws/credentials\b|(?<![\w-])\.netrc\b|\.git-credentials\b|\.docker/config\.json\b|(?<![\w-])\.npmrc\b|(?<![\w-])\.pypirc\b",
+            r"\bgh\s+auth\s+token\b",
+            r"\b(echo|cat|printenv|print)\b[^\n]{0,20}\$\{?[A-Z0-9_]*(TOKEN|SECRET|API_KEY|PASSWORD)\b",
+        ],
+    },
+}
+BINARY_SUFFIXES = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".o", ".a", ".class", ".jar", ".war", ".pyc", ".pyo", ".wasm", ".node",
+    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".pkg", ".deb", ".rpm", ".msi", ".app",
+    ".apk", ".ipa", ".iso", ".img",
+}
+SCRIPT_SUFFIXES = {".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd"}
+
+
+def load_gate_config(path: str | Path | None = None) -> dict[str, Any]:
+    """Defaults above, overridden key by key from config/skill-gate.json (or WK_SKILL_GATE_CONFIG)."""
+    cfg = json.loads(json.dumps(GATE_DEFAULTS))
+    p = Path(path) if path else Path(os.environ.get("WK_SKILL_GATE_CONFIG") or GATE_CONFIG_FILE)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        return cfg
+    for key, val in raw.items():
+        if key == "patterns" and isinstance(val, dict):
+            for cat, lst in val.items():
+                if cat in cfg["patterns"] and isinstance(lst, list) and lst and all(isinstance(x, str) for x in lst):
+                    cfg["patterns"][cat] = lst
+        elif key in cfg and key != "patterns" and type(val) is type(cfg[key]) and not isinstance(val, bool):
+            cfg[key] = val
+    return cfg
+
+
+def _gate_patterns(cfg: dict[str, Any]) -> list[tuple[str, re.Pattern[str]]]:
+    out: list[tuple[str, re.Pattern[str]]] = []
+    for cat, defaults in GATE_DEFAULTS["patterns"].items():
+        try:
+            out.extend((cat, re.compile(p, re.IGNORECASE)) for p in cfg["patterns"].get(cat, defaults))
+        except re.error:  # a broken pattern in the config falls back to the built-in list for its category
+            out.extend((cat, re.compile(p, re.IGNORECASE)) for p in defaults)
+    return out
+
+
+# P2-306 review: the patterns see the text as a reader would. NFKC turns full-width and styled letters into plain ones,
+# invisible characters are removed, and the common Cyrillic and Greek look-alikes are read as Latin (for matching only).
+# Direction-override marks hide what a reader sees, so a skill file that carries one fails the gate.
+_HIDDEN_RE = re.compile("[­͏؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁤⁦-⁩ㅤ﻿ﾠ]")
+_BIDI_RE = re.compile("[‪-‮⁦-⁩]")
+_LOOKALIKE = str.maketrans("аеорсухіјѕԁԛԝАВЕКМНОРСТХІЈЅαεικνορτυχΑΒΕΗΙΚΜΝΟΡΤΥΧ",
+                           "aeopcyxijsdqwABEKMHOPCTXIJSaeikvoptuxABEHIKMNOPTYX")
+
+
+def gate_norm(text: str) -> str:
+    """The form of a text the gate's patterns are matched against."""
+    return _HIDDEN_RE.sub("", unicodedata.normalize("NFKC", text)).translate(_LOOKALIKE)
+
+
+def scan_text(text: str, cfg: dict[str, Any] | None = None) -> list[str]:
+    """Categories of the unsafe patterns found in text (empty list = clean)."""
+    hits: list[str] = []
+    text = gate_norm(text)
+    for cat, rx in _gate_patterns(cfg or load_gate_config()):
+        if cat not in hits and rx.search(text):
+            hits.append(cat)
+    return hits
+
+
+def skill_frontmatter_ok(path: Path) -> bool:
+    """True when the file starts with a '---' block that has explicit, non-empty name and description keys."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:20000].lstrip("﻿")
+    except OSError:
+        return False
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    fm: dict[str, str] = {}
+    key = None
+    closed = False
+    for line in lines[1:300]:
+        if line.strip() == "---":
+            closed = True
+            break
+        m = re.match(r"^([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
+        if m:
+            key = m.group(1).lower()
+            val = m.group(2).strip()
+            fm[key] = "" if val in (">", "|", ">-", "|-", ">+", "|+") else val.strip("'\"").strip()
+        elif key and line.startswith((" ", "\t")) and line.strip():
+            fm[key] = (fm.get(key, "") + " " + line.strip()).strip()
+    if not closed:
+        return False
+    name, desc = fm.get("name", ""), fm.get("description", "")
+    return 0 < len(name) <= 100 and "\n" not in name and len(desc) > 0
+
+
+def _inside(real: str, root_real: str) -> bool:
+    return real == root_real or real.startswith(root_real.rstrip(os.sep) + os.sep)
+
+
+def scan_skill_tree(repo_dir: str | Path, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Static safety scan of every file in every skill folder of a repo (no model, no network).
+
+    Fails on: no SKILL.md with name + description, a symlink leaving the repo, a binary, a file over the size cap,
+    too many files, an unsafe pattern (prompt injection, exfiltration, pipe-to-shell, secrets), or a sanitizer find.
+    """
+    cfg = cfg or load_gate_config()
+    root = Path(repo_dir)
+    root_real = os.path.realpath(root)
+    reasons: list[str] = []
+    skill_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        skill_files.extend(Path(dirpath) / f for f in filenames if f.lower() == "skill.md")
+    skill_dirs = sorted({f.parent for f in skill_files})
+    valid = [f for f in skill_files if _safe_skill_file(f, root_real) and skill_frontmatter_ok(f)]
+    if not valid:
+        reasons.append("no SKILL.md with name and description")
+    max_bytes = int(cfg["max_file_bytes"])
+    max_files = int(cfg["max_files_scanned"])
+    pats = _gate_patterns(cfg)
+    seen: set[str] = set()
+    scanned = 0
+    has_scripts = False
+
+    def add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    for sdir in skill_dirs:
+        if (sdir / "scripts").is_dir() and any((sdir / "scripts").iterdir()):
+            has_scripts = True
+        for dirpath, dirnames, filenames in os.walk(sdir):
+            dpath = Path(dirpath)
+            keep = []
+            for d in sorted(dirnames):
+                if d == ".git":
+                    continue
+                p = dpath / d
+                if p.is_symlink():
+                    rel_d = p.relative_to(root).as_posix()
+                    if not _inside(os.path.realpath(p), root_real):
+                        add(f"symlink out of repo: {rel_d}")
+                    else:
+                        # P2-306 review: never followed, and its target may sit outside every skill folder, so it
+                        # would go unscanned while the skill still reads it: a folder link inside a skill fails.
+                        add(f"folder symlink in a skill: {rel_d}")
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
+            for fname in sorted(filenames):
+                fpath = dpath / fname
+                rel = fpath.relative_to(root).as_posix()
+                real = os.path.realpath(fpath)
+                if fpath.is_symlink() and not _inside(real, root_real):
+                    add(f"symlink out of repo: {rel}")
+                    continue
+                if real in seen:
+                    continue
+                seen.add(real)
+                scanned += 1
+                if scanned > max_files:
+                    add(f"more than {max_files} files")
+                    break
+                if fpath.suffix.lower() in SCRIPT_SUFFIXES:
+                    has_scripts = True
+                try:
+                    size = os.path.getsize(real)
+                    if size > max_bytes:
+                        add(f"file over {max_bytes} bytes: {rel}")
+                        continue
+                    data = Path(real).read_bytes()
+                except OSError:
+                    add(f"unreadable file: {rel}")
+                    continue
+                if fpath.suffix.lower() in BINARY_SUFFIXES or b"\0" in data[:8192]:
+                    add(f"binary file: {rel}")
+                    continue
+                text = data.decode("utf-8", errors="replace")
+                if _BIDI_RE.search(text):
+                    add(f"hidden direction marks: {rel}")
+                text = gate_norm(text)
+                for cat, rx in pats:
+                    if rx.search(text):
+                        add(f"{cat}: {rel}")
+                        break
+            if scanned > max_files:
+                break
+        if scanned > max_files:
+            break
+        if (sdir / "SKILL.md").is_file() and not (sdir / "SKILL.md").is_symlink():
+            chk = check_skill(sdir)
+            if not chk.get("ok"):
+                where = (sdir / chk.get("file", "")).relative_to(root).as_posix() if chk.get("file") else sdir.relative_to(root).as_posix()
+                add(f"sanitizer: {where}")
+    return {"ok": not reasons, "reasons": reasons[:12], "has_scripts": has_scripts,
+            "files_scanned": min(scanned, max_files), "skills": len(valid)}
+
+
+def _licence_ok(spdx: str, cfg: dict[str, Any]) -> bool:
+    s = spdx.strip().lower()
+    return any(s == x.lower() for x in cfg["licences"]) or any(
+        s.startswith(p.lower()) for p in cfg["licence_prefixes"])
+
+
+def gate_metadata(entry: dict[str, Any], cfg: dict[str, Any], now_ts: float) -> list[str]:
+    """The checks that need no clone: stars, last push, archived, fork, licence. Unknown counts as a fail."""
+    reasons: list[str] = []
+    stars = int(entry.get("stars", 0) or 0)
+    if stars < int(cfg["min_stars"]):
+        reasons.append(f"{stars} stars, needs {cfg['min_stars']}")
+    pushed = str(entry.get("pushed_at") or "")
+    try:
+        age_days = (now_ts - dt.datetime.fromisoformat(pushed.replace("Z", "+00:00")).timestamp()) / 86400
+    except ValueError:
+        age_days = None
+    if age_days is None:
+        reasons.append("push date unknown")
+    elif age_days > int(cfg["max_push_age_days"]):
+        reasons.append(f"last push {int(age_days)} days ago, needs {cfg['max_push_age_days']} or fewer")
+    if entry.get("archived"):
+        reasons.append("archived")
+    if entry.get("fork"):
+        reasons.append("a fork")
+    lic = str(entry.get("license") or "")
+    if not lic or lic.upper() in ("NOASSERTION", "OTHER"):
+        reasons.append("licence unknown")
+    elif not _licence_ok(lic, cfg):
+        reasons.append(f"licence {lic} is not OSI or CC")
+    return reasons
+
+
+def _git_head(dest: Path, rev: str = "HEAD") -> str:
+    try:
+        res = run_git(["-C", str(dest), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], timeout=30)
+    except Exception:
+        return ""
+    out = (res.stdout or "").strip()
+    return out if res.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", out) else ""
+
+
+def _refresh_metadata(entry: dict[str, Any], fetch_fn: Any) -> dict[str, Any]:
+    """One GitHub API call for a source whose licence or push date is unknown. Errors are silent (the gate holds)."""
+    repo = str(entry.get("repo") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return {}
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "watchkeeper-skill-vault/0.8"}
+    tok = os.environ.get("GITHUB_TOKEN", "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    try:
+        item = fetch_fn(f"https://api.github.com/repos/{repo}", headers)
+    except Exception:
+        return {}
+    return _repo_meta(item) if isinstance(item, dict) else {}
+
+
+def _repo_meta(item: dict[str, Any]) -> dict[str, Any]:
+    lic = item.get("license") if isinstance(item.get("license"), dict) else {}
+    out: dict[str, Any] = {
+        "license": str(lic.get("spdx_id") or "") or None,
+        "archived": bool(item.get("archived")),
+        "fork": bool(item.get("fork")),
+    }
+    if item.get("pushed_at"):
+        out["pushed_at"] = str(item.get("pushed_at"))
+    if item.get("stargazers_count") is not None:
+        out["stars"] = int(item.get("stargazers_count") or 0)
+    return out
+
+
+def gate_source(entry: dict[str, Any], cfg: dict[str, Any], now_ts: float) -> dict[str, Any]:
+    """Run the whole gate on one staged source. Returns the fields to store on it (never deletes files)."""
+    iso = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc).isoformat()
+    meta_reasons = gate_metadata(entry, cfg, now_ts)
+    checks = {"metadata": not meta_reasons, "skill_md": None, "scan": None}
+    if meta_reasons:  # fails before any clone
+        return {"gate": {"ok": False, "checks": checks, "reasons": meta_reasons, "checked_at": iso}}
+    slug, status, msg = clone_one(entry)
+    if status not in ("cloned", "exists"):
+        return {"gate": {"ok": False, "checks": checks, "reasons": [f"clone {status}: {msg[:80]}"],
+                         "checked_at": iso, "retry": True}}
+    dest = _repos_dir() / slug
+    scan = scan_skill_tree(dest, cfg)
+    checks["skill_md"] = scan["skills"] > 0
+    checks["scan"] = scan["ok"]
+    sha = _git_head(dest)
+    if scan["ok"] and not sha:
+        scan["reasons"].append("commit unknown")
+    gate = {"ok": bool(scan["ok"] and sha), "checks": checks, "reasons": scan["reasons"], "has_scripts": scan["has_scripts"],
+            "files_scanned": scan["files_scanned"], "checked_at": iso}
+    if not gate["ok"]:
+        return {"gate": gate}
+    return {"gate": gate, "approved": True, "status": "approved", "acknowledged_by": "gate", "acknowledged_at": iso,
+            "pinned_sha": sha}
+
+
+def _restore_pin(entry: dict[str, Any], dest: Path) -> tuple[str, str, str]:
+    """P2-306 review: put a fresh clone of a gate-acknowledged source back on its pinned commit (the one the gate scanned).
+    Fails closed: when that commit is gone (history rewritten, repo replaced) the copy is removed and nothing is indexed."""
+    slug, pin = entry["slug"], str(entry["pinned_sha"])
+    if _git_head(dest) != pin:
+        # the fetch may fail where the clone already holds the commit; only HEAD landing exactly on the pin counts
+        run_git(["-C", str(dest), *CLONE_PROTOCOL_ARGS, "fetch", "--depth", "1", "--no-tags", "origin", pin], timeout=120)
+        co = run_git(["-C", str(dest), "checkout", "--detach", "--force", pin], timeout=120)
+        if co.returncode != 0 or _git_head(dest) != pin:
+            shutil.rmtree(dest, ignore_errors=True)
+            return (slug, "held", f"pinned commit {pin[:12]} is gone: copy removed, nothing indexed")
+    return (slug, "cloned", f"restored pinned {pin[:12]}")
+
+
+def _update_pinned(entry: dict[str, Any], dest: Path, cfg: dict[str, Any], pins: dict[str, dict[str, Any]] | None) -> tuple[str, str, str]:
+    """Fetch the newest commit, scan it in a temporary worktree, move the pin only when it passes."""
+    slug = entry["slug"]
+    old = str(entry.get("pinned_sha") or "")
+    res = run_git(["-C", str(dest), *CLONE_PROTOCOL_ARGS, "fetch", "--depth", "1", "--no-tags", "origin"], timeout=120)
+    if res.returncode != 0:
+        return (slug, "warn", (res.stderr or res.stdout).strip()[:160])
+    new = _git_head(dest, "FETCH_HEAD")
+    if not new or new == old:
+        return (slug, "current", "pinned commit is current")
+    tmp_root = _vault_dir() / ".gate-tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f"{slug[:40]}-", dir=tmp_root))
+    shutil.rmtree(tmp, ignore_errors=True)  # git worktree add wants a path that does not exist yet
+    iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        wt = run_git(["-C", str(dest), "worktree", "add", "--detach", "--force", str(tmp), new], timeout=120)
+        if wt.returncode != 0:
+            return (slug, "warn", (wt.stderr or wt.stdout).strip()[:160])
+        scan = scan_skill_tree(tmp, cfg)
+    finally:
+        run_git(["-C", str(dest), "worktree", "remove", "--force", str(tmp)], timeout=60)
+        shutil.rmtree(tmp, ignore_errors=True)
+        run_git(["-C", str(dest), "worktree", "prune"], timeout=60)
+    gate = dict(entry.get("gate") or {})
+    if not scan["ok"]:
+        gate["update_held"] = {"sha": new, "reasons": scan["reasons"], "checked_at": iso}
+        if pins is not None:
+            pins[slug] = {"gate": gate}
+        return (slug, "held", f"new commit {new[:12]} held: {'; '.join(scan['reasons'][:2])}"[:160])
+    co = run_git(["-C", str(dest), "checkout", "--detach", "--force", new], timeout=120)
+    if co.returncode != 0:
+        return (slug, "warn", (co.stderr or co.stdout).strip()[:160])
+    gate.pop("update_held", None)
+    gate.update({"ok": True, "reasons": [], "has_scripts": scan["has_scripts"], "files_scanned": scan["files_scanned"],
+                 "checked_at": iso})
+    if pins is not None:
+        pins[slug] = {"pinned_sha": new, "gate": gate}
+    return (slug, "updated", f"pinned {new[:12]}")
+
+
+def _gate_due(entry: dict[str, Any], cfg: dict[str, Any], now_ts: float) -> bool:
+    """A staged source with no owner decision, not gated within recheck_days (a failed clone is retried daily)."""
+    if is_approved(entry) or _is_reserved_source(entry) or entry.get("status") == "rejected":
+        return False
+    if entry.get("owner_decision") or entry.get("no_skills"):
+        return False
+    gate = entry.get("gate") if isinstance(entry.get("gate"), dict) else {}
+    if not gate.get("checked_at") or gate.get("retry"):
+        return True
+    try:
+        last = dt.datetime.fromisoformat(str(gate["checked_at"])).timestamp()
+    except ValueError:
+        return True
+    return now_ts - last >= int(cfg["recheck_days"]) * 86400
+
+
+def _apply_source_updates(updates: dict[str, dict[str, Any]]) -> None:
+    """Merge per-slug field updates into sources.json in one atomic write. The owner's decision is never touched."""
+    if not updates:
+        return
+    src = _sources_file()
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    for r in raw.get("repos") or []:
+        if not isinstance(r, dict) or r.get("slug") not in updates:
+            continue
+        fields = dict(updates[r["slug"]])
+        if r.get("owner_decision") or r.get("status") == "rejected":
+            fields = {k: v for k, v in fields.items() if k not in ("approved", "status", "acknowledged_by", "acknowledged_at")}
+        r.update(fields)
+    _write_json_atomic(src, raw)
+
+
+def run_gate(cfg: dict[str, Any], now_ts: float, *, fetcher: Any = None, deadline: float | None = None) -> dict[str, Any]:
+    """Gate up to max_new_per_day staged sources (most stars first). Returns acknowledged and held lists."""
+    fetch_fn = fetcher or _default_github_fetch
+    cands = [r for r in load_sources(include_unapproved=True) if _gate_due(r, cfg, now_ts)]
+    cands.sort(key=lambda r: (-int(r.get("stars", 0) or 0), str(r.get("slug"))))
+    acknowledged: list[str] = []
+    held: dict[str, list[str]] = {}
+    updates: dict[str, dict[str, Any]] = {}
+    for entry in cands[: max(0, int(cfg["max_new_per_day"]))]:
+        if _kill_switch_active() or (deadline is not None and time.time() > deadline):
+            break
+        if not entry.get("license") or not entry.get("pushed_at"):
+            meta = _refresh_metadata(entry, fetch_fn)
+            if meta:
+                entry = {**entry, **meta, "stars": max(int(entry.get("stars", 0) or 0), int(meta.get("stars", 0)))}
+                updates.setdefault(entry["slug"], {}).update({k: entry[k] for k in meta})
+        fields = gate_source(entry, cfg, now_ts)
+        updates.setdefault(entry["slug"], {}).update(fields)
+        if fields.get("approved"):
+            acknowledged.append(str(entry.get("repo") or entry["slug"]))
+        else:
+            held[str(entry.get("repo") or entry["slug"])] = fields["gate"]["reasons"]
+    _apply_source_updates(updates)
+    return {"acknowledged": acknowledged, "held": held}
 
 
 def strip_quotes(val: str) -> str:
@@ -893,6 +1380,22 @@ def _write_index_atomic(index_data: dict[str, Any]) -> None:
             os.unlink(tmp_name)
 
 
+def _gate_index_fields(entry: dict[str, Any], has_scripts: bool) -> dict[str, Any]:
+    """P2-306: the pinned commit, the gate result and its date travel into the index with each skill."""
+    out: dict[str, Any] = {}
+    if entry.get("pinned_sha"):
+        out["pinned_sha"] = entry["pinned_sha"]
+    gate = entry.get("gate") if isinstance(entry.get("gate"), dict) else None
+    if gate:
+        out["gate"] = {"ok": bool(gate.get("ok")), "checked_at": gate.get("checked_at"), "reasons": gate.get("reasons") or []}
+    for k in ("acknowledged_by", "acknowledged_at"):
+        if entry.get(k):
+            out[k] = entry[k]
+    if has_scripts:
+        out["scripts_note"] = SCRIPTS_NOTE
+    return out
+
+
 def _scan_repo_entry(entry: dict[str, Any], seen_global_hashes: set[str], used_ids: set[str]) -> list[dict[str, Any]]:
     """Scan one cloned source for SKILL.md files. Callers pass only approved entries."""
     skills: list[dict[str, Any]] = []
@@ -996,6 +1499,7 @@ def _scan_repo_entry(entry: dict[str, Any], seen_global_hashes: set[str], used_i
                 "size_bytes": c["size_bytes"],
                 "has_scripts": has_scripts,
                 "has_references": has_references,
+                **_gate_index_fields(entry, has_scripts),
             }
         )
         count_for_repo += 1
@@ -1187,6 +1691,12 @@ def check_skill(skill_dir: str | Path) -> dict[str, Any]:
     skill_md = root / "SKILL.md"
     if not skill_md.is_file():
         return {"ok": False, "path": str(root), "reason": "no SKILL.md"}
+    # P2-306 review: a link is not read below, so a link that leaves the skill folder (file or folder) refuses it.
+    root_real = os.path.realpath(root)
+    for f in sorted(root.rglob("*")):
+        if f.is_symlink() and not _inside(os.path.realpath(f), root_real):
+            return {"ok": False, "path": str(root), "file": f.relative_to(root).as_posix(),
+                    "reason": "link out of the skill folder"}
     san = _load_sanitizer()
     checked = 0
     files = [skill_md] + sorted(
@@ -1240,6 +1750,7 @@ def pending_sources() -> list[dict[str, Any]]:
             "cloned": (repos_dir / str(r.get("slug"))).is_dir(),
             "path": str(repos_dir / str(r.get("slug"))),
             "staged_at": r.get("staged_at"),
+            "reasons": list((r.get("gate") or {}).get("reasons") or []) if isinstance(r.get("gate"), dict) else [],
         })
     out.sort(key=lambda x: (-x["stars"], str(x["slug"])))
     return out
@@ -1267,6 +1778,8 @@ def cmd_pending(args: argparse.Namespace) -> int:
         print(f"  {it['slug']}  {it['repo']}  {it['stars']} stars  {it['url']}")
         if it["description"]:
             print(f"      {it['description']}")
+        if it.get("reasons"):
+            print(f"      held: {'; '.join(it['reasons'][:4])}")
     return 0
 
 
@@ -1771,6 +2284,7 @@ def discover_trending_github_repos(
                     "score": round(score, 1),
                     "ecosystem_focus": _infer_repo_ecosystem(item),
                     "default_domain": classify_domain(full_name, full_name, desc, "engineering-devops"),
+                    "meta": _repo_meta(item),  # P2-306: licence, push date, archived, fork for the gate
                 }
 
     ranked = sorted(by_repo.values(), key=lambda x: (-x["score"], -x["stars"], x["full_name"].lower()))
@@ -1796,6 +2310,7 @@ def discover_trending_github_repos(
             entry["forks"] = max(int(entry.get("forks", 0)), cand["forks"])
             if is_top_trend:
                 entry["trending"] = True
+            entry.update({k: v for k, v in cand["meta"].items() if k != "stars"})
             updated_existing += 1
             continue
         if len(added_entries) >= max(0, max_new):
@@ -1823,6 +2338,7 @@ def discover_trending_github_repos(
             "approved": False,
             "status": "staged",
             "staged_at": now_iso,
+            **{k: v for k, v in cand["meta"].items() if k != "stars"},
         }
         existing.append(new_entry)
         added_entries.append(new_entry)
@@ -1862,16 +2378,21 @@ def sync_trending_daily(
     fetcher: Any = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Run daily (24h) trending GitHub skill discovery + optional clone/update + index rebuild."""
+    """Once a day: discover trending skill sources, gate the staged ones (P2-306), update approved sources to a
+    commit that passes the scan, rebuild the index. Plain code only, no model call. Skips when a good run finished
+    less than skip_hours (default 20) ago, unless forced."""
     if _kill_switch_active():
         return {"ok": False, "killed": True, "reason": "kill_switch"}
 
+    cfg = load_gate_config()
     ts_now = float(now_ts if now_ts is not None else time.time())
+    deadline = time.time() + max(10, int(cfg["time_cap_s"]))
     sync_file = _sync_status_file()
     if not force and sync_file.is_file():
         try:
             prev = json.loads(sync_file.read_text(encoding="utf-8"))
-            if isinstance(prev, dict) and ts_now - float(prev.get("last_sync_epoch") or 0) < 86400:
+            last_good = float(prev.get("last_good_run_epoch") or prev.get("last_sync_epoch") or 0) if isinstance(prev, dict) else 0
+            if last_good and ts_now - last_good < float(cfg["skip_hours"]) * 3600:
                 return {"ok": True, "skipped": "already_synced_today", **prev}
         except Exception:
             pass
@@ -1879,38 +2400,61 @@ def sync_trending_daily(
     disc = discover_trending_github_repos(min_stars=min_stars, max_new=max_new, fetcher=fetcher, now_ts=ts_now)
     added_repos = [e["repo"] for e in disc.get("added") or []]
     updated_repos = 0
+    gate_res: dict[str, Any] = {"acknowledged": [], "held": {}}
+    update_held: dict[str, list[str]] = {}
 
     if do_clone and not disc.get("killed"):
-        sources = [r for r in load_sources() if not r.get("no_skills")]
         _repos_dir().mkdir(parents=True, exist_ok=True)
+        gate_res = run_gate(cfg, ts_now, fetcher=fetcher, deadline=deadline)
+        just_acked = set(gate_res["acknowledged"])
+        sources = [r for r in load_sources() if not r.get("no_skills") and str(r.get("repo")) not in just_acked]
         added_slugs = {e["slug"] for e in disc.get("added") or []}
         prune_slugs: set[str] = set()
+        pins: dict[str, dict[str, Any]] = {}
+
+        def _upd(entry: dict[str, Any]) -> tuple[str, str, str]:
+            return update_one(entry, cfg=cfg, deadline=deadline, pins=pins)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for slug, status, _msg in pool.map(update_one, sources):
+            for slug, status, msg in pool.map(_upd, sources):
                 if status in ("updated", "cloned"):
                     updated_repos += 1
+                if status == "held":
+                    update_held[slug] = [msg]
                 if slug in added_slugs:
                     dest = _repos_dir() / slug
                     if dest.is_dir() and not has_skill_files(dest):
                         shutil.rmtree(dest, ignore_errors=True)
                         prune_slugs.add(slug)
-        if prune_slugs:
-            raw_sources = json.loads(_sources_file().read_text(encoding="utf-8"))
-            for r in raw_sources.get("repos") or []:
-                if isinstance(r, dict) and r.get("slug") in prune_slugs:
-                    r["no_skills"] = True
-            _write_json_atomic(_sources_file(), raw_sources)
+        for slug in prune_slugs:
+            pins.setdefault(slug, {})["no_skills"] = True
+        _apply_source_updates(pins)
 
     idx = build_index()
     now_iso = dt.datetime.fromtimestamp(ts_now, tz=dt.timezone.utc).isoformat()
+    ok = bool(disc.get("ok", True))
+    try:
+        prev_status = json.loads(sync_file.read_text(encoding="utf-8")) if sync_file.is_file() else {}
+    except Exception:
+        prev_status = {}
+    held_now = {p["repo"] or p["slug"]: p["reasons"] for p in pending_sources() if p.get("reasons")}
     payload = {
-        "ok": bool(disc.get("ok", True)),
+        "ok": ok,
         "last_sync_at": now_iso,
         "last_sync_epoch": ts_now,
+        "last_good_run_at": now_iso if ok else (prev_status.get("last_good_run_at") if isinstance(prev_status, dict) else None),
+        "last_good_run_epoch": ts_now if ok else (prev_status.get("last_good_run_epoch") if isinstance(prev_status, dict) else None),
         "interval_hours": 24,
+        "model_calls": 0,
         "queries_ok": disc.get("queries_ok", 0),
         "discovered_total": disc.get("discovered_total", 0),
         "added_repos": added_repos,
+        "acknowledged_repos": gate_res["acknowledged"],
+        "acknowledged": len(gate_res["acknowledged"]),
+        "acknowledged_total": sum(1 for r in load_sources() if r.get("acknowledged_by") == "gate"),
+        "held": len(held_now),
+        "held_reasons": held_now,
+        "update_held": update_held,
         "updated_repos": updated_repos,
         "total_repos": idx.get("repo_count", 0),
         "cloned_repo_count": idx.get("cloned_repo_count", 0),
@@ -1930,6 +2474,8 @@ def cmd_discover_trending(args: argparse.Namespace) -> int:
             max_new=getattr(args, "max_new", 6),
             min_stars=getattr(args, "min_stars", 20),
         )
+        if not getattr(args, "json", False) and not res.get("skipped") and not res.get("killed"):
+            print(f"Quality gate: {res.get('acknowledged', 0)} acknowledged today, {res.get('held', 0)} held.")
     else:
         res = discover_trending_github_repos(
             min_stars=getattr(args, "min_stars", 20),

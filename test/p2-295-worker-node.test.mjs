@@ -53,6 +53,13 @@ function world({ withRecord }) {
   fs.writeFileSync(gitcfg, '[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n');
   const env = { ...process.env, HOME: home, WK_HOME: wk, CLAUDE_PROJECT_DIR: proj, GIT_CONFIG_GLOBAL: gitcfg, GIT_CONFIG_NOSYSTEM: '1' };
   for (const k of ['WK_ORCHESTRATION', 'CLAUDE_PLUGIN_ROOT', 'WK_LANE', 'WK_QUARANTINE', 'WK_POLICY_SHA256', 'WK_NODE']) delete env[k];
+  // P2-302: a run is one task by default; this world's config allows 6, so the next-take line (and its command) is printed.
+  // Only config/gemini.json is a changed copy; the printed paths stay the real bin's.
+  const pr = path.join(base, 'plugin'); fs.mkdirSync(path.join(pr, 'config'), { recursive: true });
+  for (const e of fs.readdirSync(root)) if (e !== 'config') fs.symlinkSync(path.join(root, e), path.join(pr, e));
+  for (const e of fs.readdirSync(path.join(root, 'config'))) if (e !== 'gemini.json') fs.symlinkSync(path.join(root, 'config', e), path.join(pr, 'config', e));
+  fs.writeFileSync(path.join(pr, 'config', 'gemini.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8')), max_tasks_per_run: 6 }));
+  env.CLAUDE_PLUGIN_ROOT = pr;
   const g = (...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', env }).trim();
   g('init', '-q'); fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n'); g('add', '-A'); g('commit', '-q', '-m', 'init');
   const node = withRecord ? nodeLink(base) : findNode({ env });

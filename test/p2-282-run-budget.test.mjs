@@ -13,7 +13,7 @@ import { runGate, estimateOf, minutesOf, RUN_ID } from '../bin/wk-task.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CFG = JSON.parse(fs.readFileSync(path.join(root, 'config', 'gemini.json'), 'utf8'));
-const NEW_RULE = "One task at a time; in an automation run, after done, take the next task while the run's budget lasts (the take command says when to stop).";
+const NEW_RULE = "One task per chat: after done, reply with one line and stop; the next task gets a new chat."; // P2-302
 
 // P2-295: the daily cap is off by default; a test that needs one gets its own plugin root (every entry linked, only
 // config/gemini.json is a changed copy)
@@ -76,8 +76,23 @@ test('inbox --brief shows the total minutes and ~N min per task; 0 waiting when 
   assert.equal(s.run(['inbox', '--brief']).stdout.trim(), '0 waiting (the Stop switch is on)');
 });
 
+test('P2-302: a run is one task by default; its brief says to stop after done, and the run takes no second task', () => {
+  const s = sandbox(); const A = s.repo('A');
+  const a1 = s.add(A, 'only task'); const a2 = s.add(A, 'waits for a new chat');
+  const r1 = s.run(['take', '--run', 'new']);
+  assert.equal(r1.status, 0, r1.stderr);
+  const id = runIdOf(r1.stdout);
+  assert.match(r1.stdout, new RegExp(`Run ${id}: budget 60 min, used 0 min, task 1 of 1\\.`));
+  assert.match(r1.stdout, /Next: this chat is for this one task\. After done, reply with one line and stop; the next task gets a new chat\./);
+  assert.doesNotMatch(r1.stdout, /run take --run/);
+  s.finish(a1);
+  const r2 = s.run(['take', '--run', id]);
+  assert.equal(r2.status, 6, r2.stdout + r2.stderr); assert.match(r2.stdout + r2.stderr, /is complete .*1 task\)\. Stop here\./);
+  assert.equal(s.meta(a2).status, 'queued');
+});
+
 test('take --run new writes the run file (0600, folder 0700), prints the Run line; the next take prefers the same repository', () => {
-  const s = sandbox(); const A = s.repo('A'), B = s.repo('B');
+  const s = sandbox({ max_tasks_per_run: 6 }); const A = s.repo('A'), B = s.repo('B');   // P2-302: one task by default; this run is set to 6
   const a1 = s.add(A, 'a first in A'); const b1 = s.add(B, 'b in B'); const a2 = s.add(A, 'c second in A');
   const r1 = s.run(['take', '--run', 'new']);
   assert.equal(r1.status, 0, r1.stderr);
@@ -174,10 +189,10 @@ test('a plain take shows the queue after this task only when others wait', () =>
 });
 
 test('shipped texts: the prompt keeps its placeholders; the Desk rules carry the run rule and are quoted word for word', () => {
-  for (const p of ['<ABS>', '<desk_rules>', '<budget>', 'inbox --brief', '--run new', 'Never run agy']) assert.ok(CFG.automation_prompt.includes(p), p);
+  for (const p of ['<ABS>', '<desk_rules>', 'inbox --brief', '--run new', 'This chat is for that one task', 'Never run agy']) assert.ok(CFG.automation_prompt.includes(p), p);
   assert.ok(CFG.desk_rules.includes(NEW_RULE));
   assert.ok(!CFG.desk_rules.includes('One task per turn'));
-  assert.equal(CFG.run_budget_minutes, 60); assert.equal(CFG.max_tasks_per_run, 6);
+  assert.equal(CFG.run_budget_minutes, 60); assert.equal(CFG.max_tasks_per_run, 1); assert.equal(CFG.max_tasks_per_day, 6); // P2-302
   assert.equal(CFG.automation_schedule.default, '*/30 9-21 * * *'); assert.equal(CFG.automation_schedule.quiet, '0 8-23 * * *');
   for (const k of Object.keys(CFG.routes)) assert.ok(Number.isInteger(CFG.estimate_minutes[k]) && CFG.estimate_minutes[k] >= 5 && CFG.estimate_minutes[k] <= 480, k);
   const skill = fs.readFileSync(path.join(root, 'antigravity', 'plugins', 'watchkeeper', 'skills', 'wk-take-task', 'SKILL.md'), 'utf8');

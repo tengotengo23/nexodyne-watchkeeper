@@ -67,7 +67,7 @@ test('add: id, files 0600 in folders 0700, the route, the guessed kind, and the 
   assert.equal(mode(path.join(w.wk, 'tasks', id, 'meta.json')), '600'); assert.equal(mode(path.join(w.wk, 'tasks', id, 'task.md')), '600');
   assert.match(fs.readFileSync(path.join(w.wk, 'tasks', id, 'task.md'), 'utf8'), /^# Rename the helper in src\n\nDo: Rename/);
   const plain = w.add('Add a settings screen'); assert.equal(w.meta(plain).kind, 'ui');
-  const none = w.add('Make the thing work'); assert.equal(w.meta(none).kind, 'code'); assert.equal(w.meta(none).model, 'gemini-4-hydrogen-xhigh'); assert.deepEqual(w.meta(none).allow, ['**']);
+  const none = w.add('Make the thing work'); assert.equal(w.meta(none).kind, 'code'); assert.equal(w.meta(none).model, 'gemini-4-hydrogen-high'); assert.deepEqual(w.meta(none).allow, ['**']); // P2-302: code route on High, never XHigh
   const k = w.task(['add', '--repo', w.repo, '--title', 'x', '--kind', 'hard', '--model', 'my-model']); assert.equal(w.meta(k.stdout.trim()).model, 'my-model');
   const piped = w.task(['add', '--repo', w.repo, '--title', 'From stdin'], { input: 'line one\nline two\u0007\n' }); assert.equal(piped.status, 0);
   assert.match(fs.readFileSync(path.join(w.wk, 'tasks', piped.stdout.trim(), 'task.md'), 'utf8'), /line one\nline two\n$/, 'stdin text kept, control characters removed');
@@ -93,7 +93,7 @@ test('the whole flow: take, done, a merge suggestion, OK merges, nothing is push
   assert.equal(t.status, 0, t.stderr);
   const wt = w.wt(id);
   assert.match(t.stdout, new RegExp(`Took task ${id}`)); assert.ok(t.stdout.includes(`Worktree: ${wt}`));
-  assert.match(t.stdout, /Suggested model: gemini-4-hydrogen-xhigh \(fallback gemini-4-hydrogen-high\)/); assert.match(t.stdout, /Never push/); assert.match(t.stdout, /--- the task ---\n# Change the greeting/);
+  assert.match(t.stdout, /Suggested model: gemini-4-hydrogen-high \(fallback gemini-4-hydrogen-medium\)/); assert.match(t.stdout, /Never push/); assert.match(t.stdout, /--- the task ---\n# Change the greeting/);
   const m = w.meta(id); assert.equal(m.status, 'taken'); assert.equal(m.base, w.g(w.repo, 'rev-parse', 'HEAD')); assert.equal(m.model_used, 'gemini-4-hydrogen-high'); assert.equal(m.worktree, wt);
   assert.equal(w.g(wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD', 'detached: no branch to clean up');
   assert.equal(mode(path.join(w.wk, 'worktrees')), '700');
@@ -345,7 +345,7 @@ test('wk-state --json prints the documented object', () => {
   assert.deepEqual(s.questions.map(q => q.n), [106, 105], 'open only, newest number first');
   assert.equal(s.questions[1].recommended, 'teal, it matches the site.'); assert.equal(s.questions[0].recommended, null); assert.equal(s.questions[0].tab, 'T-215'); assert.equal(s.questions[0].at, '2026-11-14 09:12');
   assert.deepEqual(s.suggestions.map(x => x.title), ['An open idea']); assert.deepEqual(Object.keys(s.suggestions[0]).sort(), ['action', 'at', 'detail', 'from', 'id', 'title']);
-  assert.equal(s.tasks.length, 1); assert.equal(s.tasks[0].status, 'queued'); assert.equal(s.tasks[0].model, 'gemini-4-hydrogen-xhigh');
+  assert.equal(s.tasks.length, 1); assert.equal(s.tasks[0].status, 'queued'); assert.equal(s.tasks[0].model, 'gemini-4-hydrogen-high');
   assert.equal(s.gemini_sessions.length, 20); assert.equal(s.gemini_sessions[0].conversation_id, 'c24', 'newest first');
   const viaEnv = JSON.parse(w.run('wk-state.mjs', ['--json'], { extra: { WK_ORCHESTRATION: orch } }).stdout); assert.equal(viaEnv.questions.length, 2);
   const none = JSON.parse(w.run('wk-state.mjs', ['--json']).stdout); assert.deepEqual(none.questions, [], 'no orchestration folder: no questions');
@@ -514,7 +514,8 @@ test('M2: a meta.worktree pointing at another linked worktree is never used; tha
 });
 
 test('S3: git hook folders (.husky, .githooks, core.hooksPath) are out of scope unless allow names them', () => {
-  const w = world();
+  // eight tasks in one day: no daily cap here (config/gemini.json caps at 6 since P2-302; the cap has its own tests in p2-295-queue)
+  const w = world({ config: { max_tasks_per_day: 0 } });
   const one = (allow, file) => { const id = w.add(`Hook ${file}`, allow.flatMap(g => ['--allow', g])); w.task(['take']); fs.mkdirSync(path.dirname(path.join(w.wt(id), file)), { recursive: true }); fs.writeFileSync(path.join(w.wt(id), file), '#!/bin/sh\necho hi\n'); const r = w.task(['done', id]); w.task(['discard', id]); return { r, v: JSON.parse(fs.readFileSync(path.join(w.wk, 'tasks', id, 'verify.json'), 'utf8')) }; };
   for (const f of ['.husky/post-merge', '.githooks/pre-commit']) { const { r, v } = one(['**'], f); assert.equal(r.status, 1, f); assert.deepEqual(v.out_of_scope, [f]); }
   assert.equal(one(['.husky/**'], '.husky/post-merge').r.status, 0, 'allow names the folder');

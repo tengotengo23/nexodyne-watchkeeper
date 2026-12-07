@@ -76,7 +76,7 @@ const runsDir = () => path.join(wkHome(), 'runs');
 const runFile = id => path.join(runsDir(), `${id}.json`);
 const posIntOr = (v, d, max) => (Number.isInteger(v) && v > 0 && v <= max ? v : d);
 const runBudget = c => posIntOr(c.run_budget_minutes, 60, 24 * 60);
-const runMax = c => posIntOr(c.max_tasks_per_run, 6, 100);
+const runMax = c => posIntOr(c.max_tasks_per_run, 1, 100); // P2-302: one task per chat
 const usedMin = (run, now) => Math.max(0, Math.floor((now.getTime() - (Date.parse(run.started_at) || now.getTime())) / 60000));
 // Pure: null while the run may take another task, else { used, tasks, msg } for exit 6. The budget and the task limit are the run's own
 // (written when it started); c only fills them in for a run file that lacks them.
@@ -569,7 +569,7 @@ export function brief(m) {
     '--- the task ---',
     text,
     // P2-295: the whole command for the next take, with the node the grants name, so the worker does not compose one.
-    ...tail.map(l => (l.startsWith('Next: ') && m.run && RUN_ID.test(String(m.run.id)) ? `${l} (command: ${node} ${bin} take --run ${m.run.id})` : l)),
+    ...tail.map(l => (l.startsWith('Next: when this task is done') && m.run && RUN_ID.test(String(m.run.id)) ? `${l} (command: ${node} ${bin} take --run ${m.run.id})` : l)),
   ].join('\n');
 }
 // P2-282: the run's first and last lines, or the queue after a plain take. wk-takeover's brief uses the same lines.
@@ -578,7 +578,8 @@ export function briefFrame(m) {
   const r = m && m.run;
   if (r && RUN_ID.test(String(r.id))) {
     head.push(`Run ${r.id}: budget ${r.budget_min} min, used ${r.used_min} min, task ${r.n} of ${r.max_tasks}.`, '');
-    tail.push('', `Next: when this task is done, run take --run ${r.id} again; it says when to stop.`);
+    // P2-302: the run's last task (one by default) ends the chat, so no chat grows long.
+    tail.push('', r.n >= r.max_tasks ? 'Next: this chat is for this one task. After done, reply with one line and stop; the next task gets a new chat.' : `Next: when this task is done, run take --run ${r.id} again; it says when to stop.`);
   } else if (m && m.queue_after && Array.isArray(m.queue_after.tasks) && m.queue_after.tasks.length) {
     const q = m.queue_after;
     tail.push('', 'Queue after this task:', ...q.tasks.map(t => `${t.id} · ${shortTitle(oneLine(t.title), 100)} · ~${t.minutes} min`),

@@ -123,6 +123,40 @@ const real = p => { let a = path.resolve(p); try { return fs.realpathSync(a); } 
 export const realPath = real;
 export function inLaneRoots(p) { const a = real(p); return laneRoots().some(r => { const rr = real(r); return a === rr || a.startsWith(rr + path.sep); }); }
 
+// ---- test-only settings (P2-305): a Watchkeeper home counts as a test's own only while it is a temporary folder (inside
+// os.tmpdir(), as every test makes it) and not inside the account's own home (read from the account, not from HOME, which
+// a test replaces). The week engine and wk-claude read their faster clocks only then, so no setting can shorten a brake
+// on the owner's real ~/.wk. tmp and own are for tests.
+export function tempHome(dir, { tmp = os.tmpdir(), own = (() => { try { return os.userInfo().homedir; } catch { return null; } })() } = {}) {
+  const realOf = p => { try { return fs.realpathSync(p); } catch { return null; } };
+  const within = (p, d) => p.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
+  const wk = typeof dir === 'string' && dir ? realOf(dir) : null, t = typeof tmp === 'string' && tmp ? realOf(tmp) : null;
+  if (!wk || !t || !within(wk, t)) return false;
+  const o = typeof own === 'string' && own ? realOf(own) : null;
+  return !(o && (wk === o || within(wk, o)));
+}
+
+// ---- helper processes (P2-305, the merge's security pass): a child gets only the environment it needs. Only a `claude -p`
+// run through bin/claude-run.mjs needs the plan's login (CLAUDE_CODE_OAUTH_TOKEN); every other child goes without it.
+//  - System tools (ps, du) start by their absolute path, with SYSTEM_ENV alone: a system PATH and the C locale (their
+//    output is parsed, so no locale's date or decimal comma may reach it).
+//  - Watchkeeper's own helpers that call no model (wk-claude stop, claude --version, git in wk-clean) get helperEnv: this
+//    process's environment without any name that reads as a login, key, token, password, cookie or agent socket. It drops
+//    by name and errs on the side of dropping. What stays on purpose: Watchkeeper's own settings that name a folder, a file
+//    or a program (PATH_SETTING: WK_KEYS_DIR and its kin hold a path, never a key, and a test's override of one must reach
+//    the child, or the child would fall back to the real folder), CLAUDE_PLUGIN_ROOT and CLAUDE_PROJECT_DIR (its folders),
+//    DISPLAY and XAUTHORITY (the clipboard copy on Linux). bin/wk-hook.mjs gives the Stop extras the same environment from
+//    its own copy of the two patterns (it may load only node's own modules); test/int-helper-env.test.mjs keeps them equal.
+export const SYSTEM_ENV = Object.freeze({ PATH: '/usr/bin:/bin', LC_ALL: 'C' });
+export const PS_BIN = '/bin/ps', DU_BIN = '/usr/bin/du';
+export const SECRET_NAME = /TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|KEY|COOKIE|AUTH_SOCK|_AUTH$|^(?:ANTHROPIC|OPENAI|GEMINI|GOOGLE|AWS|AZURE|STRIPE|GH|GITHUB|CLOUDFLARE|CF|NPM_CONFIG|SSH|GPG)_/i;
+export const PATH_SETTING = /^WK_(?:[A-Z0-9_]+_(?:DIR|FILE)|SECRET_SCAN|SSH_KEYGEN)$/;
+export function helperEnv(base = process.env, extra = {}) {
+  const e = {};
+  for (const [k, v] of Object.entries(base || {})) if (typeof v === 'string' && (PATH_SETTING.test(k) || !SECRET_NAME.test(k))) e[k] = v;
+  return Object.assign(e, extra);
+}
+
 // ---- policy pin (finding 1): the owner pins sha256(config/gates.json) with `node bin/wk-pin.mjs`. The pin comes from env
 // WK_POLICY_SHA256 (wk-lane sets it at launch; a child process cannot change its parent's environment), else ~/.wk/policy.sha256.
 // A pin file that exists but cannot be read counts as a mismatch (fail closed).

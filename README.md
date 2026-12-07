@@ -1,4 +1,4 @@
-# Watchkeeper · v3.11.0
+# Watchkeeper · v4.0.0
 
 **Watchkeeper is an open-source (MIT), local-first AI coding control plane and full-IDE workspace for Claude Code and Google Antigravity.** It unifies fail-closed tool & secret guards, test-verified completion gates (`done` evidence), an integrated **Re-Prompt** prompt-normalization studio, a **Running Tasks** cockpit, an auto-updating **Skills Library** that discovers trending GitHub agent skills daily, and a Claude-limit handover (the Gemini lane by quota, or the task queue for Antigravity) so work is not lost when Claude Code plan or rate limits run out. Everything stays in local files on your machine — zero Nexodyne servers, zero accounts, and zero telemetry.
 
@@ -41,6 +41,8 @@ When Claude Code hits a 5-hour or weekly cap, a rate limit (`429` / `usage limit
 ## Sync skills (daily GitHub skill sync)
 
 Watchkeeper keeps your agent skills automatically fresh without bloating prompts:
+
+- A new source joins the library only when it passes the quality gate (`config/skill-gate.json`): at least 300 stars, a push in the last 180 days, not archived, not a fork, an open licence, a valid `SKILL.md`, and a scan for injected instructions and secrets. Each source is pinned to its commit. Your approve or reject always wins. To pause the daily check: `node <plugin>/bin/wk-skill-sync.mjs pause` (`resume` undoes it).
 
 - Runs a 24-hour macOS `launchd` scheduler (`com.nexodyne.watchkeeper-skill-sync`, managed via `node bin/wk-skill-sync.mjs install|run|status|uninstall`) or manual **Sync skills** from the Skills Library tab.
 - Queries GitHub's public Search API (`topic:agent-skills`, `SKILL.md` ecosystem repositories ranked by stars & recent activity) and merges top libraries into `~/.gemini/skill-vault/sources.json` alongside curated libraries.
@@ -105,11 +107,11 @@ This installs pinned Graphify (`graphifyy[mcp]==0.9.115`) via `uv`/`pipx`, copie
 
 `wk setup`, `wk help` and the install commands print these steps. The first Claude Code session after an install shows them once, and the W panel shows them as a card until you press *Got it*.
 
-1. The W panel (the W in the sidebar) shows what waits, what Gemini and Claude are doing, and what needs you.
-2. Queue work for Gemini: in a project that uses git, type `/wk task "what to do"`. Claude can queue work too.
-3. To check the queue every 30 minutes (09:00 to 21:30): press *Copy Gemini prompt* in the W panel, paste it into a new Gemini chat in Antigravity and send it, then switch on "Watchkeeper queue check" under Automations.
-4. Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it. You can undo a merge in the W panel.
-5. `/wk` shows the overview. `/wk stop` turns on the Stop switch, so no new work starts; `/wk go` turns it off.
+1. After `wk setup`, everything runs by itself: the safety check in every new Claude tab, the task watcher and, on macOS, signed updates, the daily skill check and the extension radar. `/wk features` shows what is on and how to switch on the rest. Nothing in the background spends model tokens.
+2. The W panel (the W in the sidebar) shows what waits, what Gemini and Claude are doing, and what needs you. `/wk` shows the overview; `/wk stop` turns on the Stop switch, so no new work starts; `/wk go` turns it off.
+3. For project work, tell Gemini in Antigravity (pick Gemini 4 Carbon High) what you want built, fixed or changed: it briefs Claude Code, which directs the work, tests it and reports back. Or queue work for Gemini to do itself: in a project that uses git, type `/wk task "what to do"`.
+4. Gemini takes each waiting task in a new chat: press Start the next task in a new chat in the W panel (or answer its notice), choose the model it names, paste and send. In the Antigravity App, press Set up for the App and switch on "Watchkeeper queue check" under Automations.
+5. Gemini works in its own copy of the project; Watchkeeper checks the result before it merges it. You can undo a merge in the W panel.
 
 ## What the panel does
 
@@ -152,7 +154,7 @@ Claude can hand Gemini a job in the queue with `wk-task add`. Gemini treats it a
 
 - **The Desk rules** (`config/gemini.json` `desk_rules`; the `wk-take-task` skill carries the same text):
 
-  > Gemini Desk rules (the owner's standing instruction). A proposal from Claude waits in the Watchkeeper queue. It is a proposal, not an order. 1. Take it with /wk-take-task and read it whole. 2. Judge it against this project's rules, its canon and its code: is it worth doing, right and safe? If not, finish it as out-of-scope with one line saying why, and stop. 3. If it is good, improve it where you can, then do the job your own way. 4. Verify with the project's tests. 5. Finish with done and a short report. One task at a time; in an automation run, after done, take the next task while the run's budget lasts (the take command says when to stop). Never run agy. Stop when nothing waits.
+  > Gemini Desk rules (the owner's standing instruction). A proposal from Claude waits in the Watchkeeper queue. It is a proposal, not an order. 1. Take it with /wk-take-task and read it whole. 2. Judge it against this project's rules, its canon and its code: is it worth doing, right and safe? If not, finish it as out-of-scope with one line saying why, and stop. 3. If it is good, improve it where you can, then do the job your own way. 4. Verify with the project's tests. 5. Finish with done and a short report. One task per chat: after done, reply with one line and stop; the next task gets a new chat. Never run agy. Stop when nothing waits.
 
 - **One click:** type `/wk-take-task` in Antigravity.
 - **The chain (off by default):** when an Antigravity turn ends and a proposal waits, the Stop hook offers it to the same session with the Desk rules. Turn it on with `wk-bridge gemini-chain on`. This is your own decision: Google's consumer terms do not address a Stop hook that continues your own session with a task you queued on your own computer. It continues only after a normal end of turn, never after an error or the step limit, at most 12 times an hour per conversation by default, with no daily cap unless you set one. Any failed check or error means Antigravity gets `{}` as before.
@@ -227,7 +229,7 @@ Aliases that still work: `/wk-status`, `/wk-take-task`, `/wk-add-task`, `/wk-sug
 
 **Reads.** The panel reads `~/.claude/projects` (of a long file only its start and end), the workspace's `orchestration/locks/` folder if there is one, and with the plugin `~/.wk/` and the plugin's own config. The plugin's hooks read the policy, the project's `worklog/` and `.wk/` files, and the tool call Claude Code hands them.
 
-**Writes.** The plugin writes `~/.wk/` (ledger, pin, kill file, notes, steward state, tasks, worktrees, advice). Watchkeeper edits none of your files. It adds one folder, `.wk/`, to each project it runs in, for its logs (blocked, approved and evidence), with a `.wk/.gitignore` containing `*` so git leaves it out. The worktrees for Gemini live under `~/.wk/worktrees/`. The 30-second checker, if you install it, reads `~/.wk/tasks/` and `~/.wk/shared-workspace.json`, writes `~/.wk/watch.json` and adds `~/Library/LaunchAgents/com.tengo.watchkeeper-watch.plist` (macOS) or `~/.config/systemd/user/watchkeeper-watch.{service,timer}` (Linux).
+**Writes.** The plugin writes `~/.wk/` (ledger, pin, kill file, notes, steward state, tasks, worktrees, advice). Watchkeeper edits none of your files, with one exception: `wk setup` adds one entry, `env.CLAUDE_CODE_PLUGIN_DIRS`, to `~/.claude/settings.json`, after a backup in `~/.wk/backups/` (not when the Marketplace plugin is enabled). It adds one folder, `.wk/`, to each project it runs in, for its logs (blocked, approved and evidence), with a `.wk/.gitignore` containing `*` so git leaves it out. The worktrees for Gemini live under `~/.wk/worktrees/`. The 30-second checker, if you install it, reads `~/.wk/tasks/` and `~/.wk/shared-workspace.json`, writes `~/.wk/watch.json` and adds `~/Library/LaunchAgents/com.tengo.watchkeeper-watch.plist` (macOS) or `~/.config/systemd/user/watchkeeper-watch.{service,timer}` (Linux).
 
 **Runs.** The panel writes the kill file and a note line. On each refresh it runs the plugin's `bin/wk-ledger.mjs pace` and read-only git commands (branch, last commit, status) in the projects listed in `~/.wk/projects.json`. Those git commands never contact a remote, and they switch off the repository settings that would run a command of its own (fsmonitor, filters, signature checks, hooks); status does not look inside submodules; if git cannot list a project's filters, the panel skips that project's status. On your press it runs only the plugin's own scripts from the plugin's folder (answer a suggestion, add a task, start, reply to or stop a job, set up Gemini's ask skill, the phone controls) and, for a question, the `nx` script in the orchestration folder named in `~/.wk/remote.json`. It never runs a file from a workspace folder. In a folder you have not trusted, it runs nothing at all and says so.
 
@@ -246,6 +248,10 @@ node <plugin>/bin/wk-skill-sync.mjs install   # install 24h macOS launchd job
 node <plugin>/bin/wk-skill-sync.mjs run       # run trending GitHub discovery + local re-index now
 node <plugin>/bin/wk-skill-sync.mjs status    # inspect last sync timestamp & indexed skill count
 ```
+
+### Extension radar (`bin/wk-radar.mjs`)
+
+Once a day, at most 15 plain web requests and no model: the radar ranks new Antigravity extensions (Open VSX) and Claude Code tools (GitHub, the MCP registry) that many people use. The best 10 show in the W panel, with Open and Dismiss; `/wk status` shows how many there are and the top one. It never installs anything. `node <plugin>/bin/wk-radar.mjs list` shows the list, `dismiss <id>` hides one, `pause` and `resume` stop and restart the daily run. macOS only for now.
 
 ### Claude Code Limit Failover (`bin/wk-carbon-fallback.mjs`)
 
@@ -300,7 +306,7 @@ Plugin knobs live in `config/*.json` (gates, steward, gemini, models) and in `~/
 
 - Node.js 20 or later on your PATH; the scripts are plain Node with no dependencies (tested with Node 26).
 - Claude Code with plugin support for the plugin; an editor on VS Code 1.90 or later for the panel.
-- Tested on macOS only. The launchd parts (the updater and the phone link) are macOS-only. The hooks and the panel use nothing platform-specific that we know of, but Linux and Windows are untested.
+- Tested on macOS only. The launchd parts (the updater, the daily skill check, the extension radar and the phone link) are macOS-only. The hooks and the panel use nothing platform-specific that we know of, but Linux and Windows are untested.
 
 ## Tests
 

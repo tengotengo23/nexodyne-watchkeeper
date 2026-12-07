@@ -15,6 +15,7 @@ import { generateKeyPairSync, sign as edSign } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseVersion, cmpVersion, newestTag, plist, fetchProblem } from '../bin/wk-update.mjs';
 import { manifestBytes, gitChannelFile, cacheWrite, cacheRead, parseUpdate, pinnedKey, fingerprint } from '../bin/channel-lib.mjs';
+process.env.WK_ALLON = '0';   // P2-306: a move to a new release here never runs the real installers (wk-update's daily-checks step)
 
 const here = path.dirname(fileURLToPath(import.meta.url)), root = path.join(here, '..');
 const UPDATE = path.join(root, 'bin', 'wk-update.mjs'), RELEASE = path.join(root, 'bin', 'wk-release.mjs');
@@ -149,6 +150,32 @@ test('a new release: fast-forward, Gemini skill re-rendered, the panel reinstall
     const again = w.run(['check'], { WK_IDE_CLIS: `${a.cli}:${b.cli}` });
     assert.equal(again.status, 0); assert.equal(w.rec().result, 'up to date');
     assert.deepEqual(w.rec().steps.map(x => x.state), ['current', 'current'], 'a second check changes nothing');
+  } finally { done(w); }
+});
+
+test('P2-306: a move to a new release switches on the daily checks that call no model; a pause stays; the tabs are never touched', { skip: process.platform !== 'darwin' && 'launchd rows are macOS-only' }, () => {
+  const w = world();
+  try {
+    const calls = path.join(w.base, 'launchctl.calls'), fake = path.join(w.base, 'launchctl');
+    fs.writeFileSync(fake, `#!/bin/sh\necho "$@" >> '${calls}'\nexit 0\n`, { mode: 0o755 });
+    const agents = path.join(w.base, 'agents'), settings = path.join(w.home, '.claude', 'settings.json');
+    fs.writeFileSync(path.join(w.env.WK_HOME, 'skill-sync.paused'), JSON.stringify({ by: 'owner', on: '2026-11-23', ref: 'P2-272', written_at: '2026-11-23T10:00:00Z' }));
+    const extra = { WK_ALLON: '', WK_LAUNCHCTL: fake, WK_LAUNCHCTL_PAUSE_MS: '1', WK_LAUNCH_AGENTS: agents, WK_CLAUDE_SETTINGS: settings };
+    const tagged = w.release(NEXT); w.sign(NEXT, tagged);
+    const r = w.run(['check'], extra);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const step = w.rec().steps.find(s => s.what === 'features');
+    assert.ok(step, JSON.stringify(w.rec().steps));
+    assert.equal(step.state, 'updated'); assert.deepEqual(step.on, ['radar']); assert.deepEqual(step.paused, ['skills']);
+    assert.ok(fs.existsSync(path.join(agents, 'com.nexodyne.watchkeeper-radar.plist')), 'the radar job is written in the sandbox');
+    assert.ok(!fs.existsSync(path.join(agents, 'com.nexodyne.watchkeeper-skill-sync.plist')), 'a paused skill check is left off');
+    assert.ok(fs.existsSync(path.join(w.env.WK_HOME, 'skill-sync.paused')), 'the pause stays');
+    assert.ok(!fs.existsSync(settings), 'the Claude settings file is never written by an update');
+    assert.match(fs.readFileSync(calls, 'utf8'), /^bootstrap gui\/\d+ .*com\.nexodyne\.watchkeeper-radar\.plist$/m);
+    assert.match(w.run(['status'], extra).stdout, /daily checks: switched on \(radar\)/);
+    const again = w.run(['check'], extra);
+    assert.equal(again.status, 0);
+    assert.ok(!w.rec().steps.some(s => s.what === 'features'), 'no move, no step');
   } finally { done(w); }
 });
 

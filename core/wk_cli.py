@@ -69,35 +69,35 @@ def _read_learning_stats_readonly(db_file: Path) -> dict[str, Any]:
             "heuristicCount": 0,
             "pendingSyncCount": 0,
         }
+    # P2-305 R1: the same counts as SnippetStore's own summary (core/snippet_store.py). sync_outbox has a status column, not
+    # "synced": the old query failed and every count read 0. Each count is now read on its own, so one that fails zeroes no other.
+    queries = (
+        ("snippetCount", "snippets", "SELECT COUNT(*) FROM snippets"),
+        ("verifiedCount", "snippets", "SELECT COUNT(*) FROM snippets WHERE verification_status = 'verified_pass'"),
+        ("correctionCount", "corrections", "SELECT COUNT(*) FROM corrections"),
+        ("heuristicCount", "heuristics", "SELECT COUNT(*) FROM heuristics WHERE active = 1"),
+        ("pendingSyncCount", "sync_outbox", "SELECT COUNT(*) FROM sync_outbox WHERE status = 'pending'"),
+    )
+    out: dict[str, Any] = {"available": True, **{key: 0 for key, _t, _q in queries}}
     try:
         conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
-        try:
-            cur = conn.cursor()
-            tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            snip = cur.execute("SELECT COUNT(*) FROM snippets").fetchone()[0] if "snippets" in tables else 0
-            ver = cur.execute("SELECT COUNT(*) FROM snippets WHERE verification_status='verified_pass'").fetchone()[0] if "snippets" in tables else 0
-            corr = cur.execute("SELECT COUNT(*) FROM corrections").fetchone()[0] if "corrections" in tables else 0
-            heur = cur.execute("SELECT COUNT(*) FROM heuristics").fetchone()[0] if "heuristics" in tables else 0
-            pend = cur.execute("SELECT COUNT(*) FROM sync_outbox WHERE synced=0").fetchone()[0] if "sync_outbox" in tables else 0
-            return {
-                "available": True,
-                "snippetCount": int(snip),
-                "verifiedCount": int(ver),
-                "correctionCount": int(corr),
-                "heuristicCount": int(heur),
-                "pendingSyncCount": int(pend),
-            }
-        finally:
-            conn.close()
     except sqlite3.Error:
-        return {
-            "available": True,
-            "snippetCount": 0,
-            "verifiedCount": 0,
-            "correctionCount": 0,
-            "heuristicCount": 0,
-            "pendingSyncCount": 0,
-        }
+        return out
+    try:
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        except sqlite3.Error:
+            return out
+        for key, table, sql in queries:
+            if table not in tables:
+                continue
+            try:
+                out[key] = int(conn.execute(sql).fetchone()[0] or 0)
+            except sqlite3.Error:
+                pass
+        return out
+    finally:
+        conn.close()
 
 
 def _workspace(arg_ws: str | None = None) -> Path:
@@ -163,8 +163,243 @@ def cmd_status(ws: Path, store: StateStore) -> dict[str, Any]:
     }
 
 
+def _plugin_name(root: Path) -> str:
+    try:
+        name = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("name")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    return name if isinstance(name, str) and name else "watchkeeper"
+
+
+def _release_version(root: Path) -> str:
+    """P2-306: the release the owner sees (.claude-plugin/plugin.json), not the core's interface number "version" (2.0.0)."""
+    try:
+        v = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError):
+        v = None
+    return v if isinstance(v, str) and v else "unknown"
+
+
+def _addon_loaded(path: Path, root: Path) -> bool:
+    """P2-306: only env.CLAUDE_CODE_PLUGIN_DIRS of a Claude Code settings file is read (nothing else is used or shown). True when it
+    names the hooks-only add-on mods/watchkeeper-hooks (or this checkout) and the add-on runs the safety check first."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        dirs = str(((data.get("env") or {}) if isinstance(data, dict) else {}).get("CLAUDE_CODE_PLUGIN_DIRS") or "")
+    except (OSError, ValueError, AttributeError):
+        return False
+    want = {str((root / "mods" / "watchkeeper-hooks").resolve()), str(root.resolve())}
+    named = {str(Path(d.strip()).expanduser().resolve()) for d in dirs.split(os.pathsep) if d.strip()}
+    if not (named & want):
+        return False
+    hooks_file = root / "mods" / "watchkeeper-hooks" / "hooks" / "hooks.json"
+    if str(root.resolve()) in named:
+        hooks_file = root / "hooks" / "hooks.json"
+    try:
+        hdata = json.loads(hooks_file.read_text(encoding="utf-8")).get("hooks", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    return all("bin/wk-hook.sh" in _first_hook_command(hdata, ev) for ev in ("PreToolUse", "Stop"))
+
+
+def _first_hook_command(hdata: Any, event: str) -> str:
+    try:
+        return str(hdata[event][0]["hooks"][0].get("command") or "")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return ""
+
+
+def _plugin_switches(path: Path, name: str) -> tuple[str, dict[str, bool]]:
+    """Only the enabledPlugins key of a Claude Code settings file is read (nothing else in the file is used or shown): this plugin's
+    entries ("<name>@<marketplace>") that are true or false. The first value is "ok", "missing" or the name of the error."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "missing", {}
+    except (OSError, ValueError) as exc:
+        return type(exc).__name__, {}
+    enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
+    if not isinstance(enabled, dict):
+        return "ok", {}
+    return "ok", {k: v for k, v in enabled.items() if isinstance(k, str) and k.split("@", 1)[0] == name and isinstance(v, bool)}
+
+
+def safety_check_lines(home: Path | None = None, root: Path | None = None, project: Path | None = None) -> list[dict[str, Any]]:
+    """P2-305 R1: the two doctor lines on the safety check (bin/wk-hook.mjs), shown first.
+
+    Tabs: only the enabledPlugins key of ~/.claude/settings.json is read (nothing else in that file is used or shown); ON when an
+    entry for this plugin ("<name>@<marketplace>") is true. P2-306: also ON when env.CLAUDE_CODE_PLUGIN_DIRS of that file names
+    the hooks-only add-on mods/watchkeeper-hooks (what `wk setup` writes; only that one key is read, see _addon_loaded). With a project (P2-305 INT; review of R1, should-fix 3) the same key
+    is read from its .claude/settings.json and .claude/settings.local.json too, and a more specific file wins, entry by entry, as
+    in Claude Code: local, then project, then user. A tab started with --plugin-dir is not seen here.
+    Jobs: ON when hooks/hooks.json runs the safety check first on PreToolUse and Stop (bin/wk-hook.mjs, started by bin/wk-hook.sh)
+    and the job launcher bin/claude-run.mjs passes --plugin-dir. Both lines are facts, not failures: ok stays true, and
+    "status" (on/off) and "mark" (ON/OFF) say which.
+    """
+    home = Path.home() if home is None else home
+    root = ROOT if root is None else root
+    name = _plugin_name(root)
+
+    user_file = home / ".claude" / "settings.json"
+    u_state, u_on = _plugin_switches(user_file, name)
+    scopes: list[tuple[str, str, dict[str, bool]]] = [("~/.claude/settings.json", u_state, u_on)]  # the broadest file first
+    if project is not None:
+        for fname in ("settings.json", "settings.local.json"):
+            f = Path(project) / ".claude" / fname
+            try:
+                same = f.resolve() == user_file.resolve()  # the project is the home folder: the user's file is not read twice
+            except OSError:
+                same = False
+            state, switches = ("missing", {}) if same else _plugin_switches(f, name)
+            if state != "missing":
+                scopes.append((f"this project's .claude/{fname}", state, switches))
+    decided: dict[str, tuple[bool, str]] = {}
+    enabled_in: dict[str, str] = {}  # entry -> the broadest file that enables it
+    for label, _state, switches in scopes:
+        for key, value in switches.items():
+            decided[key] = (value, label)  # a more specific file wins, entry by entry
+            if value:
+                enabled_in.setdefault(key, label)
+    on_keys = sorted(k for k, (v, _label) in decided.items() if v)
+    off_here = sorted(k for k, (v, _label) in decided.items() if not v and k in enabled_in)
+    tabs_on = bool(on_keys)
+    in_project = len(scopes) > 1
+    addon = not tabs_on and _addon_loaded(user_file, root)
+    if addon:
+        tabs_on = True
+        tabs_why = "the hooks-only add-on mods/watchkeeper-hooks is named in env.CLAUDE_CODE_PLUGIN_DIRS of ~/.claude/settings.json"
+    elif on_keys:
+        everywhere = [k for k in on_keys if u_on.get(k) is True]
+        tabs_why = (f"{everywhere[0]} is enabled in ~/.claude/settings.json" if everywhere
+                    else f"{on_keys[0]} is enabled in {decided[on_keys[0]][1]}, so in this project's tabs only")
+    elif off_here:
+        tabs_why = f"{off_here[0]} is switched off in {decided[off_here[0]][1]}, which goes before {enabled_in[off_here[0]]}"
+    elif u_state == "missing":
+        tabs_why = (f"there is no ~/.claude/settings.json, and this project's .claude settings do not enable the {name} plugin" if in_project
+                    else "there is no ~/.claude/settings.json, so no plugin is enabled")
+    elif u_state != "ok":
+        tabs_why = f"~/.claude/settings.json could not be read ({u_state})" + (f", and this project's .claude settings do not enable the {name} plugin" if in_project else "")
+    else:
+        tabs_why = f"the {name} plugin is not enabled in ~/.claude/settings.json" + (" or in this project's .claude settings" if in_project else "")
+    for label, state, _switches in scopes[1:]:
+        if state != "ok":
+            tabs_why += f"; {label} could not be read ({state})"
+
+    try:
+        hdata = json.loads((root / "hooks" / "hooks.json").read_text(encoding="utf-8")).get("hooks", {})
+    except (OSError, ValueError, AttributeError):
+        hdata = {}
+    # hooks/hooks.json starts the check through bin/wk-hook.sh (P2-305 INT: it finds node); the check named itself counts too
+    first_ok = all(any(f in _first_hook_command(hdata, ev) for f in ("bin/wk-hook.sh", "bin/wk-hook.mjs")) and ev in _first_hook_command(hdata, ev)
+                   for ev in ("PreToolUse", "Stop"))
+    launcher = root / "bin" / "claude-run.mjs"
+    try:
+        passes_dir = "--plugin-dir" in launcher.read_text(encoding="utf-8")
+    except OSError:
+        passes_dir = False
+    if not (root / "bin" / "wk-hook.mjs").is_file():
+        jobs_why = "bin/wk-hook.mjs is missing"
+    elif not first_ok:
+        jobs_why = "hooks/hooks.json does not run bin/wk-hook.mjs first on PreToolUse and Stop"
+    elif not launcher.is_file():
+        jobs_why = "the job launcher bin/claude-run.mjs does not exist yet"
+    elif not passes_dir:
+        jobs_why = "the job launcher bin/claude-run.mjs does not pass --plugin-dir"
+    else:
+        jobs_why = ""
+    jobs_on = not jobs_why
+
+    def line(check: str, on: bool, detail: str) -> dict[str, Any]:
+        return {"name": check, "ok": True, "status": "on" if on else "off", "mark": "ON" if on else "OFF", "detail": detail}
+
+    return [
+        line("safety_check_tabs", tabs_on, f"safety check {'ON' if tabs_on else 'OFF'} in your Claude tabs ({tabs_why})"),
+        line("safety_check_jobs", jobs_on, "safety check ON for jobs (--plugin-dir)" if jobs_on else f"safety check OFF for jobs ({jobs_why})"),
+    ]
+
+
+APP_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"  # the PATH of a Mac app that was not started from a shell
+
+
+def safety_check_node_line(root: Path | None = None, env: dict[str, str] | None = None, app_path: str = APP_PATH) -> dict[str, Any]:
+    """P2-305 INT (review of R1, should-fix 1): the doctor line on the node the safety check starts with.
+
+    hooks/hooks.json starts bin/wk-hook.sh, which looks for node in WK_NODE, on PATH and then in the usual places. The line asks
+    that starter itself (--node), twice: with this shell's WK_NODE, PATH and HOME, and with the PATH of an app that was not
+    started from a shell, as a Claude Code opened as an app or from an IDE may be. No node at all is a failure (every tool call is
+    then blocked); a node that only this shell's PATH or WK_NODE finds is a warning. The starter gets no other variable.
+    """
+    root = ROOT if root is None else root
+    env = dict(os.environ) if env is None else env
+
+    def line(ok: bool, detail: str, mark: str = "") -> dict[str, Any]:
+        out: dict[str, Any] = {"name": "safety_check_node", "ok": ok, "detail": detail}
+        if mark:
+            out["mark"] = mark
+        return out
+
+    if os.name == "nt":
+        return line(True, "not looked at on Windows, where Claude Code runs its hooks in Git Bash")
+    try:
+        hdata = json.loads((root / "hooks" / "hooks.json").read_text(encoding="utf-8")).get("hooks", {})
+    except (OSError, ValueError, AttributeError):
+        hdata = {}
+    if not all("bin/wk-hook.sh" in _first_hook_command(hdata, ev) for ev in ("PreToolUse", "Stop")):
+        return line(False, "hooks/hooks.json does not start the safety check through bin/wk-hook.sh, so its node is found through PATH alone")
+    starter = root / "bin" / "wk-hook.sh"
+    if not starter.is_file():
+        return line(False, "bin/wk-hook.sh is missing: the safety check cannot start, so every tool call is blocked")
+
+    def ask(extra: dict[str, str]) -> str:
+        try:
+            r = subprocess.run(["/bin/sh", str(starter), "--node"], env={"HOME": env.get("HOME") or "/nonexistent", **extra},
+                               capture_output=True, text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    here = ask({"PATH": env.get("PATH") or app_path, **({"WK_NODE": env["WK_NODE"]} if env.get("WK_NODE") else {})})
+    as_app = ask({"PATH": app_path})
+    if not here:
+        return line(False, "no Node.js was found for the safety check, so every tool call is blocked: install Node.js 20 or newer (nodejs.org) or set WK_NODE")
+    if not as_app:
+        return line(True, f"the safety check starts with {here}, which only this shell's PATH or WK_NODE finds: a Claude Code opened as an app or from an IDE "
+                          "may find no node, and then every tool call is blocked. Install Node.js with Homebrew or from nodejs.org", "WARN")
+    if as_app == here:
+        return line(True, f"the safety check starts with {here}, also in a Claude Code opened as an app")
+    return line(True, f"the safety check starts with {here} here, and with {as_app} in a Claude Code opened as an app")
+
+
+def safety_check_week_line(wk_home: Path | None = None) -> dict[str, Any]:
+    """P2-305 INT (review of R1, should-fix 2): the doctor line on the safety check's first week.
+
+    In your tabs a check that itself fails is logged and let through, with a warning, for seven days after its first run on this
+    Mac (PLAN R1); inside a job, and after that week, it blocks. The line says until when, and counts the calls that went through
+    unchecked in the last seven days (core/safety_log.py reads ~/.wk/logs/hook-errors.log): any such call fails the doctor.
+    """
+    from core.safety_log import GRACE_DAYS, failed_checks, first_week  # noqa: PLC0415
+
+    wk_home = _wk_home_dir() if wk_home is None else wk_home
+    week = first_week(wk_home)
+    got = failed_checks(wk_home, hours=24 * GRACE_DAYS)
+    state = {
+        "none": "the safety check has not run on this Mac yet",
+        "running": f"first week, until {week['end']}: in your tabs a check that itself fails is logged and let through with a warning; after that it blocks",
+        "over": f"a check that itself fails blocks (its first week ended on {week['end']})",
+        "unreadable": "a check that itself fails blocks (the start date of its first week cannot be read)",
+    }[week["state"]]
+    n, blocked = int(got["unchecked"]), int(got["blocked"])
+    counts = (f"{n} call{'' if n == 1 else 's'} went through unchecked in the last {GRACE_DAYS} days, the last on {got['last_unchecked']} ({got['log']})" if n
+              else f"no call went through unchecked in the last {GRACE_DAYS} days")
+    if blocked:
+        counts += f"; the check failed and blocked {blocked} time{'' if blocked == 1 else 's'}"
+    return {"name": "safety_check_first_week", "ok": n == 0, "detail": f"{state}; {counts}"}
+
+
 def cmd_doctor(ws: Path, store: StateStore) -> dict[str, Any]:
-    checks: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = safety_check_lines(project=ws)
+    checks.append(safety_check_node_line())
+    checks.append(safety_check_week_line())
 
     sdk = sdk_status()
     checks.append({
@@ -762,7 +997,7 @@ def _format_human(data: dict[str, Any]) -> str:
     if "checks" in data:
         lines = [f"Watchkeeper Doctor: {'PASS' if data['ok'] else 'FAIL'}"]
         for c in data["checks"]:
-            lines.append(f"  [{'OK' if c['ok'] else 'FAIL'}] {c['name']}: {c['detail']}")
+            lines.append(f"  [{c.get('mark') or ('OK' if c['ok'] else 'FAIL')}] {c['name']}: {c['detail']}")
         return "\n".join(lines)
     if "hook_bus_events" in data:
         lines = []
@@ -770,7 +1005,7 @@ def _format_human(data: dict[str, Any]) -> str:
             q = data["queue"]
             j = data.get("jobs", {})
             lines.append(
-                f"Watchkeeper Overview v{data['version']} — KILL={'ACTIVE' if data.get('kill_switch') else 'off'} | "
+                f"Watchkeeper Overview v{_release_version(ROOT)} — KILL={'ACTIVE' if data.get('kill_switch') else 'off'} | "
                 f"Queue(queued={q.get('queued', 0)}, taken={q.get('taken', 0)}, attn={q.get('attention', 0)}) | "
                 f"Jobs(run={j.get('running', 0)}, wait={j.get('waiting', 0)}) | Suggestions={data.get('open_suggestions', 0)}"
             )

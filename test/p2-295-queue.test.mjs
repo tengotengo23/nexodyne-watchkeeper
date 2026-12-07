@@ -275,8 +275,12 @@ test('11 three tries: the first two failed dones keep the task taken ("try N of 
   assert.ok(w.suggestions().some(s => /failed its test/.test(s.title)));
 });
 
-test('12 caps: off by default (more than 12 tasks a day), and a set cap counts tasks taken today that are not queued', () => {
-  const w = world({ max_in_flight: 0 });
+test('12 caps: 6 a day by default (P2-302), 0 means none (more than 12 tasks a day), and a set cap counts tasks taken today that are not queued', () => {
+  const six = world({ max_in_flight: 0 });
+  for (let i = 0; i < 7; i++) six.add(`Default ${i}`);
+  for (let i = 0; i < 6; i++) { const r = six.task(['take']); assert.equal(r.status, 0, `default take ${i}: ${out(r)}`); }
+  const seventh = six.task(['take']); assert.equal(seventh.status, 4, out(seventh)); assert.match(seventh.stdout, /Today's cap of 6 tasks is reached/);
+  const w = world({ max_in_flight: 0, max_tasks_per_day: 0 });
   for (let i = 0; i < 14; i++) w.add(`Many ${i}`);
   for (let i = 0; i < 14; i++) { const r = w.task(['take']); assert.equal(r.status, 0, `take ${i}: ${out(r)}`); }
   const c = world({ max_tasks_per_day: 2 });

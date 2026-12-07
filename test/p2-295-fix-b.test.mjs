@@ -174,17 +174,18 @@ test('B-S6: wk-task add is granted only as add --from gemini, never with --test,
   assert.ok(denied(capture(ev(`${NODE} ${BIN}/wk-task.mjs add --from gemini --test 'true'`))));
 });
 
-// ---------------------------------------------------------------- B-S3: write_file only for worktrees
-test('B-S3: write_file is granted only inside worktrees; the rest of the home is read-only', () => {
+// ---------------------------------------------------------------- B-S3: write_file only for worktrees (and, since P2-303, Claude briefs)
+test('B-S3: write_file is granted only inside worktrees and claude-briefs; the rest of the home is read-only', () => {
   const ctx = { root: ROOT, node: NODE, wkHome: H };
   assert.equal(lib.safeGrant(`write_file(${H}/worktrees)`, ctx).ok, true);
   assert.equal(lib.safeGrant(`write_file(${H}/worktrees/T-1)`, ctx).ok, true);
-  for (const d of ['tasks', 'bridge', 'suggestions.jsonl', 'ledger.jsonl', 'runs', 'handoff', 'gemini', 'evidence']) {
+  assert.equal(lib.safeGrant(`write_file(${H}/claude-briefs)`, ctx).ok, true);
+  for (const d of ['tasks', 'bridge', 'suggestions.jsonl', 'ledger.jsonl', 'runs', 'handoff', 'gemini', 'evidence', 'claude-work']) {
     assert.equal(lib.safeGrant(`write_file(${H}/${d})`, ctx).ok, false, d);
     assert.equal(lib.safeGrant(`read_file(${H}/${d})`, ctx).ok, true, `${d} stays readable`);
   }
   const g = lib.wkGrants(ctx).grants;
-  assert.deepEqual(g.filter(x => x.startsWith('write_file(')), [`write_file(${H}/worktrees)`]);
+  assert.deepEqual(g.filter(x => x.startsWith('write_file(')), [`write_file(${H}/worktrees)`, `write_file(${H}/claude-briefs)`]);
   assert.ok(g.includes(`read_file(${H}/tasks)`));
 });
 

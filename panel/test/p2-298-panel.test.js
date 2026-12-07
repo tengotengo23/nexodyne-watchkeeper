@@ -1,6 +1,6 @@
 'use strict';
 // P2-298 panel: Gemini's error stops and the queue check's last run in the Gemini block (the panel and the phone page draw
-// the same block), the Copy Gemini prompt button, and the older automation in its closed box. Temp folders only.
+// the same block), the Start button (P2-302; it replaced Copy Gemini prompt), and the older automation in its closed box. Temp folders only.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -77,7 +77,8 @@ test('queue check: read from dispatch-last only when it is the queue check\'s ow
 
 test('render: the queue check line sits under the queue and says what the last run did', () => {
   const none = gem({});
-  assert.ok(none.includes('<p class="hint queue-check">Queue check: no run yet. To set it up, press Copy Gemini prompt in the W panel. Once you switch it on, its next run shows here.</p>'));
+  // P2-302 changed this on purpose: the Antigravity IDE runs no automations, so the line says where the IDE's check is
+  assert.ok(none.includes('<p class="hint queue-check">Queue check in the Antigravity App: no run yet. In the Antigravity IDE, the W panel looks at the queue itself and offers a waiting task in a notice.</p>'));
   assert.ok(none.indexOf('queue-check') < none.indexOf('Last Gemini sessions'));
   assert.ok(!none.includes('gemini-errors'));
   const q = (o, extra = {}) => gem({ queueCheck: { at: NOW - 12 * MIN, outcome: o, reason: '', title: '', model: '', note: '', ...extra } });
@@ -108,41 +109,69 @@ test('render: the error line goes under the sessions, on the panel and on the ph
   const many = gem({ errors: { count: 24, lastAt: NOW - 2 * MIN, sinceCheckin: false } });
   assert.ok(many.includes('Gemini stopped with an error 24 times in the last two hours (latest 2 min ago).'));
   const phone = gem({ items, errors: { count: 1, lastAt: NOW - 5 * MIN, sinceCheckin: true } }, { host: 'web' });
-  assert.ok(phone.includes(line) && phone.includes('Queue check: no run yet.'));
+  assert.ok(phone.includes(line) && phone.includes('Queue check in the Antigravity App: no run yet.'));
   assert.ok(!/data-cmd/.test(phone));
 });
 
-test('page: Copy Gemini prompt is the button; the older automation waits in a closed box with its own copy button', () => {
+// P2-302 changed this on purpose: Copy Gemini prompt set up an automation the Antigravity IDE never runs. Start the next task
+// opens a new chat per task; the App's setup is a script behind its own button in a closed box.
+test('page: Start the next task is the button; Set up for the App waits in a closed box; the older automation in its own', () => {
   const page = R.renderPage({ nonce: 'n', cspSource: 'c', scriptUri: 's' });
-  assert.match(page, /<button type="button" class="btn" data-cmd="copyGeminiPrompt" aria-describedby="gemini-prompt-help">Copy Gemini prompt<\/button>/);
-  assert.ok(page.includes('Then switch on "Watchkeeper queue check" under Automations. It checks the queue every 30 minutes from 09:00 to 21:30 without using Gemini, and starts a Gemini chat only when work waits.'));
+  assert.match(page, /<h3 id="h-queue-check">Start Gemini's next task<\/h3>/);
+  assert.match(page, /<button type="button" class="btn" data-cmd="startNextTask" aria-describedby="gemini-start-help">Start the next task in a new chat<\/button>/);
+  assert.ok(page.includes('Each task gets its own new Gemini chat, so no chat grows long and costly.'));
+  assert.match(page, /<details class="queue-app" id="queue-app" data-id="wk-queue-app"><summary>Using the Antigravity App\?<\/summary>.*data-cmd="installQueueCheck" aria-describedby="queue-app-help">Set up for the App<\/button>/s);
+  assert.ok(!/<details class="queue-app"[^>]*\bopen\b/.test(page));
+  assert.ok(!page.includes('copyGeminiPrompt') && !page.includes('Copy Gemini prompt'));
   assert.ok(!page.includes('data-cmd="copyAutomation"'), 'the older button is only in the closed box');
   assert.ok(!page.includes('/schedule'));
   const box = R.renderAutomation({ automation: { text: 'Run it' } });
   assert.match(box, /^<details class="automation-prompt"[^>]*><summary>The older automation \(it uses Gemini on every run\)<\/summary>.*data-cmd="copyAutomation".*<\/details>$/s);
   assert.ok(!/<details[^>]*\bopen\b/.test(box));
-  assert.ok(D.COMMANDS.includes('copyGeminiPrompt'));
+  assert.ok(D.COMMANDS.includes('startNextTask') && D.COMMANDS.includes('installQueueCheck') && !D.COMMANDS.includes('copyGeminiPrompt'));
 });
 
-test('setup text: the real plugin prints the queue check prompt; a missing or failing script gives a reason', async () => {
+// P2-302: the Start button and the notice read `wk-dispatch next --json` from the real plugin; Set up for the App runs `install`.
+test('dispatchNext and installQueueCheck: the real plugin, a sandbox home; a missing or failing script gives a reason', async () => {
   const root = path.resolve(__dirname, '..', '..'), home = tmp(), wk = path.join(home, '.wk'), saved = process.env.HOME;
   fs.mkdirSync(wk);
   process.env.HOME = home;
   try {
-    const r = await T.geminiSetupPrompt(root, wk);
-    assert.equal(r.ok, true, r.error);
-    assert.ok(r.text.startsWith('Please set up Watchkeeper\'s queue check'));
-    assert.ok(r.text.includes('"builtin": "schedule"') && r.text.includes('wk-dispatch.mjs') && r.text.includes('Do not switch the automation on'));
-    assert.ok(!/"enabled"/.test(r.text), 'Watchkeeper never switches the automation on');
-    assert.deepEqual(fs.readdirSync(home), ['.wk'], 'it writes nothing in the home folder');
+    assert.deepEqual(await T.dispatchNext(root, wk), { ok: false, outcome: 'idle', reason: 'Nothing waits for Gemini.' });
+    const d = path.join(wk, 'tasks', '20261206-120000-fix'); fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, 'meta.json'), JSON.stringify({ id: '20261206-120000-fix', status: 'queued', title: 'Fix the login button', repo: home, from: 'claude', kind: 'code', model: 'gemini-4-hydrogen-xhigh' }));
+    const n = await T.dispatchNext(root, wk);
+    assert.equal(n.ok, true, n.error || n.reason);
+    assert.deepEqual([n.outcome, n.item.id, n.item.title, n.model], ['start', '20261206-120000-fix', 'Fix the login button', 'gemini-4-hydrogen-high']);
+    assert.match(n.key, /^task:20261206-120000-fix(#\d+)?$/);
+    assert.match(n.prompt, /This chat is for this one task/);
+    assert.deepEqual(fs.readdirSync(home), ['.wk'], 'next writes nothing in the home folder');
+    fs.writeFileSync(path.join(wk, 'KILL'), '');
+    const k = await T.dispatchNext(root, wk);
+    assert.deepEqual([k.ok, k.outcome], [false, 'stopped']);
+    fs.rmSync(path.join(wk, 'KILL'));
+    const i = await T.installQueueCheck(root, wk);
+    assert.equal(i.ok, true, i.error);
+    const file = path.join(home, '.gemini', 'config', 'sidecars', 'watchkeeper-queue-check', 'sidecar.json');
+    assert.ok(i.text.startsWith(`Wrote ${file}.`), i.text);
+    assert.ok(i.text.includes('The Antigravity IDE runs no automations'));
+    assert.ok(!/"enabled"/.test(fs.readFileSync(file, 'utf8')), 'Watchkeeper never switches the automation on');
+    assert.ok(!fs.existsSync(path.join(home, '.gemini', 'config', 'config.json')), 'Antigravity\'s settings are never touched');
+    assert.ok((await T.installQueueCheck(root, wk)).text.startsWith(`${file} is up to date.`));
   } finally { process.env.HOME = saved; }
   const fake = tmp();
-  assert.deepEqual(await T.geminiSetupPrompt(fake, wk), { ok: false, text: '', error: 'wk-dispatch.mjs is missing in the plugin folder' });
+  assert.deepEqual(await T.dispatchNext(fake, wk), { ok: false, error: 'wk-dispatch.mjs is missing in the plugin folder' });
+  assert.deepEqual(await T.installQueueCheck(fake, wk), { ok: false, text: '', error: 'wk-dispatch.mjs is missing in the plugin folder' });
   fs.mkdirSync(path.join(fake, 'bin'));
-  fs.writeFileSync(path.join(fake, 'bin', 'wk-dispatch.mjs'), "console.error('no record\\nsecond line'); process.exit(2);");
-  assert.deepEqual(await T.geminiSetupPrompt(fake, wk), { ok: false, text: '', error: 'no record' });
-  fs.writeFileSync(path.join(fake, 'bin', 'wk-dispatch.mjs'), '');
-  assert.deepEqual(await T.geminiSetupPrompt(fake, wk), { ok: false, text: '', error: 'wk-dispatch prompt exited 0' });
+  const script = path.join(fake, 'bin', 'wk-dispatch.mjs');
+  fs.writeFileSync(script, "console.error('no record\\nsecond line'); process.exit(2);");
+  assert.deepEqual(await T.dispatchNext(fake, wk), { ok: false, error: 'no record' });
+  fs.writeFileSync(script, '');
+  assert.deepEqual(await T.dispatchNext(fake, wk), { ok: false, error: 'wk-dispatch next exited 0' });
+  fs.writeFileSync(script, "console.log('not json');");
+  assert.deepEqual(await T.dispatchNext(fake, wk), { ok: false, error: 'wk-dispatch next printed no JSON' });
+  fs.writeFileSync(script, "console.log(JSON.stringify({ ok: true, outcome: 'start', key: 'task:x', item: { id: 'x' } }));");
+  assert.deepEqual(await T.dispatchNext(fake, wk), { ok: false, error: 'wk-dispatch next gave no prompt' });
 });
 
 // The how-to card (P2-298): on the Mac until Got it, once per edition of config/howto.json; never on the phone page.
@@ -177,5 +206,6 @@ test('how-to: Got it carries only a small whole edition; readHowto reads the plu
   const real = D.readHowto(path.resolve(__dirname, '..', '..'));
   assert.equal(real.title, 'How to use Watchkeeper');
   assert.ok(real.steps.length >= 3 && real.steps.length <= 8 && real.steps.every(s => s.length <= 300));
-  assert.ok(real.steps.some(s => s.includes('Copy Gemini prompt')));
+  assert.ok(real.steps.some(s => s.includes('Start the next task in a new chat')));
+  assert.ok(!real.steps.some(s => s.includes('Copy Gemini prompt')));
 });

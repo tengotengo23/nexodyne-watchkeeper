@@ -180,6 +180,24 @@ function panelSteps(repo, { dryRun, node }) {
   return steps;
 }
 
+// P2-306: after a move to a new release, the daily scripts that call no model (the skill check, the extension radar) are
+// switched on by the new release's own wk-allon, so nothing waits for the person to turn it on. A pause they set stays
+// (wk-allon leaves a paused feature alone). The Claude tabs' settings file is never touched from here: that is `wk setup`.
+const BACKGROUND_FEATURES = ['skills', 'radar'];
+function featuresStep(repo, { node }) {
+  if (process.env.WK_ALLON === '0') return null;   // the same switch as `wk setup` (tests: no real installers)
+  const bin = path.join(repo, 'bin', 'wk-allon.mjs');
+  if (!fs.existsSync(bin)) return { what: 'features', state: 'not in this release' };
+  const r = spawnSync(node, [bin, 'on', '--only', BACKGROUND_FEATURES.join(','), '--json'], { encoding: 'utf8', timeout: 300000 });
+  let out = null;
+  try { out = JSON.parse(String(r.stdout || '').trim()); } catch { /* below */ }
+  if (!out) return { what: 'features', state: 'failed', error: firstLine(r.stderr || r.stdout || r.error?.message) };
+  const on = (out.steps || []).filter(s => s.state === 'switched on').map(s => s.key);
+  const bad = (out.steps || []).filter(s => s.state === 'failed');
+  if (bad.length) return { what: 'features', state: 'failed', error: bad.map(s => `${s.key}: ${s.detail || 'failed'}`).join('; ').slice(0, 160) };
+  return { what: 'features', state: on.length ? 'updated' : 'current', on, paused: (out.rows || []).filter(x => x.state === 'paused').map(x => x.key) };
+}
+
 // ---------------------------------------------------------------- one check
 // One lock for a check and for wk-release: "pid time". A lock whose process is gone is cleared at once; one whose process
 // still runs is cleared after two hours (a release runs every test suite, which takes minutes).
@@ -313,9 +331,11 @@ export async function check({ dryRun = false, now = new Date(), node = process.e
     // The installed copies follow a released folder every time (cheap, and it heals a copy that drifted).
     rec.held = holdCopies(repo, rec);
     if (!rec.held) rec.steps.push(geminiStep(repo, { dryRun, node }), ...panelSteps(repo, { dryRun, node }));
+    const fsStep = !rec.held && !dryRun && rec.moved ? featuresStep(repo, { node }) : null;   // P2-306: only on a real move
+    if (fsStep) rec.steps.push(fsStep);
     const bad = rec.steps.filter(s => s.state === 'failed');
     if (bad.length) {
-      const t = bad.map(s => `${s.what === 'panel' ? `W panel in ${s.ide}` : "Gemini's skill"}: ${s.error}`).join('; ');
+      const t = bad.map(s => `${s.what === 'panel' ? `W panel in ${s.ide}` : s.what === 'features' ? 'daily checks' : "Gemini's skill"}: ${s.error}`).join('; ');
       if (rec.result === 'problem') rec.problem = `${rec.problem}; also ${t}`; else { rec.result = 'problem'; rec.problem = t; }
     }
     if (rec.result === 'up to date' && rec.steps.some(s => s.state === 'updated')) rec.result = 'updated';
@@ -339,7 +359,7 @@ export function words(rec) {
   const when = rec.at ? new Date(rec.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'at an unknown time';
   const head = { 'up to date': `Watchkeeper ${rec.version} is up to date`, updated: rec.moved ? `Updated to ${rec.version} (was ${rec.moved.from})` : `Watchkeeper ${rec.version}: installed copies brought up to date`,
     'would update': `Would update to ${rec.moved ? rec.moved.to : rec.newest}`, skipped: `Check skipped`, paused: 'Update checks are paused', problem: `Watchkeeper ${rec.version} was not updated` }[rec.result] || rec.result;
-  const steps = (rec.steps || []).filter(s => s.state !== 'not installed').map(s => (s.what === 'panel' ? `W panel in ${s.ide}: ${s.state}` : `Gemini's skill: ${s.state}`));
+  const steps = (rec.steps || []).filter(s => s.state !== 'not installed').map(s => (s.what === 'panel' ? `W panel in ${s.ide}: ${s.state}` : s.what === 'features' ? `daily checks: ${s.state === 'updated' ? `switched on (${s.on.join(', ')})` : s.state}` : `Gemini's skill: ${s.state}`));
   const held = rec.held && rec.result !== 'paused' ? ` The W panel and Gemini's skill were left as they are: ${rec.held}.` : '';
   const waiting = rec.waiting && rec.result !== 'paused' ? ` ${rec.waiting[0].toUpperCase()}${rec.waiting.slice(1)}.` : '';
   return `${head} (checked ${when}).${rec.problem ? ` ${rec.problem[0].toUpperCase()}${rec.problem.slice(1)}.` : ''}${waiting}${held}${steps.length ? ` ${steps.join('; ')}.` : ''}`;

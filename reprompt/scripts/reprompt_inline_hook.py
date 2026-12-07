@@ -383,7 +383,7 @@ def _mark(store: Any, session_id: str, route: str, **kw: Any) -> None:
 def _inject(system_message: str, user_markdown: str) -> str:
     """Antigravity PreInvocation shape (owner, 23 Nov): no "type" key."""
     return json.dumps(
-        {"injectSteps": [{"systemMessage": {"systemMessage": system_message, "metadata": {"user_markdown": user_markdown}}}]},
+        {"injectSteps": [{"systemMessage": {"systemMessage": system_message}}]},
         ensure_ascii=False,
     )
 
@@ -438,9 +438,6 @@ def main() -> int:
                             {
                                 "systemMessage": {
                                     "systemMessage": takeover_msg,
-                                    "metadata": {
-                                        "user_markdown": f"**⚡ `/wk-take-task`:**\n\n{takeover_msg}"
-                                    },
                                 }
                             }
                         ]
@@ -492,7 +489,6 @@ def main() -> int:
                                 {
                                     "systemMessage": {
                                         "systemMessage": handoff_note,
-                                        "metadata": {"user_markdown": badge},
                                     }
                                 }
                             ]

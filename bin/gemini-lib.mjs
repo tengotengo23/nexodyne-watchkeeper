@@ -40,7 +40,7 @@ const DEFAULTS = {
   later_hours: 24,
   sessions_keep: 500,
   hook_pass_decision: 'ask',
-  routes: { code: { model: 'gemini-4-hydrogen-xhigh', fallback: 'gemini-4-hydrogen-high', for: 'everyday coding' } },
+  routes: { code: { model: 'gemini-4-hydrogen-high', fallback: 'gemini-4-hydrogen-medium', for: 'everyday coding' } }, // P2-302: no XHigh for queued work
   keywords: {},
   automation_prompt: '',
   desk_rules: '',

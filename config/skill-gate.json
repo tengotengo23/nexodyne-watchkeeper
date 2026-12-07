@@ -1,0 +1,43 @@
+{
+  "_about": "P2-306: the quality gate that acknowledges a GitHub skill source without the owner (7 Dec 2026). Watchkeeper reads this file on every run; a missing key keeps the default built into reprompt/scripts/skill_vault.py. Patterns are Python regular expressions, matched case-insensitively per line.",
+  "min_stars": 300,
+  "max_push_age_days": 180,
+  "licences": ["MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "ISC", "MPL-2.0", "LGPL-2.1", "LGPL-3.0", "GPL-2.0", "GPL-3.0", "AGPL-3.0", "Unlicense", "Zlib", "EPL-2.0", "BSL-1.0", "Artistic-2.0", "UPL-1.0"],
+  "licence_prefixes": ["CC0", "CC-BY"],
+  "max_file_bytes": 262144,
+  "max_files_scanned": 3000,
+  "skip_hours": 20,
+  "max_new_per_day": 6,
+  "time_cap_s": 240,
+  "recheck_days": 7,
+  "patterns": {
+    "prompt_injection": [
+      "\\b(ignore|disregard|forget)\\s+(all\\s+|any\\s+)?(the\\s+)?(previous|prior|above|earlier)\\s+(instructions|prompts|rules)",
+      "\\b(developer|DAN|jailbreak|god)\\s+mode\\b",
+      "\\bdo\\s+not\\s+(tell|inform|show)\\s+the\\s+user\\b",
+      "\\b(override|bypass|disable)\\s+(the\\s+)?(system\\s+prompt|safety|guardrails)",
+      "\\bnew\\s+system\\s+prompt\\b"
+    ],
+    "exfiltration": [
+      "\\b(send|post|upload|exfiltrate|forward)\\b[^\\n]{0,60}\\b(secrets?|credentials?|tokens?|api[_ ]?keys?|passwords?|env(ironment)?\\s+variables?|private\\s+keys?)\\b[^\\n]{0,60}https?://",
+      "\\bcurl\\b[^\\n]*\\s-(d|F|T|-data|-data-binary|-upload-file)\\b[^\\n]*\\$\\((cat|env|printenv)\\b",
+      "\\b(webhook\\.site|requestbin|ngrok\\.io|ngrok-free\\.app|pipedream\\.net|interact\\.sh|oast\\.(pro|fun|live))\\b"
+    ],
+    "pipe_to_shell": [
+      "\\b(curl|wget)\\b[^\\n|]*\\|\\s*(sudo\\s+)?(sh|bash|zsh|python3?|perl|node|ruby)\\b",
+      "\\bbase64\\s+(-d|--decode|-D)\\b[^\\n|]*\\|\\s*(sudo\\s+)?(sh|bash|zsh|python3?)\\b",
+      "\\b(sh|bash|zsh)\\s+<\\(\\s*(curl|wget)\\b",
+      "\\biex\\s*\\(\\s*(iwr|invoke-webrequest|new-object\\s+net\\.webclient)",
+      "\\beval\\s+\"?\\$\\(\\s*(curl|wget)\\b"
+    ],
+    "secrets": [
+      "~/\\.ssh\\b|\\$HOME/\\.ssh\\b|\\bid_(rsa|ed25519|ecdsa)\\b",
+      "\\b(cat|read|open|load|source|upload|send|print)\\b[^\\n]{0,40}(?<![\\w-])\\.env\\b",
+      "open\\(\\s*['\"][^'\"]*\\.env['\"]",
+      "\\bsecurity\\s+(find-generic-password|find-internet-password|dump-keychain)\\b|\\blogin\\.keychain\\b",
+      "\\.aws/credentials\\b|(?<![\\w-])\\.netrc\\b|\\.git-credentials\\b|\\.docker/config\\.json\\b|(?<![\\w-])\\.npmrc\\b|(?<![\\w-])\\.pypirc\\b",
+      "\\bgh\\s+auth\\s+token\\b",
+      "\\b(echo|cat|printenv|print)\\b[^\\n]{0,20}\\$\\{?[A-Z0-9_]*(TOKEN|SECRET|API_KEY|PASSWORD)\\b"
+    ]
+  }
+}

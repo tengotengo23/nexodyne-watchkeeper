@@ -168,6 +168,8 @@ export const staleSuggested = (it, now) => {
 export const view = (it, now) => ({ ...it, class_now: classOf(it), age_days: ageDays(it.newestDate, now), ...(staleSuggested(it, now) ? { suggest: 'stale' } : {}) });
 const newestFirst = (a, b) => (b.newestDate || '').localeCompare(a.newestDate || '') || a.id.localeCompare(b.id);
 export const items = (st, now) => Object.values(st.items).filter(i => !i.gone).map(i => view(i, now));
+// P2-305 R4: the items the board turns into orders: classed doable, still open, and nothing queued for them yet.
+export const doable = (st, now) => items(st, now).filter(i => i.class_now === 'doable' && !i.task);
 
 export function next(st, now, limit = 5) {
   return items(st, now).filter(i => i.class_now === 'new').sort(newestFirst).slice(0, Math.max(1, limit));

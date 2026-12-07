@@ -300,8 +300,8 @@ export function stuckWords({ waitMs, count, checkinAt, now, errors = null }) {
   const head = `${count} task${count === 1 ? ' waits' : 's wait'}. The Antigravity schedule ${seen}.`;
   const n = errors && Number.isInteger(errors.errors) && errors.errors > 0 && errors.lastAt > 0 ? errors.errors : 0;
   const text = n
-    ? `${head} ${checkinAt ? 'Since then' : 'In the last two hours'} Gemini stopped with an error ${n} time${n === 1 ? '' : 's'} (latest ${fmtClock(errors.lastAt, now)}): possibly its usage limit, which resets by itself. Open Antigravity; if "Watchkeeper queue check" is off under Automations, switch it on.`
-    : `${head} Open Antigravity and switch on "Watchkeeper queue check" under Automations. Not set up yet? Press Copy Gemini prompt in the W panel. Watchkeeper cannot switch it on for you.`;
+    ? `${head} ${checkinAt ? 'Since then' : 'In the last two hours'} Gemini stopped with an error ${n} time${n === 1 ? '' : 's'} (latest ${fmtClock(errors.lastAt, now)}): possibly its usage limit, which resets by itself. In the Antigravity App, check that "Watchkeeper queue check" is on under Automations.`
+    : `${head} In the Antigravity IDE, press Start the next task in a new chat in the W panel. In the Antigravity App, switch on "Watchkeeper queue check" under Automations (Set up for the App in the W panel).`;
   return { title, text };
 }
 // A time stored as milliseconds (core/watchdog.py writes last_recovered_at so) or as ISO text; anything else is 0.

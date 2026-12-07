@@ -521,6 +521,7 @@ export function getBrief({
   }
 
   let sharedEntry = null;
+  let unreadForEngine = false;
   let brief = '';
   const claudeSess = engine === 'antigravity' && ws ? findNewestClaudeSessionForCwd(cDir, ws) : null;
   const wkSess = engine === 'claude' && ws ? findNewestWkSessionForCwd(dataDir, ws) : null;
@@ -528,16 +529,23 @@ export function getBrief({
   withFileLock(path.join(dataDir, 'shared-workspace.lock'), () => {
     const store = loadSharedStore(dataDir);
     sharedEntry = ws ? store.workspaces[ws] || null : null;
+    unreadForEngine = !!(
+      sharedEntry &&
+      !sharedEntry.consumed_by &&
+      sharedEntry.from_engine &&
+      sharedEntry.from_engine !== engine &&
+      (!sharedEntry.to_engine || sharedEntry.to_engine === 'any' || sharedEntry.to_engine === engine)
+    );
     if (sharedEntry || claudeSess || wkSess) {
       const snap = gitSnapshot(ws);
       brief = buildHandoffBrief({ ws, snap, sharedEntry, claudeSess, wkSess, engine });
-      if (sharedEntry && consume) {
+      if (consume && unreadForEngine) {
         store.workspaces[ws] = { ...sharedEntry, consumed_by: engine, consumed_at: new Date().toISOString() };
         writePrivateJson(sharedFilePath(dataDir), store);
       }
     }
   });
-  if (sharedEntry && consume) {
+  if (consume && unreadForEngine) {
     recordCrossing({ kind: 'handoff', id: `${ws}@${sharedEntry.updated_at}`, from: sharedEntry.from_engine, to: engine, event: 'consumed', title: sharedEntry.title }, new Date(), dataDir);
   }
 

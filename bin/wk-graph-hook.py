@@ -126,7 +126,7 @@ def on_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
     if not text or time.monotonic() - t0 > PRE_BUDGET_S * 4:
         return {}
-    return {"injectSteps": [{"systemMessage": {"systemMessage": text, "metadata": {"user_markdown": ""}}}]}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]}
 
 
 def on_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:

@@ -31,6 +31,11 @@ t('project .wk/ ignores itself: the first log writes .wk/.gitignore ("*"); one t
 t('non-claim passes', () => { say('Here is the plan.'); assert.equal(gate().stdout, ''); });
 t('start hook silent without worklog', () => assert.equal(run('wk-start.mjs', {}).stdout, ''));
 t('start hook capped', () => { fs.mkdirSync(path.join(tmp, 'worklog'), { recursive: true }); fs.writeFileSync(path.join(tmp, 'worklog/STATE.md'), '## Now\n' + 'x'.repeat(900) + '\n'.repeat(1) + '- b\n'.repeat(20)); const o = run('wk-start.mjs', {}, [], { WK_START_BYTES: '500' }).stdout; assert.ok(o.length <= 502 && o.includes('Now')); });
+t('start hook pin-only leaves out what claude-notes\' start hook prints (P2-306)', () => {
+  const full = run('wk-start.mjs', {}).stdout, pin = run('wk-start.mjs', {}, [], { WK_START_PIN_ONLY: '1' }).stdout;
+  assert.match(full, /== STATE: Now ==/); assert.ok(!/== (STATE: Now|NOTES|PHASE head|REMARKS last 5) ==/.test(pin));
+  for (const l of full.split('\n').filter(l => l.startsWith('watchkeeper: policy'))) assert.ok(pin.includes(l));
+});
 t('start hook mentions graphify only when graphify-out/graph.json exists', () => {
   const gp = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-gph-'));
   assert.equal(run('wk-start.mjs', {}, [], { CLAUDE_PROJECT_DIR: gp }).stdout, '');

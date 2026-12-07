@@ -22,7 +22,7 @@ const HOUR = 60 * MIN;
 const KINDS = ['recommendation', 'rule'];
 const COMMANDS = ['ready', 'refresh', 'send', 'kill', 'unkill', 'openAdvice', 'installAsk',
   // P2-223: "Waiting for you" and Gemini
-  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'undoTask', 'addTask', 'copyAutomation', 'copyEnvCommands', 'copyGeminiPrompt',
+  'answerQuestion', 'laterQuestion', 'decideSuggestion', 'openTaskDiff', 'undoTask', 'addTask', 'copyAutomation', 'copyEnvCommands', 'startNextTask', 'installQueueCheck',
   // P2-298: Got it under the short how-to
   'howtoSeen',
   // P2-227: jobs and the phone
@@ -39,6 +39,8 @@ const COMMANDS = ['ready', 'refresh', 'send', 'kill', 'unkill', 'openAdvice', 'i
   'bridgeOpenClaude', 'bridgeOpenAntigravity',
   // P2-272 (B): the owner approves or rejects a staged skill source
   'skillApprove', 'skillReject',
+  // P2-306 (C): hide one extension-radar find (wk-radar.mjs dismiss <id>)
+  'radarDismiss',
   // P2-272 (P3-B): archive a finished session (✓ Done or /done) and reopen one from Archived (N)
   'chatDone', 'chatReopen',
   // P2-272 (P3 fixes, M1): delete an archived session for good, only with confirmed: true from the confirm line
@@ -1211,7 +1213,13 @@ function validateMessage(m) {
     if (m.prompt.length > MAX_PROMPT) return { ok: false, error: 'That is over 8,000 characters. Please shorten it.' };
     return { ok: true, msg: { cmd: 'jobReply', job: m.job, prompt: manyLines(m.prompt) } };
   }
-  if (m.cmd === 'jobStop') return typeof m.job === 'string' && JOB_ID.test(m.job) ? { ok: true, msg: { cmd: 'jobStop', job: m.job } } : { ok: false, error: 'unknown job' };
+  if (m.cmd === 'jobStop') {
+    if (typeof m.job === 'string' && JOB_ID.test(m.job)) return { ok: true, msg: { cmd: 'jobStop', job: m.job } };
+    // P2-305 R5: a job from Gemini or the week engine is wk-claude's; the panel says how to stop it instead of a bare refusal
+    if (typeof m.job === 'string' && CLAUDE_JOB_ID.test(m.job)) return { ok: false, error: claudeStopHint(m.job) };
+    return { ok: false, error: 'unknown job' };
+  }
+  if (m.cmd === 'radarDismiss') return typeof m.id === 'string' && RADAR_ID.test(m.id) ? { ok: true, msg: { cmd: m.cmd, id: m.id } } : { ok: false, error: 'unknown radar find' };
   if (m.cmd === 'skillApprove' || m.cmd === 'skillReject') return typeof m.slug === 'string' && SOURCE_REF.test(m.slug) ? { ok: true, msg: { cmd: m.cmd, slug: m.slug } } : { ok: false, error: 'unknown skill source' };
   // P2-278 (E): errors never echo the key; the key goes on only to the key store.
   if (m.cmd === 'apiKeySave' || m.cmd === 'apiKeyCheck' || m.cmd === 'apiKeyRemove') {
@@ -1489,6 +1497,102 @@ function readJobs(dataDir, n = 12) {
   return items;
 }
 
+// ---- R5 (P2-305): Claude jobs from the Gemini route and from the week engine: ~/.wk/claude-work/<id>/ (meta.json, brief.md,
+// result.md), written by bin/wk-claude.mjs. Read-only: a job whose runner is gone shows as stopped, as `wk-claude list` shows
+// it, but nothing here writes a file or ends a process. Each job takes the panel's job shape, so the panel, the phone and
+// `wk status` show it; its state, project, order and result ride along. wk-claude's "waiting" (for the job before it in the
+// same folder) shows as queued: the panel's "waiting" means a job that waits for the owner's reply. Its "testing" (P2-305 R2:
+// Claude has answered and the order's done-test runs) is still running. A word this panel does not know (a newer wk-claude) is
+// never read as a failure: such a job goes through the runner check, so it runs while its runner lives and is stopped after.
+const CLAUDE_JOB_ID = /^\d{8}-\d{6}-[a-z0-9-]{1,40}$/;
+const CLAUDE_STATES = { queued: 'queued', starting: 'queued', waiting: 'queued', running: 'running', testing: 'running', done: 'done', failed: 'failed', stopped: 'stopped' };
+const CLAUDE_FINAL = ['done', 'failed', 'stopped'];
+const CLAUDE_FROM = { gemini: 'From Gemini', engine: 'From the week engine' };
+const ORDER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const RUNNER_GONE = 'the job runner is gone (the computer restarted, or the process was ended)';
+const RUNNER_YOUNG_MS = 120000;   // as wk-claude's view(): a job without a runner is young for 2 minutes
+const MAX_CLAUDE_JOBS = 10, MAX_MERGED_JOBS = 16;
+const msOf = v => { const x = typeof v === 'number' ? v : Date.parse(typeof v === 'string' ? v : ''); return Number.isFinite(x) && x > 0 ? x : 0; };
+// a brief's first line that says something: no list or heading marks, no "Goal:" label and no bare "# Brief" heading
+const titleLine = s => oneLine(String(s == null ? '' : s).replace(/\*\*|__|`/g, '')).replace(/^[#>*\s-]*(?:(?:goal|brief|task)\s*(?::|$))?\s*/i, '');
+const briefTitle = text => String(text || '').split('\n').map(titleLine).find(l => /[a-z0-9]/i.test(l)) || '';
+function readStart(file, n = 2048) { try { return readHeadTail(file, n).head; } catch { return ''; } }
+const endDot = s => (s && !/[.!?:]$/.test(s) ? s + '.' : s);
+const claudeStopHint = id => `This job came from Gemini or the week engine, so wk-claude stops it: ask Gemini to stop job ${id}, or run node bin/wk-claude.mjs stop ${id} in the Watchkeeper folder.`;
+function claudeJobSummary(m, dir, { now = Date.now(), projectKey = () => '' } = {}) {
+  const t = (s, n) => oneLine(s).slice(0, n);
+  let status = typeof m.status === 'string' && Object.hasOwn(CLAUDE_STATES, m.status) ? m.status : 'running';   // unknown: the runner check decides
+  let error = typeof m.error === 'string' ? m.error : '';
+  if (!CLAUDE_FINAL.includes(status)) {
+    const pid = m.runner_pid, age = now - Date.parse(m.created_at);   // NaN (no time): not gone, as in wk-claude
+    if ((pid && !pidAlive(pid)) || (!pid && age >= RUNNER_YOUNG_MS)) { status = 'stopped'; error = RUNNER_GONE; }
+  }
+  const state = CLAUDE_STATES[status], final = CLAUDE_FINAL.includes(state);
+  const from = Object.hasOwn(CLAUDE_FROM, m.from) ? m.from : '';
+  const real = typeof m.project_real === 'string' ? m.project_real : '';
+  const order = typeof m.order === 'string' && ORDER_ID.test(m.order) ? m.order : Number.isInteger(m.order) && m.order >= 0 ? String(m.order) : '';
+  const kind = m.kind === 'task' || m.kind === 'upkeep' ? m.kind : '';
+  const cost = fin(m.costUsd) != null ? m.costUsd : fin(m.cost_usd);
+  const turns = (Array.isArray(m.calls) ? m.calls : []).reduce((a, c) => (isObj(c) && fin(c.turns) != null ? (a || 0) + c.turns : a), null);
+  const brief = briefTitle(readStart(path.join(dir, 'brief.md'), 1024)) || briefTitle(m.preview);
+  const out = {
+    id: m.id, route: 'claude-work', project: projectKey(real) || t(path.basename(real || String(m.project || '')), 64),
+    model: modelName(typeof m.model === 'string' ? m.model : ''), mode: 'auto', from, state, status,
+    started_at: msOf(m.started_at) || msOf(m.created_at), ended_at: final ? msOf(m.finished_at) : 0,
+    cost_usd: cost != null && (cost > 0 || final) ? cost : null, turns, title: t(brief, 80) || 'Untitled job', last_text: ''
+  };
+  if (order) out.order = order;
+  if (kind) out.kind = kind;
+  const dt = isObj(m.doneTest) ? m.doneTest : isObj(m.done_test) ? m.done_test : null;
+  if (dt) out.done_test = { cmd: t(dt.cmd, 120), code: Number.isInteger(dt.code) ? dt.code : null };
+  let said;
+  if (state === 'done') {
+    out.result = manyLines(readStart(path.join(dir, 'result.md'), 2048)).slice(0, 600);
+    said = out.result ? `Result: ${oneLine(out.result)}` : 'Done; the result file is missing.';
+  } else if (final) said = `${state === 'stopped' ? 'Stopped' : 'Failed'}: ${endDot(oneLine(error)) || 'no reason given.'}`;
+  else if (status === 'waiting') said = `Waiting for job ${t(m.waiting_for, 60) || 'before it'} in the same folder.`;
+  else if (state === 'queued') said = 'Starting.';
+  else if (status === 'testing') said = `Claude has answered; the done-test ${out.done_test && out.done_test.code !== null ? 'has run' : 'runs now'}.`;
+  else said = `Working${Number.isInteger(m.steps) && m.steps > 0 ? `, ${m.steps} steps` : ''}${m.last_step ? `; now: ${t(m.last_step, 120)}` : ''}.`;
+  const test = out.done_test && out.done_test.code !== null ? ` Done-test ${out.done_test.code === 0 ? 'passed' : `failed (exit ${out.done_test.code})`}.` : '';
+  const head = [CLAUDE_FROM[from] || 'Claude job', order ? `order ${order}` : '', kind === 'upkeep' ? 'upkeep' : ''].filter(Boolean).join(', ');
+  out.last_text = `${head}: ${said}${test}`.slice(0, 300);
+  return out;
+}
+// The newest Claude jobs first (at most n). A job's folder is named after a project listed in projects.json when it is one.
+function readClaudeJobs(dataDir, { now = Date.now(), n = MAX_CLAUDE_JOBS } = {}) {
+  const dir = path.join(dataDir, 'claude-work');
+  let names; try { names = fs.readdirSync(dir).filter(x => CLAUDE_JOB_ID.test(x)).sort().reverse().slice(0, 50); } catch { return []; }
+  let keys = null;
+  const projectKey = real => {
+    if (!real) return '';
+    if (!keys) {
+      keys = new Map();
+      const listed = (() => { try { return readProjectsFile(dataDir).projects; } catch { return []; } })();
+      for (const p of listed) { if (!keys.has(p.path)) keys.set(p.path, p.key); try { const r = fs.realpathSync(p.path); if (!keys.has(r)) keys.set(r, p.key); } catch { /* not there */ } }
+    }
+    return keys.get(real) || '';
+  };
+  const items = [];
+  for (const id of names) {
+    if (items.length >= n) break;
+    const m = readJsonSmall(path.join(dir, id, 'meta.json'), 256 * 1024);
+    if (!m || m.id !== id) continue;
+    items.push(claudeJobSummary(m, path.join(dir, id), { now, projectKey }));
+  }
+  return items;
+}
+// Both kinds in one list, newest first by the time in their ids (wk-job: J-YYYYMMDD-HHMM-x, wk-claude: YYYYMMDD-HHMMSS-x).
+const idTime = id => {
+  const x = /^(?:J-)?(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})?/.exec(String(id || ''));
+  return x ? new Date(+x[1], +x[2] - 1, +x[3], +x[4], +x[5], +(x[6] || 0)).getTime() : 0;
+};
+function mergeJobs(jobs, claudeJobs, max = MAX_MERGED_JOBS) {
+  const a = Array.isArray(jobs) ? jobs : [], b = Array.isArray(claudeJobs) ? claudeJobs : [];
+  if (!b.length) return a;
+  return [...a, ...b].map((j, i) => ({ j, i, t: idTime(j && j.id) })).sort((x, y) => y.t - x.t || x.i - y.i).map(x => x.j).slice(0, max);
+}
+
 // ---- projects: ~/.wk/projects.json (wk-projects scan), with git read-only (no fetch), 5 s per project, kept for 60 s
 const PROJECTS_MS = 60 * 1000;
 const projectCache = new Map();
@@ -1615,6 +1719,22 @@ async function readProjects(dataDir, { home = os.homedir(), now = Date.now(), se
   return { found: true, items, more: Math.max(0, f.projects.length - list.length) };
 }
 
+// P2-306 (C): the extension radar (bin/wk-radar.mjs) writes ~/.wk/radar.json; dismissed ids sit in ~/.wk/radar/dismissed.json.
+// Read only: links are kept only when they point at GitHub or Open VSX over https.
+const RADAR_ID = /^(gh:[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}|ovsx:[A-Za-z0-9_-][A-Za-z0-9_.-]{0,200})$/;
+const RADAR_LINK = /^https:\/\/(github\.com|open-vsx\.org)\/[^\s"'<>]{1,300}$/;
+function readRadar(dataDir) {
+  const r = readJsonSmall(path.join(dataDir, 'radar.json'));
+  if (!r || typeof r !== 'object') return { ran: false, finds: [], count: 0, ranAt: null, ok: false };
+  const dismissed = readJsonSmall(path.join(dataDir, 'radar', 'dismissed.json')) || {};
+  const str = (v, n) => typeof v === 'string' ? v.slice(0, n) : '';
+  const finds = (Array.isArray(r.finds) ? r.finds : []).filter(f => f && RADAR_ID.test(f.id) && !dismissed[f.id]).slice(0, 10).map(f => ({
+    id: f.id, name: str(f.name, 120) || f.id, description: str(f.description, 240), why: str(f.why, 240),
+    link: RADAR_LINK.test(f.link || '') ? f.link : '', firstSeen: str(f.firstSeen, 10), breakout: f.breakout === true
+  }));
+  return { ran: true, finds, count: finds.length, ranAt: str(r.ranAt, 40) || null, ok: r.ok !== false };
+}
+
 // v0.8.0: Skill Library (~/.gemini/skill-vault/index.json + ~/.wk/skill-sync.json) and Carbon High failover state
 function readSkillLibrary(home, dataDir, maxItems = 120) {
   const vaultDir = typeof process.env.REPROMPT_SKILL_VAULT_DIR === 'string' && process.env.REPROMPT_SKILL_VAULT_DIR
@@ -1738,7 +1858,8 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
   }
   const later = safe(() => readPanelState(p.dataDir).later, {});
   const killFile = killFilePath(p.pluginPath, p.home);
-  const jobs = safe(() => readJobs(p.dataDir), []);
+  // P2-305 R5: the Claude jobs (Gemini route, week engine) join the wk-job list; without any, the list is as before
+  const jobs = mergeJobs(safe(() => readJobs(p.dataDir), []), safe(() => readClaudeJobs(p.dataDir, { now }), []));
   const killNow = killState(killFile).on;
   const [pace, pr, status, account] = await Promise.all([readPace(p.pluginPath, p.dataDir, opts),
   readProjects(p.dataDir, { home: p.home, now, sessions, jobs }).catch(() => ({ found: false, items: [], more: 0 })),
@@ -1770,6 +1891,7 @@ async function collect(cfg = {}, now = Date.now(), opts = {}) {
     jobs, projects: pr.items, projectsFile: { found: pr.found, more: pr.more },
     phone: safe(() => readPhone(p.dataDir, p.pluginPath), { enabled: false, origin: '', trusted: [], pending: [] }),
     remote: safe(() => { const r = readRemote(p.dataDir); return { enabled: r.enabled, origin: r.origin, max_jobs: r.max_jobs, job_hours: r.job_hours, pace_stop_pct: r.pace_stop_pct }; }, null),
+    radar: safe(() => readRadar(p.dataDir), { ran: false, finds: [], count: 0, ranAt: null, ok: false }),
     skillLibrary: safe(() => readSkillLibrary(p.home, p.dataDir), { ready: false, total: 0, repos: 0, clonedRepos: 0, domains: [], items: [], sync: null, review: [], reviewCount: 0, approvedCount: 0 }),
     learning: safe(() => readLearningSummary(p.dataDir), { ...EMPTY_SUMMARY, topSnippets: [], topHeuristics: [] }),
     watchdog: safe(() => readWatchdogSummary(p.dataDir, now), { ...EMPTY_WATCHDOG, items: [] }),
@@ -1835,11 +1957,11 @@ function automationText(g, pluginPath, tz, env) {
     lines.push(`Schedule (custom cron): CRON_TZ=${zone} ${sc.default}${sc.default_words ? `  (${sc.default_words})` : ''}.`
       + (sc.quiet ? ` Quieter: ${sc.quiet}${sc.quiet_words ? `  (${sc.quiet_words})` : ''}.` : ''));
     // P2-298: a /schedule timer in a conversation spends Gemini turns on every check; the queue check spends none.
-    lines.push('A lighter way: the queue check. Press Copy Gemini prompt in the W panel, send it in a new Gemini chat in Antigravity, then switch on "Watchkeeper queue check" under Automations. It checks the queue without using Gemini and starts a Gemini chat only when work waits.');
+    lines.push('A lighter way: the queue check. In the W panel, press Set up for the App, then switch on "Watchkeeper queue check" under Automations in the Antigravity App. It checks the queue without using Gemini and starts a Gemini chat only when work waits. The Antigravity IDE runs no automations: there the W panel offers each waiting task in a notice.');
   }
   lines.push('Model: the strongest one your plan offers; a lighter model spends less quota but does worse on a big task.',
     `Permissions: Watchkeeper's setup approves its own routine commands in Antigravity beforehand (inbox, take, done, list, show, add, takeover, suggest, status, ask Claude), so Gemini does not stop to ask for them. Antigravity's own safety check can still ask now and then; Watchkeeper leaves that check alone. If Gemini asks for one of these commands every time, run the setup again in a terminal (node ${abs === '<ABS>' ? '<the Watchkeeper folder>' : abs}/bin/wk.mjs setup).`,
-    `Each run starts a new conversation and uses quota even when the queue is empty.${budget && g.max_tasks_per_run ? ` A run with work takes tasks for about ${budget} minutes: several small ones or one big one, at most ${g.max_tasks_per_run}.` : ''}`);
+    `Each run starts a new conversation and uses quota even when the queue is empty.${budget && g.max_tasks_per_run > 1 ? ` A run with work takes tasks for about ${budget} minutes: several small ones or one big one, at most ${g.max_tasks_per_run}.` : ' A run with work takes one task.'}`);
   const day = g.max_tasks_per_day ? `${g.max_tasks_per_day} tasks a day (config/gemini.json max_tasks_per_day), ` : '';
   lines.push(`What stays: ${day}the Stop switch (${stop}: with it in place no run takes a new task), the scope check and the task's own test before any merge, and an Undo for every merge Watchkeeper makes by itself (the Undo button in this panel, or wk-task undo <id>).`);
   return lines.join('\n');
@@ -1911,7 +2033,9 @@ module.exports = {
   run, childEnv, writePrivate, readJsonSmall, JOB_ID, PROJECT_KEY, CRED_ID, MODELS, MODES, MODE_WORDS, JOB_STATES, MAX_PROMPT, REMOTE_DEFAULTS,
   readRemote, readPhone, readJobs, readJobEvents, jobSummary, readProjectsFile, readProjects, openItems, git,
   // v0.8.0 + v2.1.0
-  readSkillLibrary, SOURCE_REF, readCarbonState, RP_TARGETS, RP_MODES, ORCH_PREFER,
+  readSkillLibrary, SOURCE_REF, readCarbonState, readRadar, RADAR_ID, RADAR_LINK, RP_TARGETS, RP_MODES, ORCH_PREFER,
   // P2-272 Phase 3 stage B
-  USAGE_WINDOWS, readUsageWindows, readClaudeAccount, clearAccountCache, readGeminiUsage, readGeminiSignals, countWeekTasks, geminiDataDir
+  USAGE_WINDOWS, readUsageWindows, readClaudeAccount, clearAccountCache, readGeminiUsage, readGeminiSignals, countWeekTasks, geminiDataDir,
+  // P2-305 R5
+  CLAUDE_JOB_ID, CLAUDE_STATES, readClaudeJobs, claudeJobSummary, mergeJobs, claudeStopHint
 };

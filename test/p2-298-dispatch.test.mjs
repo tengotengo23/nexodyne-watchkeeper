@@ -75,21 +75,21 @@ test('one waiting task starts exactly one conversation on its route model, then 
   s.task('20261201-090000-fix-login', { title: 'Fix the login button' });
   let r = s.dispatch();
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout.trim(), /^Started a Gemini chat for "Fix the login button" \(model gemini-4-hydrogen-xhigh\)\./);
+  assert.match(r.stdout.trim(), /^Started a Gemini chat for "Fix the login button" \(model gemini-4-hydrogen-high\)\./);
   let calls = s.calls();
   assert.equal(calls.length, 1);
   const a = calls[0].args;
-  assert.deepEqual(a.slice(0, 3), ['new-conversation', '--model=gemini-4-hydrogen-xhigh', '--title=WK Task: Fix the login button']);
+  assert.deepEqual(a.slice(0, 3), ['new-conversation', '--model=gemini-4-hydrogen-high', '--title=WK Task: Fix the login button']);
   assert.equal(a[3], '--');
   const prompt = a[4];
   assert.ok(prompt.startsWith('Watchkeeper\'s queue check started this conversation because a task waits for you: "Fix the login button".'), prompt);
   assert.ok(prompt.includes(`${path.join(root, 'bin', 'wk-task.mjs')} take --run new`), prompt);
   assert.ok(prompt.includes(CFG.desk_rules), 'the Desk rules are in the prompt');
   assert.ok(!/<NODE>|<ABS>|<desk_rules>|<budget>|<ITEM_TITLE>/.test(prompt), prompt);
-  assert.ok(prompt.includes(`about ${CFG.run_budget_minutes} minutes`));
+  assert.ok(prompt.includes('This chat is for this one task'), 'P2-302: one task per chat, no run budget in the prompt'); assert.ok(!prompt.includes('minutes'), prompt);
   assert.ok(prompt.includes('Never run agy or agentapi.'));
   let j = s.last();
-  assert.equal(j.outcome, 'started'); assert.equal(j.conversation, 'conv-1234'); assert.equal(j.model, 'gemini-4-hydrogen-xhigh');
+  assert.equal(j.outcome, 'started'); assert.equal(j.conversation, 'conv-1234'); assert.equal(j.model, 'gemini-4-hydrogen-high');
   const key = 'task:20261201-090000-fix-login#1';
   assert.deepEqual(Object.keys(j.items), [key]);
   assert.equal(j.items[key].attempts, 1); assert.equal(j.items[key].starts, 1);
@@ -140,14 +140,21 @@ test('busy: a task in flight (or one just finished) starts nothing; a task silen
   const old = new Date(Date.now() - 60 * 60e3); fs.utimesSync(path.join(taken, 'meta.json'), old, old);
   r = s.dispatch();
   assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-next"/);
-  // A run that finished a task a minute ago may take the next one itself.
+  // A run of several tasks that finished one a minute ago may take the next one itself (max_tasks_per_run over 1).
   const s2 = sandbox();
   s2.task('20261201-070000-done', { status: 'verified', taken_at: ago(20), done_at: ago(1) });
   s2.task('20261201-090000-next');
-  r = s2.dispatch();
+  r = s2.dispatch(s2.plugin({ max_tasks_per_run: 2 }));
   assert.equal(r.stdout.trim(), 'A Gemini run finished a task in the last 3 minutes and may take the next one itself.');
   assert.deepEqual(s2.calls(), []);
-  s.never(); s2.never();
+  // P2-302 review: with one task per run (the shipped config) a finished run stops, so the next task starts at once.
+  const s3 = sandbox();
+  s3.task('20261201-070000-done', { status: 'verified', taken_at: ago(20), done_at: ago(1) });
+  s3.task('20261201-090000-next');
+  assert.equal(CFG.max_tasks_per_run, 1);
+  r = s3.dispatch();
+  assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-next"/);
+  s.never(); s2.never(); s3.never();
 });
 
 test('stopped and capped: the Stop switch, max_in_flight and the daily cap start nothing; the Bridge switch does not stop tasks', () => {
@@ -228,8 +235,8 @@ test('a model Antigravity does not take falls back once to its tier; light work 
   s.task('20261201-090000-a');
   s.mode('tier');
   let r = s.dispatch();
-  assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-a" \(model pro\)\. Antigravity does not take the model gemini-4-hydrogen-xhigh here, so the chat runs on its pro tier\.$/);
-  assert.deepEqual(s.calls().map(c => c.args[1]), ['--model=gemini-4-hydrogen-xhigh', '--model=pro']);
+  assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-a" \(model pro\)\. Antigravity does not take the model gemini-4-hydrogen-high here, so the chat runs on its pro tier\.$/);
+  assert.deepEqual(s.calls().map(c => c.args[1]), ['--model=gemini-4-hydrogen-high', '--model=pro']);
   const s2 = sandbox(); s2.task('20261201-090000-read', { kind: 'read', model: 'gemini-3.8-flash-medium' }); s2.mode('tier');
   s2.dispatch();
   assert.deepEqual(s2.calls().map(c => c.args[1]), ['--model=gemini-3.8-flash-medium', '--model=flash']);
@@ -251,7 +258,7 @@ test('handoffs to Gemini start a handoff conversation only while the Bridge is o
   const s = sandbox();
   fs.writeFileSync(path.join(s.wk, 'shared-workspace.json'), JSON.stringify({ workspaces: { [s.repo]: { workspace: s.repo, from_engine: 'claude', to_engine: 'antigravity', title: 'Finish the export page', updated_at: '2026-12-01T08:00:00.000Z' } } }));
   let r = s.dispatch();
-  assert.match(r.stdout.trim(), /^Started a Gemini chat for "Finish the export page" \(model gemini-4-hydrogen-xhigh\)\./);
+  assert.match(r.stdout.trim(), /^Started a Gemini chat for "Finish the export page" \(model gemini-4-hydrogen-high\)\./);
   const a = s.calls()[0].args;
   assert.equal(a[2], '--title=WK Handoff: Finish the export page');
   assert.ok(a[4].includes(`${path.join(root, 'bin', 'wk-takeover.mjs')} brief --handoff --engine antigravity --consume`), a[4]);
@@ -276,12 +283,12 @@ test('the guard: under Claude Code the automation run is refused and nothing sta
   assert.ok(!fs.existsSync(path.join(s.wk, 'bridge', 'dispatch-last')));
   r = s.run('wk-dispatch.mjs', ['--dry-run'], { CLAUDECODE: '1', WK_AGENTAPI: undefined });
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), 'Dry run, nothing started: Would start a Gemini chat for "title of 20261201-090000-a" (model gemini-4-hydrogen-xhigh). Antigravity\'s agentapi: found.');
+  assert.equal(r.stdout.trim(), 'Dry run, nothing started: Would start a Gemini chat for "title of 20261201-090000-a" (model gemini-4-hydrogen-high). Antigravity\'s agentapi: found.');
   r = s.run('wk-dispatch.mjs', ['--dry-run', '--json'], { CLAUDECODE: '1' });
   const j = JSON.parse(r.stdout);
   assert.equal(j.outcome, 'start'); assert.equal(j.waiting, 1); assert.equal(j.item.id, '20261201-090000-a');
   r = s.run('wk-dispatch.mjs', ['status'], { CLAUDECODE: '1' });
-  assert.match(r.stdout.trim(), /^Queue check: no run yet\. To set it up, press Copy Gemini prompt in the W panel/);
+  assert.match(r.stdout.trim(), /^Queue check: no automation run yet\. The Antigravity IDE runs no automations: there the W panel tells you when a task waits and opens a new chat for it\. In the Antigravity App, run wk-dispatch install/);
   assert.ok(!fs.existsSync(path.join(s.wk, 'bridge', 'dispatch-last')));
   assert.deepEqual(s.calls(), []); assert.deepEqual(s.mark('path-agentapi'), []);
   r = s.run('wk-dispatch.mjs', ['bogus']);
@@ -304,7 +311,7 @@ test('agentapi that gives no answer within the time limit counts as started (the
   s.task('20261201-090000-a'); s.mode('hang');
   const r = s.dispatch({ WK_AGENTAPI_TIMEOUT_MS: '1500' });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-a" \(model gemini-4-hydrogen-xhigh\)\. Antigravity gave no answer within 2 seconds, so the start is not confirmed\.$/);
+  assert.match(r.stdout.trim(), /^Started a Gemini chat for "title of 20261201-090000-a" \(model gemini-4-hydrogen-high\)\. Antigravity gave no answer within 2 seconds, so the start is not confirmed\.$/);
   assert.equal(s.last().items['task:20261201-090000-a#1'].starts, 1);
 });
 
@@ -401,4 +408,64 @@ test('the start line counts Gemini\'s errors from Gemini\'s own check-in, and ov
   l = line();
   assert.equal(l.text, two(4)); assert.equal(l.gemini, 0); assert.ok(near(l.newest, 5));
   for (const name of NEVER) assert.ok(!fs.existsSync(path.join(s.marks, name)), `${name} never started`);
+});
+
+// ---------------------------------------------------------------- P2-302: the W panel's Start button and the script setup
+test('P2-302 next: the first waiting task with its one-task prompt, never an XHigh model, and nothing started or written', () => {
+  const s = sandbox();
+  let r = s.run('wk-dispatch.mjs', ['next', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), { ok: false, outcome: 'idle', reason: 'Nothing waits for Gemini.' });
+  s.task('20261201-090000-a', { title: 'Fix the login button' });   // the sandbox task asks for gemini-4-hydrogen-xhigh
+  r = s.run('wk-dispatch.mjs', ['next', '--json']);
+  assert.equal(r.status, 0, r.stderr);
+  const n = JSON.parse(r.stdout);
+  assert.equal(n.ok, true); assert.equal(n.outcome, 'start'); assert.equal(n.item.id, '20261201-090000-a'); assert.equal(n.waiting, 1);
+  assert.equal(n.model, 'gemini-4-hydrogen-high', 'an -xhigh model becomes -high');
+  assert.ok(n.prompt.startsWith('Watchkeeper\'s queue check started this conversation because a task waits for you: "Fix the login button".'), n.prompt);
+  assert.match(n.prompt, /This chat is for this one task: after wk-task done, reply with one line and stop\. Do not take another task here/);
+  assert.doesNotMatch(n.prompt, /--run <run id> again|budget of about/);
+  r = s.run('wk-dispatch.mjs', ['next']);
+  assert.equal(r.stdout.trim(), 'Next for Gemini: "Fix the login button" (model gemini-4-hydrogen-high). Start it in a new chat from the W panel.');
+  assert.deepEqual(s.calls(), [], 'next never calls agentapi'); s.never();
+  assert.ok(!fs.existsSync(path.join(s.wk, 'dispatch', 'last.json')) || !JSON.parse(fs.readFileSync(path.join(s.wk, 'dispatch', 'last.json'), 'utf8')).items?.['task:20261201-090000-a'], 'next records no start');
+  // the Stop switch and a task in progress say why nothing may start
+  fs.writeFileSync(path.join(s.wk, 'KILL'), '');
+  assert.equal(JSON.parse(s.run('wk-dispatch.mjs', ['next', '--json']).stdout).ok, false);
+});
+
+test('P2-302 noXhigh and modelFor: the route model never ends in -xhigh', async () => {
+  const d = await import(pathToFileURL(BIN('wk-dispatch.mjs')).href);
+  assert.equal(d.noXhigh('gemini-4-hydrogen-xhigh'), 'gemini-4-hydrogen-high');
+  assert.equal(d.noXhigh('gemini-4-hydrogen-XHIGH'), 'gemini-4-hydrogen-high');
+  assert.equal(d.noXhigh('gemini-4-hydrogen-high'), 'gemini-4-hydrogen-high');
+  assert.equal(d.noXhigh('gemini-4-hydrogen-max'), 'gemini-4-hydrogen-max');
+  const c = { routes: { code: { model: 'gemini-4-hydrogen-xhigh' } } }, dc = { model: 'route' };
+  assert.equal(d.modelFor({ kind: 'task', model: 'gemini-4-hydrogen-xhigh' }, c, dc), 'gemini-4-hydrogen-high');
+  assert.equal(d.modelFor({ kind: 'handoff' }, c, dc), 'gemini-4-hydrogen-high');
+  assert.equal(d.modelFor({ kind: 'task', model: 'gemini-4-hydrogen-xhigh' }, c, { model: 'flash' }), 'flash', 'a set dispatch.model is the owner\'s own choice');
+  for (const k of Object.keys(CFG.routes)) assert.doesNotMatch(String(CFG.routes[k].model), /xhigh$/i, `shipped route ${k} is not XHigh`);
+});
+
+test('P2-302 install: writes the App automation with a script (no Gemini chat), keeps an earlier file, never touches config.json', () => {
+  const s = sandbox();
+  fs.writeFileSync(path.join(s.wk, 'antigravity-grants.json'), JSON.stringify({ added: [], root, node: process.execPath }));
+  const cfg = path.join(s.home, '.gemini', 'config', 'config.json'); fs.mkdirSync(path.dirname(cfg), { recursive: true });
+  fs.writeFileSync(cfg, '{"keep":"me"}');
+  const file = path.join(s.home, '.gemini', 'config', 'sidecars', 'watchkeeper-queue-check', 'sidecar.json');
+  let r = s.run('wk-dispatch.mjs', ['install', '--dry-run'], { WK_AGENTAPI: undefined });
+  assert.equal(r.status, 0, r.stderr); assert.equal(r.stdout.trim(), `Dry run: would write ${file}.`); assert.ok(!fs.existsSync(file));
+  r = s.run('wk-dispatch.mjs', ['install'], { WK_AGENTAPI: undefined });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^Wrote .*sidecar\.json\. Switch it on in the Antigravity App: Automations, "Watchkeeper queue check"\. The Antigravity IDE runs no automations/);
+  const car = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(car.builtin, 'schedule'); assert.ok(car.args.some(a => String(a).includes('wk-dispatch.mjs')), JSON.stringify(car.args));
+  assert.equal(fs.readFileSync(cfg, 'utf8'), '{"keep":"me"}', 'config.json untouched: the owner switches it on');
+  r = s.run('wk-dispatch.mjs', ['install'], { WK_AGENTAPI: undefined });
+  assert.match(r.stdout, /is up to date\./);
+  fs.writeFileSync(file, '{"old":true}');
+  r = s.run('wk-dispatch.mjs', ['install'], { WK_AGENTAPI: undefined });
+  assert.match(r.stdout, /\(the earlier file is kept as sidecar\.json\.bak-\d{8}T\d{6}\)/);
+  assert.equal(fs.readdirSync(path.dirname(file)).filter(f => f.startsWith('sidecar.json.bak-')).length, 1);
+  assert.deepEqual(s.calls(), []); s.never();
 });

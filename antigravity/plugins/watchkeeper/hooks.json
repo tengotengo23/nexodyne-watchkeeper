@@ -4,7 +4,13 @@
     "PreToolUse": [
       {
         "matcher": "",
-        "hooks": [{ "type": "command", "command": "\"{{NODE}}\" \"{{WK_BIN_DIR}}/wk-guard-agy.mjs\"", "timeout": 30 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"{{NODE}}\" \"{{WK_BIN_DIR}}/wk-guard-agy.mjs\"",
+            "timeout": 30
+          }
+        ]
       }
     ],
     "Stop": [
@@ -97,16 +103,6 @@
         "type": "command",
         "command": "\"{{PYTHON}}\" \"{{WK_BIN_DIR}}/wk-learning-hook.py\" Stop",
         "timeout": 8
-      }
-    ]
-  },
-  "watchkeeper-gemini-chain": {
-    "enabled": true,
-    "Stop": [
-      {
-        "type": "command",
-        "command": "\"{{PYTHON}}\" \"{{WK_BIN_DIR}}/wk-gemini-chain-hook.py\"",
-        "timeout": 3
       }
     ]
   }

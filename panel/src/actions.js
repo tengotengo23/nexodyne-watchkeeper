@@ -222,6 +222,13 @@ async function skillDecide(paths, verb, slug) {
 const skillApprove = (paths, slug) => skillDecide(paths, 'approve', slug);
 const skillReject = (paths, slug) => skillDecide(paths, 'reject', slug);
 
+// P2-306 (C): hide one radar find; the radar never installs anything, so Dismiss is the only action.
+async function radarDismiss(paths, id) {
+  if (typeof id !== 'string' || !D.RADAR_ID.test(id)) return res(false, 'Unknown radar find.', { where: 'radar' });
+  const r = await runScript(paths, 'wk-radar.mjs', ['dismiss', id], { timeoutMs: 30000 });
+  return res(r.ok, said(r, r.ok ? 'Dismissed. The radar will not show it again.' : 'Dismiss did not work.'), { where: 'radar' });
+}
+
 // P2-278 (E): the API keys card. The key comes in once (checked by data.validateMessage), goes to the key store through the plugin's
 // own lib and is never sent back, logged or kept here: the answer carries only the provider, saved and the last four characters.
 // m: { cmd: 'apiKeySave' | 'apiKeyCheck' | 'apiKeyRemove', provider, key? }
@@ -257,4 +264,4 @@ async function apiKey(paths, m) {
   return res(false, 'Unknown action.', { where, refresh: false, extra });
 }
 
-module.exports = { approveAll, validDrawnItems, apiKey, bridgeOpen, MONEY_NOTE, question, suggestion, undoTask, send, task, stopSwitch, installAsk, jobStart, jobReply, jobStop, phoneKey, phoneControl, skillsSync, skillApprove, skillReject };
+module.exports = { approveAll, validDrawnItems, apiKey, bridgeOpen, MONEY_NOTE, question, suggestion, undoTask, send, task, stopSwitch, installAsk, jobStart, jobReply, jobStop, phoneKey, phoneControl, skillsSync, skillApprove, skillReject, radarDismiss };

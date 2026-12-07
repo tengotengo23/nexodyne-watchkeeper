@@ -22,6 +22,7 @@ export const TOOLS = {
   'wk-bridge': ['node', 'bin/wk-bridge.mjs'],
   'wk-remote': ['node', 'bin/wk-remote.mjs'],
   'wk-ask-claude': ['node', 'bin/wk-ask-claude.mjs'],
+  'wk-claude': ['node', 'bin/wk-claude.mjs'],   // P2-303: Gemini hands project work to Claude Code
   'wk-ask': ['node', 'bin/wk-ask.mjs'],
   'wk-keys': ['node', 'bin/wk-keys.mjs'],
   'wk-skill-sync': ['node', 'bin/wk-skill-sync.mjs'],
@@ -73,7 +74,7 @@ export function renderMarkdown(s, file = 'a file') {
     const hit = Object.entries(TOOLS).find(([, [k, r]]) => r === p && k === (kind === 'NODE' ? 'node' : 'python'));
     if (!hit) throw new Error(`${file}: no bin/ tool for ${p}`);
     return hit[0];
-  });
+  }).split('{{WK_HOME}}').join('~/.wk');   // P2-303: the data folder, as the owner's shell spells it (wk-claude reads a leading ~)
   if (PLACEHOLDER.test(out)) throw new Error(`${file}: a placeholder is left: ${out.match(PLACEHOLDER)[0]}`);
   return out;
 }

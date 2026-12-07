@@ -3,23 +3,29 @@
 // gate (Stop): a message that claims done/tested/LIVE needs that session file, a fresh test line, and no test command whose latest run
 // failed. Blocks at most evidence.maxBlocks times per turn (stop_hook_active honoured: a fresh stop resets the count); past the cap the
 // stop goes through and .wk/defects.log counts an unverified "done". A broken policy blocks too (fail closed, still capped).
+// P2-305 R1: record(ev) and gate(ev) are exported, so bin/wk-hook.mjs runs the Stop gate inside its own process. Run as a script
+// (core/hook_bus.py, the tests, by hand) this file behaves as before: the gate prints {"decision":"block",...} and exits 0.
 import fs from 'node:fs'; import path from 'node:path';
 import { gates, stdin, wkDir } from './lib.mjs';
-const mode = process.argv[2], ev = stdin();
-let g = null, polErr = ''; try { g = gates(); } catch (e) { polErr = e.message; }
-const sid = String(ev.session_id || 'nosession').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
+// bin/wk-hook.mjs sets this before it imports this file; without it this file runs as the script it always was
+const IN_PROCESS = Symbol.for('watchkeeper.hook.in-process');
+const policy = () => { try { return { g: gates(), polErr: '' }; } catch (e) { return { g: null, polErr: e.message }; } };
+const sidOf = ev => String(ev.session_id || 'nosession').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
 const edir = () => { const d = path.join(wkDir(), 'evidence'); fs.mkdirSync(d, { recursive: true }); return d; };
-const linesFile = () => path.join(edir(), sid + '.jsonl'), stateFile = () => path.join(edir(), sid + '.gate.json');
 const norm = c => String(c).replace(/^\s*(\S*\/)?wk-run\s+/, '').replace(/\s+/g, ' ').trim().slice(0, 200);
-if (mode === 'record') {
-  if (!g) process.exit(0);   // no policy: nothing is recorded, so the gate finds no evidence and blocks
-  const cmd = ev.tool_input?.command || ''; if (!g.testCommands.some(t => new RegExp(t).test(cmd))) process.exit(0);
+export function record(ev) {
+  const { g } = policy(), sid = sidOf(ev);
+  if (!g) return;   // no policy: nothing is recorded, so the gate finds no evidence and blocks
+  const cmd = ev.tool_input?.command || ''; if (!g.testCommands.some(t => new RegExp(t).test(cmd))) return;
   const r = ev.tool_response || {}; const text = `${r.stdout || ''}\n${r.stderr || ''}`;
   const m = text.match(/WK_EXIT=(\d+)/); const failed = r.is_error === true || r.interrupted === true || (m ? m[1] !== '0' : /\b(\d+) (failed|failing)\b|FAIL\b|✗|AssertionError|Traceback/.test(text) && !/\b0 (failed|failing)\b/.test(text));
-  fs.appendFileSync(linesFile(), JSON.stringify({ at: Date.now(), command: norm(cmd), exit: failed ? 1 : 0, log: (text.match(/WK_LOG=(\S+)/) || [])[1] || null }) + '\n');
-  process.exit(0);
+  fs.appendFileSync(path.join(edir(), sid + '.jsonl'), JSON.stringify({ at: Date.now(), command: norm(cmd), exit: failed ? 1 : 0, log: (text.match(/WK_LOG=(\S+)/) || [])[1] || null }) + '\n');
 }
-if (mode === 'gate') {
+// gate(ev): { block: false }, { block: false, note } once the retry cap is reached, or { block: true, reason }. It may throw (for
+// example when .wk cannot be written); the script then exits 1 as before, and bin/wk-hook.mjs treats it as a failed check.
+export function gate(ev) {
+  const { g, polErr } = policy(), sid = sidOf(ev);
+  const linesFile = () => path.join(edir(), sid + '.jsonl'), stateFile = () => path.join(edir(), sid + '.gate.json');
   let st = { blocks: 0 }; try { st = JSON.parse(fs.readFileSync(stateFile(), 'utf8')); } catch {}
   if (ev.stop_hook_active !== true) st.blocks = 0;               // a fresh stop (new turn) resets the nudge count
   const cap = g ? g.evidence.maxBlocks : 1;
@@ -52,11 +58,20 @@ if (mode === 'gate') {
       fs.renameSync(tmp, f);
     } catch {}
   };
-  if (!why) { st.blocks = 0; save(); process.exit(0); }
+  if (!why) { st.blocks = 0; save(); return { block: false }; }
   if (st.blocks >= cap) {                                         // retry cap reached: let the stop through, count the defect
     try { fs.appendFileSync(path.join(wkDir(), 'defects.log'), `${new Date().toISOString()} ${sid} unverified-done: ${why}\n`); } catch {}
-    save(); console.error(`watchkeeper: evidence gate gave up after ${cap} nudge(s); unverified done counted in .wk/defects.log`); process.exit(0);
+    save(); return { block: false, note: `watchkeeper: evidence gate gave up after ${cap} nudge(s); unverified done counted in .wk/defects.log` };
   }
   st.blocks++; save();
-  console.log(JSON.stringify({ decision: 'block', reason: `Evidence gate: your last message claims completion, but ${why}. Run the narrowest test and show its output, or restate the claim as unverified and say which checks you skipped.` }));
+  return { block: true, reason: `Evidence gate: your last message claims completion, but ${why}. Run the narrowest test and show its output, or restate the claim as unverified and say which checks you skipped.` };
+}
+if (globalThis[IN_PROCESS] !== true) {
+  const mode = process.argv[2], ev = stdin();
+  if (mode === 'record') { record(ev); process.exit(0); }
+  if (mode === 'gate') {
+    const r = gate(ev);
+    if (r.note) console.error(r.note);
+    if (r.block) console.log(JSON.stringify({ decision: 'block', reason: r.reason }));
+  }
 }

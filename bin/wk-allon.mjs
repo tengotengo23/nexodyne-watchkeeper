@@ -43,9 +43,16 @@ const tilde = (p, env) => { const h = homeOf(env); return p.startsWith(h + path.
 // ---------------------------------------------------------------- the hooks-only add-on
 // The add-on carries the plugin's own hooks/hooks.json with every command pointed two folders up, at this checkout. So it never
 // drifts from the plugin (test/allon.test.mjs compares them) and it loads with no skills, agents or MCP server: no tokens.
+// P2-306 (4.0.1): Claude Code sets CLAUDE_PLUGIN_ROOT to the add-on's own folder, and the scripts read their policy and files from
+// that root (bin/lib.mjs root), so in 4.0.0 the safety check looked for mods/watchkeeper-hooks/config/gates.json, failed closed and
+// refused every tool call. Each command now first sets CLAUDE_PLUGIN_ROOT two folders up as well, for every script it starts
+// (test/p2-306-addon-hooks.test.mjs runs them all as Claude Code does).
 export function modHooksText(root = ROOT) {
-  const src = fs.readFileSync(path.join(root, 'hooks', 'hooks.json'), 'utf8');
-  return src.split('${CLAUDE_PLUGIN_ROOT}/').join('${CLAUDE_PLUGIN_ROOT}/../../');
+  const data = JSON.parse(fs.readFileSync(path.join(root, 'hooks', 'hooks.json'), 'utf8'));
+  for (const list of Object.values(data.hooks || {})) for (const entry of list) for (const h of entry.hooks || []) {
+    if (h.type === 'command' && typeof h.command === 'string') h.command = 'CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT}/" ' + h.command;
+  }
+  return (JSON.stringify(data, null, 2) + '\n').split('${CLAUDE_PLUGIN_ROOT}/').join('${CLAUDE_PLUGIN_ROOT}/../../');
 }
 export const MOD_MANIFEST = {
   name: 'watchkeeper-hooks',

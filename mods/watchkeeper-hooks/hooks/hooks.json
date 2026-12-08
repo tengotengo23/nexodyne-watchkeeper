@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SessionStart"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SessionStart"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" UserPromptSubmit",
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" UserPromptSubmit",
             "timeout": 45
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/../../bin/wk-hook.sh\" PreToolUse",
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" /bin/sh \"${CLAUDE_PLUGIN_ROOT}/../../bin/wk-hook.sh\" PreToolUse",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PreToolUse --extras"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PreToolUse --extras"
           }
         ]
       }
@@ -50,7 +50,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PostToolUse"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PostToolUse"
           }
         ]
       }
@@ -61,7 +61,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PostToolBatch"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" PostToolBatch"
           }
         ]
       }
@@ -71,7 +71,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SubagentStart"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SubagentStart"
           }
         ]
       }
@@ -81,7 +81,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SubagentStop"
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" python3 \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\" SubagentStop"
           }
         ]
       }
@@ -91,7 +91,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/../../bin/wk-hook.sh\" Stop --then \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\"",
+            "command": "CLAUDE_PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT}/../../\" /bin/sh \"${CLAUDE_PLUGIN_ROOT}/../../bin/wk-hook.sh\" Stop --then \"${CLAUDE_PLUGIN_ROOT}/../../core/hook_bus.py\"",
             "timeout": 600
           }
         ]

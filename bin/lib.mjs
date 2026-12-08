@@ -1,5 +1,7 @@
 import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import crypto from 'node:crypto';
-export const root = () => process.env.CLAUDE_PLUGIN_ROOT || path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+// P2-306 (4.0.1): resolved, so a root given as <checkout>/mods/watchkeeper-hooks/../../ (the hooks-only add-on's hooks set it so,
+// bin/wk-allon.mjs modHooksText) names the checkout itself: the policy checks match on the folder's own name (policyMentions)
+export const root = () => process.env.CLAUDE_PLUGIN_ROOT ? path.resolve(process.env.CLAUDE_PLUGIN_ROOT) : path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 export const proj = () => process.env.CLAUDE_PROJECT_DIR || process.cwd();
 export function readJSON(p, d = {}) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } }
 

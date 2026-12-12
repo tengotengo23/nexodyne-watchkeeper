@@ -39,6 +39,7 @@ const HOOK_SYNC_KEYS = [
   'enableSkillRouting',
   'hookAutoAll',
   'autoRewriteOverWords',
+  'autoRewriteMaxWords',
 ];
 
 // P2-272 (B2-8): the shared settings.json is the only source for the synced keys (HOOK_SYNC_KEYS). Read on every getSettings,
@@ -432,6 +433,7 @@ class RePromptController {
       current.hookAutoAll = updates.hookAutoAll;
     }
     if (updates.autoRewriteOverWords !== undefined) current.autoRewriteOverWords = Math.min(500, autoOverWords(updates.autoRewriteOverWords));
+    if (updates.autoRewriteMaxWords !== undefined) current.autoRewriteMaxWords = Math.min(2000, autoOverWords(updates.autoRewriteMaxWords, 80));
     if (typeof updates.enableSkillRouting === 'boolean') {
       current.enableSkillRouting = updates.enableSkillRouting;
     }

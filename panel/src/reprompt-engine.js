@@ -116,6 +116,8 @@ const DEFAULT_SETTINGS = {
   // P2-273 (owner, 24 Nov): "rp: on request only" plus the 30-word rule; rewriting every prompt stays opt-in.
   hookAutoAll: false,
   autoRewriteOverWords: 30,
+  // P2-307: above this many words a plain prompt is not rewritten either (most likely pasted); 0 = no upper bound.
+  autoRewriteMaxWords: 80,
 };
 
 const PREAMBLE_RE =

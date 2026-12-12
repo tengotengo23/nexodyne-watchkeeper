@@ -41,7 +41,7 @@ const { classify, wantsAutoRewrite } = require('./src/prompt-prefix');
 const PANEL_AS_IS_MARK = '[Re-Prompt · W panel] Sent as is.';
 function ideTaskFor(task, rp) {
   const s = rp || {};
-  return s.hookAutoAll === true || wantsAutoRewrite(task, s.autoRewriteOverWords) ? `${task}\n\n${PANEL_AS_IS_MARK}` : task;
+  return s.hookAutoAll === true || wantsAutoRewrite(task, s.autoRewriteOverWords, s.autoRewriteMaxWords) ? `${task}\n\n${PANEL_AS_IS_MARK}` : task;
 }
 const { DagRunner } = require('./src/dag-runner');
 const {

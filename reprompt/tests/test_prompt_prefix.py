@@ -143,5 +143,38 @@ class PromptPrefixVectorTests(unittest.TestCase):
         self.assertTrue(self.pp.is_machine_turn("<task-notification>x"))
 
 
+class InjectedBlockTests(unittest.TestCase):
+    """P2-326 (owner, 12 Dec 2026): the Antigravity IDE puts a <browser_instruction> block before every typed line; the
+    paste guard counted its lines as pasted text and switched Re-Prompt off for the owner's own words."""
+
+    BLOCK = "<browser_instruction># Claude in Chrome browser automation\n" + "\n".join(
+        f"Line {i} of the harness note about tabs, tools and dialogs." for i in range(34)
+    ) + "\n</browser_instruction>"
+    TYPED = ("why does re-prompt think I pasted text when I typed this into the chat window myself, "
+             "fix that and ship the update, I will sign it")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pp = _load()
+
+    def test_injected_block_is_not_pasted_text(self):
+        pp = self.pp
+        self.assertEqual(pp.paste_signals(pp.strip_machine_blocks(self.BLOCK + self.TYPED)), [])
+        self.assertIsNone(pp.rewrite_skip_reason(self.BLOCK + self.TYPED))  # 26 typed words: under the window, no verdict
+        longer = self.TYPED + " and make sure the fix covers Antigravity and Claude Code alike today"
+        self.assertEqual(pp.rewrite_skip_reason(self.BLOCK + longer), "")  # 38 typed words: rewritten
+        self.assertTrue(pp.wants_auto_rewrite(self.BLOCK + longer))
+
+    def test_machine_turn_means_none_of_the_owners_words(self):
+        pp = self.pp
+        self.assertTrue(pp.is_machine_turn(self.BLOCK))
+        self.assertFalse(pp.is_machine_turn(self.BLOCK + self.TYPED))
+        self.assertTrue(pp.is_machine_turn("<ide_opened_file>src/app.js</ide_opened_file>"))
+        self.assertTrue(pp.is_machine_turn("<system-reminder>a</system-reminder>\n<ide_selection>b</ide_selection>"))
+        self.assertTrue(pp.is_machine_turn("<task-notification>x"))  # never closed: all of it is the harness's
+        self.assertFalse(pp.is_machine_turn("<pasted_content>hello</pasted_content> what is this"))
+        self.assertIn("<pasted_content", pp.strip_machine_blocks("<pasted_content>x = 1;</pasted_content> what is this"))
+
+
 if __name__ == "__main__":
     unittest.main()

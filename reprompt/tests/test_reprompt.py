@@ -456,7 +456,7 @@ class InlineHooksTests(unittest.TestCase):
         hook_script = ROOT / "scripts" / "reprompt_inline_hook.py"
         with tempfile.TemporaryDirectory() as tmp:
             store = RePromptStore(tmp)
-            store.save_settings({"provider": "offline_template", "hookAutoAll": False})
+            store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "hookAutoAll": False})
             # Own WK_HOME: the owner's real Stop switch must never decide this test.
             env = {"REPROMPT_DATA_DIR": tmp, "PLUGIN_DATA": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
 
@@ -543,7 +543,7 @@ class InlineHooksTests(unittest.TestCase):
             os.remove(kill_file)
 
             # hookAutoAll skips bare acks, respects raw: bypass, and auto-rewrites short & Georgian prompts directly
-            store.save_settings({"provider": "offline_template", "hookAutoAll": True})
+            store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "hookAutoAll": True})
             self.assertEqual(
                 self._run_hook(hook_script, {"conversationId": "conv-4", "lastUserInput": "ok"}, env),
                 {},
@@ -580,7 +580,7 @@ class InlineHooksTests(unittest.TestCase):
         hook_script = ROOT / "claude-code-plugin" / "bin" / "run-inline-hook.py"
         with tempfile.TemporaryDirectory() as tmp:
             store = RePromptStore(tmp)
-            store.save_settings({"provider": "offline_template", "hookAutoAll": False})
+            store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "hookAutoAll": False})
             env = {"REPROMPT_DATA_DIR": tmp, "TMPDIR": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
 
             self.assertEqual(self._run_hook(hook_script, {"prompt": "list files"}, env), {})
@@ -596,7 +596,7 @@ class InlineHooksTests(unittest.TestCase):
 
             # P2-272 (canon): hookAutoAll is Antigravity's switch; Claude Code rewrites only on an rp: prefix,
             # never through agy, and leaves short replies and task reports alone.
-            store.save_settings({"provider": "agy", "hookAutoAll": True})
+            store.save_settings({"provider": "agy", "claudeCodeProvider": "offline_template", "hookAutoAll": True})
             self.assertEqual(self._run_hook(hook_script, {"prompt": "ok"}, env), {})
             res_raw = self._run_hook(hook_script, {"prompt": "raw: just say hi"}, env)
             self.assertIn("raw marker", res_raw.get("hookSpecificOutput", {}).get("additionalContext", ""))
@@ -629,7 +629,7 @@ class InlineHooksTests(unittest.TestCase):
             wk_home.mkdir()
             ws_dir.mkdir()
             store = RePromptStore(data_dir)
-            store.save_settings({"provider": "offline_template", "hookAutoAll": True})
+            store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "hookAutoAll": True})
 
             env = {
                 "REPROMPT_DATA_DIR": str(data_dir),
@@ -823,7 +823,7 @@ class WordRuleTests(unittest.TestCase):
         hook = ROOT / "scripts" / "reprompt_inline_hook.py"
         with tempfile.TemporaryDirectory() as tmp:
             store = RePromptStore(tmp)
-            store.save_settings({"provider": "offline_template", "hookAutoAll": False})
+            store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "hookAutoAll": False})
             env = {"REPROMPT_DATA_DIR": tmp, "PLUGIN_DATA": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
             res = self._run(hook, {"conversationId": "w-31", "lastUserInput": self.W31}, env)
             step = res["injectSteps"][0]["systemMessage"]
@@ -845,7 +845,7 @@ class WordRuleTests(unittest.TestCase):
         hook = ROOT / "claude-code-plugin" / "bin" / "run-inline-hook.py"
         with tempfile.TemporaryDirectory() as tmp:
             store = RePromptStore(tmp)
-            store.save_settings({"provider": "agy", "hookAutoAll": False})
+            store.save_settings({"provider": "agy", "claudeCodeProvider": "offline_template", "hookAutoAll": False})
             env = {"REPROMPT_DATA_DIR": tmp, "TMPDIR": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
             res = self._run(hook, {"prompt": self.W31, "session_id": "c-31"}, env)
             self.assertIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
@@ -936,6 +936,94 @@ class PackagingAndCspTests(unittest.TestCase):
                 "ui/reprompt_app.html",
             ):
                 self.assertIn(req, names)
+
+
+class PasteGuardTests(unittest.TestCase):
+    """P2-307: the word window, the paste guard, the stripped editor notes and the budget line."""
+
+    TYPED = (
+        "make every message i write to be reprompted by best suiting agents (gemini or claude - i think claude would be "
+        "better at this) that will give the best possible instructions also place limit (bigger then 20 words smaller "
+        "then 80 words or something like that) to avoid copy-pasted things being reprompted. then upgrade this feature"
+    )
+    NOTE = '<ide_opened_file>The user opened the file /Users/x/Desktop/Bugalteria/guide.pdf in the IDE. This may or may not be related to the current task.</ide_opened_file>'
+
+    def test_strip_machine_blocks(self) -> None:
+        from prompt_prefix import strip_machine_blocks, word_count
+
+        text = self.NOTE + "\n<system-reminder>ignore me</system-reminder>\nfix the login page please"
+        self.assertEqual(strip_machine_blocks(text), "fix the login page please")
+        self.assertEqual(word_count(strip_machine_blocks(text)), 5)
+        kept = '<pasted_content id="a1">x = 1;</pasted_content> what is this'
+        self.assertIn("<pasted_content", strip_machine_blocks(kept))
+        self.assertEqual(strip_machine_blocks(self.NOTE), "")
+
+    def test_word_window_and_paste_signals(self) -> None:
+        from prompt_prefix import paste_signals, rewrite_skip_reason, wants_auto_rewrite
+
+        self.assertEqual(paste_signals(self.TYPED), [])
+        self.assertTrue(wants_auto_rewrite(self.TYPED, 20))
+        self.assertTrue(wants_auto_rewrite(self.NOTE + " " + self.TYPED, 20))
+        self.assertFalse(wants_auto_rewrite(self.TYPED, 80))
+        long = " ".join(["word"] * 90)
+        self.assertFalse(wants_auto_rewrite(long, 20))
+        self.assertEqual(rewrite_skip_reason(long, 20), "90 words, over the 80-word window")
+        self.assertTrue(wants_auto_rewrite(long, 20, 0))
+        self.assertIsNone(rewrite_skip_reason("short one", 20))
+        code = "please fix this\nfunction a() {\n  return b == c;\n}\nit fails on save"
+        self.assertIn("code", paste_signals(code))
+        self.assertTrue(rewrite_skip_reason(code + " " + self.TYPED, 20).startswith("pasted text (code"))
+        log = "why does this happen " + self.TYPED + "\nTraceback (most recent call last):\n  File x.py, line 3\nValueError: bad"
+        self.assertIn("log or error text", paste_signals(log))
+        self.assertIn("paste marker", paste_signals('<pasted_content id="z">hello there</pasted_content> explain'))
+        self.assertIn("5 lines", paste_signals("a\nb\nc\nd\ne"))
+        self.assertIn("links or paths", paste_signals("see https://a.example/x and https://b.example/y now"))
+        self.assertEqual(paste_signals("open ~/Projects/demo/CLAUDE.md and tell me what the Mode section says"), [])
+
+    def test_claude_hook_window_paste_and_notes(self) -> None:
+        hook_script = ROOT / "claude-code-plugin" / "bin" / "run-inline-hook.py"
+        runner = InlineHooksTests()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RePromptStore(tmp)
+            saved = store.save_settings({"provider": "offline_template", "claudeCodeProvider": "offline_template", "autoRewriteOverWords": 20})
+            self.assertEqual(saved["autoRewriteMaxWords"], 80)
+            env = {"REPROMPT_DATA_DIR": tmp, "TMPDIR": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
+
+            res = runner._run_hook(hook_script, {"prompt": self.NOTE + "\n" + self.TYPED, "session_id": "s1"}, env)
+            ctx = res.get("hookSpecificOutput", {}).get("additionalContext", "")
+            self.assertIn("## Goal", ctx)
+            self.assertIn("## Budget", ctx)
+            self.assertNotIn("ide_opened_file", ctx)
+            self.assertNotIn("Bugalteria", ctx)
+            self.assertIn("words", res.get("systemMessage", ""))
+
+            pasted = self.TYPED + "\n$ npm test\nError: cannot find module x\n    at Object.<anonymous> (/srv/a/b/c.js:1:1)"
+            res = runner._run_hook(hook_script, {"prompt": pasted, "session_id": "s2"}, env)
+            self.assertNotIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertTrue(res.get("systemMessage", "").startswith("⏭ Re-Prompt off for this message · pasted text"), res)
+
+            res = runner._run_hook(hook_script, {"prompt": " ".join(["plain"] * 95), "session_id": "s3"}, env)
+            self.assertNotIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertIn("over the 80-word window", res.get("systemMessage", ""))
+
+            self.assertEqual(runner._run_hook(hook_script, {"prompt": self.NOTE, "session_id": "s4"}, env), {})
+
+    def test_settings_defaults_and_budget(self) -> None:
+        from server.reprompt_engine import offline_rewrite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RePromptStore(tmp)
+            s = store.load_settings()
+            self.assertEqual(s["claudeCodeProvider"], "claude_cli")
+            self.assertEqual(s["claudeHookModel"], "haiku")
+            self.assertEqual(s["autoRewriteMaxWords"], 80)
+            self.assertEqual(store.save_settings({"autoRewriteMaxWords": "abc"})["autoRewriteMaxWords"], 80)
+            self.assertEqual(store.save_settings({"autoRewriteMaxWords": 0})["autoRewriteMaxWords"], 0)
+            self.assertEqual(store.save_settings({"claudeHookModel": "sonnet; rm -rf"})["claudeHookModel"], "sonnetrm-rf")
+        out = offline_rewrite("fix the typo in the footer", target="claude_code")["rewritten_prompt"]
+        self.assertIn("## Budget\n- S:", out)
+        out = offline_rewrite("design a new payment page and review the security of the checkout flow", target="claude_code")["rewritten_prompt"]
+        self.assertIn("## Budget\n- L:", out)
 
 
 if __name__ == "__main__":

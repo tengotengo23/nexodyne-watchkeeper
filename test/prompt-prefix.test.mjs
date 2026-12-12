@@ -76,3 +76,20 @@ test("the panel engine exposes the same grammar", () => {
   assert.equal(engine.parseRawPrefix("/wk raw: as is"), "as is");
   assert.deepEqual(engine.parseRewritePrefix(":rp tidy"), { prefix: "rp", body: "tidy", mode: null });
 });
+
+test("P2-326 an injected block before the owner's line is not pasted text", () => {
+  const block = "<browser_instruction># Claude in Chrome browser automation\n" +
+    Array.from({ length: 34 }, (_, i) => `Line ${i} of the harness note about tabs, tools and dialogs.`).join("\n") + "\n</browser_instruction>";
+  const typed = "why does re-prompt think I pasted text when I typed this into the chat window myself, fix that and ship the update, I will sign it";
+  assert.deepEqual(pp.pasteSignals(pp.stripMachineBlocks(block + typed)), []);
+  assert.equal(pp.rewriteSkipReason(block + typed), null); // 26 typed words: under the window, no verdict
+  const longer = typed + " and make sure the fix covers Antigravity and Claude Code alike today";
+  assert.equal(pp.rewriteSkipReason(block + longer), ""); // 38 typed words: rewritten
+  assert.equal(pp.wantsAutoRewrite(block + longer), true);
+  assert.equal(pp.isMachineTurn(block), true);
+  assert.equal(pp.isMachineTurn(block + typed), false);
+  assert.equal(pp.isMachineTurn("<ide_opened_file>src/app.js</ide_opened_file>"), true);
+  assert.equal(pp.isMachineTurn("<task-notification>x"), true); // never closed: all of it is the harness's
+  assert.equal(pp.isMachineTurn("<pasted_content>hello</pasted_content> what is this"), false);
+  assert.match(pp.stripMachineBlocks("<pasted_content>x = 1;</pasted_content> what is this"), /<pasted_content/);
+});

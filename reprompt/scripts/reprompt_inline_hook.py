@@ -36,6 +36,7 @@ from prompt_prefix import (  # noqa: E402
     AUTO_FLOOR_CHARS,
     PREFIX_MODE_MAP,
     TAKE_TASK_RE,
+    auto_max_words,
     auto_over_words,
     cap_injected,
     is_loop_text,
@@ -417,6 +418,7 @@ def main() -> int:
         settings = store.load_settings()
         auto_all = bool(settings.get("hookAutoAll", False))
         over_words = auto_over_words(settings.get("autoRewriteOverWords"))
+        max_words = auto_max_words(settings.get("autoRewriteMaxWords"))
 
         conv_id = _safe_conv_id(str(payload.get("conversationId") or "default"))
         state_path = _state_dir() / f"{conv_id}_inline.json"
@@ -512,7 +514,7 @@ def main() -> int:
         # P2-273: say why a prompt without a prefix was re-prompted (the owner's 30-word rule); raw: skips it.
         if parse_rewrite(user_input) is not None:
             trigger = "prefix"
-        elif wants_auto_rewrite(user_input, over_words):
+        elif wants_auto_rewrite(user_input, over_words, max_words):
             trigger = "words"
         else:
             trigger = "all"

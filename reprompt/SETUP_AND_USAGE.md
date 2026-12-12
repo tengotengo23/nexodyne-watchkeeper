@@ -122,6 +122,8 @@ In Antigravity or Claude Code chat, start any message with a prefix to rewrite a
 
 **Automatic above 30 words (default, owner's rule of 24 Nov 2026):** a plain message of more than 30 words is re-prompted without a prefix, in Antigravity and Claude Code alike; 30 words or fewer stay exactly as typed; `raw: <prompt>` always passes a message untouched. Setting `autoRewriteOverWords` (30; 0 turns it off). In Claude Code, `claudeCodeRewrite` is `words` by default (`prefix` = only `rp:`, `always` = every message of 40+ characters, `never` = off).
 
+**The window and the paste guard (P2-307, owner's rule of 8 Dec 2026):** a plain message is re-prompted only inside the word window: more than `autoRewriteOverWords` and at most `autoRewriteMaxWords` (80 by default; 0 = no upper bound). Anything that looks pasted, whole or in part (code, a log or error, several links or paths, quoted mail, a table, indented lines, five or more lines), stays exactly as typed, with a one-line note saying why. The editor's and the harness's notes around your words (`<ide_opened_file>`, `<system-reminder>`) are stripped before counting and never reach the rewriter or the skill router. In Claude Code the rewrite is made by Claude itself (`claude -p` on the `claudeHookModel`, Haiku by default, about 5 s); the local template takes over when `claude` is missing or fails, or when `claudeCodeProvider` is `offline_template`. Every rewrite ends with a `## Budget` section: the smallest effort (S, M or L) that should still give a complete, correct result, and what to skip.
+
 *(Optional, off by default: **Auto re-prompt ALL chat messages in hook** (`hookAutoAll`) rewrites every non-trivial prompt without a prefix.)*
 
 ### B. IDE Overlay Composer (Antigravity IDE / VS Code)

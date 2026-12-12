@@ -12,8 +12,9 @@ Grammar (prefixes are case-insensitive; the body after the prefix must not be em
                                      `:rp <body>` `:reprompt <body>` `:re-prompt <body>`
   Colon-first forms need white space after the word, so `:rpx` is plain text.
   Mode per prefix: see PREFIX_MODE_MAP (None = the default mode).
-Never rewritten: machine turns (the text opens with a hyphenated tag such as `<task-notification>` or
-`<agent-message ...>`; `<pasted_content ...>` uses an underscore and stays the owner's own message) and loop
+Never rewritten: machine turns (the text is nothing but harness or editor tags and their blocks, such as
+`<task-notification>`, `<agent-message ...>` or `<browser_instruction>`; words typed after such a block are the
+owner's, and `<pasted_content ...>` is the owner's own message) and loop
 text (already rewritten or compiled: "[Re-Prompt ·", "[Re-Prompt Inline", "[WK-SPEC-V2:", the Re-Prompt system
 override, or a spec with both "## Goal" and "## Verification").
 Take-over command: `/wk-take-task [id]` and `/wk take-task [id]`.
@@ -53,7 +54,6 @@ RAW_PREFIX_RE = re.compile(
     r"^\s*(?:(rp-raw|raw|/wk\s+raw)\s*:|:(raw)(?=\s))\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
-MACHINE_TAG_RE = re.compile(r"^\s*<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b", re.IGNORECASE)
 TAKE_TASK_RE = re.compile(r"^\s*/wk(?:-|\s+)take-task(?:\s+([A-Za-z0-9_-]{4,80}))?\s*$", re.IGNORECASE)
 
 SYSTEM_OVERRIDE_SENTINEL = "SYSTEM OVERRIDE: You are Re-Prompt"
@@ -61,6 +61,38 @@ LOOP_MARKERS = ("[Re-Prompt ·", "[Re-Prompt Inline", "[WK-SPEC-V2:")
 AUTO_FLOOR_CHARS = 8
 SHORT_REPLY_CHARS = 40
 AUTO_OVER_WORDS = 30
+# P2-307 (owner, 8 Dec 2026): a plain prompt of more than AUTO_MAX_WORDS words is not rewritten either (it is most
+# likely pasted); 0 = no upper bound. Pasted text, whole or part, switches the rewrite off for that message.
+AUTO_MAX_WORDS = 80
+# P2-307: notes the harness or the editor wraps around the owner's words. A machine tag name has a hyphen or an
+# underscore inside: the harness's (<task-notification>, <system-reminder>, <agent-message>, <browser_instruction>)
+# and the editor's (<ide_opened_file>, <ide_selection>). P2-326 (owner, 12 Dec 2026): the Antigravity IDE puts a
+# <browser_instruction> block of 35 lines before every typed line and the guard counted it as pasted text, so every
+# underscore name is a machine tag now. `<pasted_content ...>` is the owner's own paste and stays: it is a paste
+# signal, never stripped.
+_MACHINE_NAME = r"((?!pasted_content\b)[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)"
+MACHINE_TAG_RE = re.compile(r"^\s*<" + _MACHINE_NAME + r"\b", re.IGNORECASE)
+MACHINE_OPEN_BLOCK_RE = re.compile(r"^\s*<" + _MACHINE_NAME + r"\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+MACHINE_BLOCK_RE = re.compile(r"<" + _MACHINE_NAME + r"\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+MACHINE_LONE_TAG_RE = re.compile(r"</?" + _MACHINE_NAME + r"\b[^>]*>", re.IGNORECASE)
+# Paste signals (whole or part of the text): a paste marker, code, a log or error, several links or paths, quoted
+# mail, a table, indented lines, or PASTE_MIN_LINES or more lines (typed messages are one or two paragraphs).
+PASTE_TAG_RE = re.compile(r"<pasted_content\b|\[Pasted text #\d+", re.IGNORECASE)
+PASTE_CODE_RE = re.compile(
+    r"^\s*(?:\$ |#!|import |from \S+ import |def |class |function |const |let |var |return |if \(|for \(|while \("
+    r"|#include|using |package |namespace )|[;{}]\s*$|=>|==|!=|&&|\|\||\(\)\s*[{:;]|^\s*\"[A-Za-z_][\w.-]*\":",
+    re.MULTILINE,
+)
+PASTE_LOG_RE = re.compile(
+    r"\b\w+(?:Error|Exception)\b|\bError:|Traceback \(most recent|^\s*at \S+ \(|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}"
+    r"|\b\d{2}:\d{2}:\d{2}\b|\b(?:ERROR|WARN|WARNING|FATAL)\b[:\]]|\bexit code \d+",
+    re.MULTILINE,
+)
+PASTE_LINK_RE = re.compile(r"https?://\S+|(?<![\w/])(?:/[\w.~-]+){3,}|~/(?:[\w.-]+/)+[\w.-]*|\b[\w.-]+@[\w-]+\.[a-z]{2,}\b", re.IGNORECASE)
+PASTE_QUOTE_RE = re.compile(r"^\s*>\s|^(?:From|To|Subject|Sent|Date|Cc):\s", re.MULTILINE | re.IGNORECASE)
+PASTE_TABLE_RE = re.compile(r"^\s*\|.*\|\s*$|\t\S.*\t", re.MULTILINE)
+PASTE_INDENT_RE = re.compile(r"^(?: {4}|\t)\S", re.MULTILINE)
+PASTE_MIN_LINES = 5
 CJK_CHAR_RE = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 # P2-273 review: one explicit white-space class, the same in panel/src/prompt-prefix.js (Python's str.split and JS \s differ).
 WS_CLASS = "[\t\n\v\f\r\x1c-\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
@@ -98,8 +130,15 @@ def parse_rewrite(text: Any) -> Optional[Tuple[str, str, Optional[str]]]:
 
 
 def is_machine_turn(text: Any) -> bool:
-    """True when the text opens with a hyphenated tag (a harness or agent turn, not the owner)."""
-    return bool(MACHINE_TAG_RE.match(str(text or "")))
+    """True when the text is the harness's or the editor's alone: it opens with a machine tag and, with the machine
+    blocks and tags removed, none of the owner's words remain (P2-326: an injected block before the owner's line is
+    not a machine turn)."""
+    s = str(text or "")
+    if not MACHINE_TAG_RE.match(s):
+        return False
+    if not MACHINE_OPEN_BLOCK_RE.match(s):
+        return True  # the opening tag is never closed: all of it is the harness's
+    return not strip_machine_blocks(s)
 
 
 def is_loop_text(text: Any) -> bool:
@@ -137,6 +176,46 @@ def word_count(text: Any) -> int:
         elif _has_word_char(token):
             n += 1
     return n
+
+
+def strip_machine_blocks(text: Any) -> str:
+    """The owner's own words: the text without the notes the harness or the editor wraps around it (P2-307)."""
+    s = MACHINE_BLOCK_RE.sub(" ", str(text or ""))
+    s = MACHINE_LONE_TAG_RE.sub(" ", s)
+    return s.strip()
+
+
+def paste_signals(text: Any) -> list:
+    """Why a text looks pasted, whole or in part ("code", "log", ...); [] when it reads as typed words (P2-307)."""
+    s = str(text or "")
+    out = []
+    if PASTE_TAG_RE.search(s):
+        out.append("paste marker")
+    if "```" in s or len(PASTE_CODE_RE.findall(s)) >= 2:
+        out.append("code")
+    if PASTE_LOG_RE.search(s):
+        out.append("log or error text")
+    if len(PASTE_LINK_RE.findall(s)) >= 2:
+        out.append("links or paths")
+    if len(PASTE_QUOTE_RE.findall(s)) >= 2:
+        out.append("quoted text")
+    if len(PASTE_TABLE_RE.findall(s)) >= 2:
+        out.append("table")
+    if len(PASTE_INDENT_RE.findall(s)) >= 2:
+        out.append("indented lines")
+    lines = [ln for ln in s.splitlines() if ln.strip()]
+    if len(lines) >= PASTE_MIN_LINES:
+        out.append("%d lines" % len(lines))
+    return out
+
+
+def looks_pasted(text: Any) -> bool:
+    return bool(paste_signals(text))
+
+
+def auto_max_words(value: Any, default: int = AUTO_MAX_WORDS) -> int:
+    """The upper word bound from a setting: a whole number >= 0 (0 = no upper bound), else the default."""
+    return auto_over_words(value, default)
 
 
 def auto_over_words(value: Any, default: int = AUTO_OVER_WORDS) -> int:
@@ -188,18 +267,37 @@ def cap_injected(text: Any, limit: int = INJECT_CAP_CHARS) -> str:
     return cut.rstrip() + "\n\n[... cut at " + format(limit, ",") + " characters; the full text is the user's message above.]"
 
 
-def wants_auto_rewrite(text: Any, over_words: Any = AUTO_OVER_WORDS) -> bool:
+def wants_auto_rewrite(text: Any, over_words: Any = AUTO_OVER_WORDS, max_words: Any = AUTO_MAX_WORDS) -> bool:
     """True when a plain prompt (no prefix, no slash command, not a machine or loop turn) has more than
-    over_words words. over_words 0 turns the rule off."""
+    over_words words, at most max_words words (0 = no upper bound) and no pasted text. over_words 0 turns the rule
+    off. The editor's and the harness's notes around the owner's words are stripped first (P2-307)."""
+    return rewrite_skip_reason(text, over_words, max_words) == ""
+
+
+def rewrite_skip_reason(text: Any, over_words: Any = AUTO_OVER_WORDS, max_words: Any = AUTO_MAX_WORDS) -> Optional[str]:
+    """"" when the length rule rewrites the prompt; a short reason ("pasted text (code)", "96 words, over the
+    80-word window") when the prompt is above the threshold but still not rewritten; None when the rule does not
+    apply at all (off, short, slash command, prefix, machine or loop turn)."""
     limit = auto_over_words(over_words)
     if limit <= 0:
-        return False
-    s = str(text or "").strip()
+        return None
+    if classify(text)["kind"] != "none":  # a machine turn, loop text or a prefix: the hyphen rule still decides
+        return None
+    s = strip_machine_blocks(text)
     if not s or s.startswith("/"):
-        return False
+        return None
     if classify(s)["kind"] != "none":
-        return False
-    return word_count(s) > limit
+        return None
+    n = word_count(s)
+    if n <= limit:
+        return None
+    signals = paste_signals(s)
+    if signals:
+        return "pasted text (" + ", ".join(signals[:2]) + ")"
+    top = auto_max_words(max_words)
+    if top and n > top:
+        return "%d words, over the %d-word window" % (n, top)
+    return ""
 
 
 def classify(text: Any) -> Dict[str, Any]:
@@ -234,6 +332,12 @@ def classify(text: Any) -> Dict[str, Any]:
 __all__ = [
     "AUTO_FLOOR_CHARS",
     "AUTO_OVER_WORDS",
+    "AUTO_MAX_WORDS",
+    "auto_max_words",
+    "looks_pasted",
+    "paste_signals",
+    "rewrite_skip_reason",
+    "strip_machine_blocks",
     "INJECT_CAP_CHARS",
     "SETTINGS_VERSION",
     "WS_CLASS",

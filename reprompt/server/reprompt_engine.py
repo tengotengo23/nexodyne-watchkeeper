@@ -26,7 +26,7 @@ SCRIPTS_DIR = PLUGIN_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from prompt_prefix import AUTO_OVER_WORDS, SETTINGS_VERSION, auto_over_words, migrate_settings  # noqa: E402
+from prompt_prefix import AUTO_MAX_WORDS, AUTO_OVER_WORDS, SETTINGS_VERSION, auto_max_words, auto_over_words, migrate_settings  # noqa: E402
 from skill_router import (  # noqa: E402
     LEVEL_RANK,
     analyze_session_turn,
@@ -185,11 +185,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # P2-273 (owner, 24 Nov): a plain prompt of more than this many words is re-prompted without a prefix, in
     # Antigravity and in Claude Code alike (scripts/prompt_prefix.py wants_auto_rewrite). 0 turns the rule off.
     "autoRewriteOverWords": AUTO_OVER_WORDS,
+    # P2-307 (owner, 8 Dec): above this many words a plain prompt is not rewritten either (most likely pasted); 0 = none.
+    "autoRewriteMaxWords": AUTO_MAX_WORDS,
     # P2-272 (canon): Claude Code's prompt hook never uses agy or Gemini. "words" (default, P2-273) rewrites rp: / rp-*:
     # / :re-prompt / :rp messages and plain messages above autoRewriteOverWords words; "prefix" only the prefixed ones;
     # "always" also rewrites messages of 40+ characters; "never" turns it off.
     "claudeCodeRewrite": "words",
-    "claudeCodeProvider": "offline_template",
+    # P2-307 (owner, 8 Dec): Claude itself rewrites the owner's messages in Claude Code (claude -p on Haiku, about 5 s);
+    # the local template takes over when claude is missing or fails. claudeHookModel: the model for that call.
+    "claudeCodeProvider": "claude_cli",
+    "claudeHookModel": "haiku",
     # P2-273 (owner: "quiet AST Graphify"): the graph updates silently; adding graph context to every Antigravity turn
     # (bin/wk-graph-hook.py PreInvocation) is opt-in.
     "graphTurnContext": False,
@@ -398,8 +403,10 @@ class RePromptStore:
                 "enableSkillRouting": bool(s.get("enableSkillRouting", True)),
                 "hookAutoAll": bool(s.get("hookAutoAll", False)),
                 "autoRewriteOverWords": auto_over_words(s.get("autoRewriteOverWords")),
+                "autoRewriteMaxWords": auto_max_words(s.get("autoRewriteMaxWords")),
                 "claudeCodeRewrite": str(s.get("claudeCodeRewrite") or "words"),
-                "claudeCodeProvider": str(s.get("claudeCodeProvider") or "offline_template"),
+                "claudeCodeProvider": str(s.get("claudeCodeProvider") or "claude_cli"),
+                "claudeHookModel": str(s.get("claudeHookModel") or "haiku"),
                 "graphTurnContext": s.get("graphTurnContext") is True,
             }
 
@@ -437,6 +444,10 @@ class RePromptStore:
                 current["graphTurnContext"] = updates["graphTurnContext"] is True
             if "autoRewriteOverWords" in updates:
                 current["autoRewriteOverWords"] = min(500, auto_over_words(updates["autoRewriteOverWords"]))
+            if "autoRewriteMaxWords" in updates:
+                current["autoRewriteMaxWords"] = min(2000, auto_max_words(updates["autoRewriteMaxWords"]))
+            if "claudeHookModel" in updates:
+                current["claudeHookModel"] = re.sub(r"[^A-Za-z0-9._:-]", "", str(updates["claudeHookModel"] or ""))[:60] or "haiku"
             if str(updates.get("claudeCodeRewrite") or "").strip().lower() in CLAUDE_CODE_REWRITE_MODES:
                 current["claudeCodeRewrite"] = str(updates["claudeCodeRewrite"]).strip().lower()
             if str(updates.get("claudeCodeProvider") or "").strip().lower() in CLAUDE_CODE_PROVIDERS:
@@ -649,9 +660,9 @@ def build_system_prompt(target: str, mode: str, has_active_skills: bool = False)
         else ""
     )
     heading_list = (
-        "`## Goal`, `## Skills to Load`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`"
+        "`## Goal`, `## Skills to Load`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`, `## Budget`"
         if has_active_skills
-        else "`## Goal`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`"
+        else "`## Goal`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`, `## Budget`"
     )
     return (
         "SYSTEM OVERRIDE: You are Re-Prompt, a deterministic prompt-engineering transformation "
@@ -677,6 +688,10 @@ def build_system_prompt(target: str, mode: str, has_active_skills: bool = False)
         f"{skill_rule}"
         f"- Structure `rewritten_prompt` using clean Markdown headings ({heading_list}) — omit `## Context & Scope` only in "
         "`concise` mode if unnecessary.\n"
+        "- `## Budget`: one or two lines naming the smallest effort that still gives a complete, correct result: "
+        "S (a direct edit, one narrow test, no helpers, no review), M (direct work or one focused helper, the area's "
+        "tests, a review only for customer-facing work) or L (a plan first, at most three helpers, the full suites); "
+        "say what to skip. Never pad it: the aim is the best result for the least spend.\n"
         "- Do NOT execute tools, read files, or answer the prompt yourself — ONLY rewrite it.\n"
         "- Output ONLY a single valid JSON object (no markdown preamble or postscript) with this exact schema:\n"
         "{\n"
@@ -823,6 +838,22 @@ def parse_rewrite_response(raw_text: str, original_prompt: str = "") -> dict[str
     }
 
 
+# P2-307: the local template's budget guess (the model providers write their own from the system prompt).
+BUDGET_L_WORDS = ("design", "security", "payment", "architecture", "migrat", "release", "deploy", "customer", "legal", "review", "redesign")
+BUDGET_M_WORDS = ("feature", "refactor", "test", "page", "flow", "api", "endpoint", "component", "integrat", "upgrade", "setting")
+
+
+def offline_budget_line(rough_prompt: str, requirements: list) -> str:
+    """One line: the smallest effort (S, M or L) that should still give a complete result, and what to skip."""
+    low = str(rough_prompt or "").lower()
+    n = len(requirements or [])
+    if n >= 4 or any(w in low for w in BUDGET_L_WORDS):
+        return "- L: plan first; at most three helpers; the area's full suites and one fresh review. Skip nothing that reaches customers."
+    if n >= 2 or any(w in low for w in BUDGET_M_WORDS):
+        return "- M: direct work or one focused helper; the narrowest test, then the area's tests; a review only if customer-facing. No broad reads."
+    return "- S: a direct edit, one narrow test, no helpers, no review. Read only the files named."
+
+
 def offline_rewrite(
     rough_prompt: str,
     target: str = "antigravity",
@@ -893,6 +924,7 @@ def offline_rewrite(
         f"## Requirements\n{req_bullets}",
         "## Constraints & Edge Cases\n" + "\n".join(f"- {c}" for c in extra_constraints),
         "## Verification\n" + "\n".join(f"- {v}" for v in verify_steps),
+        "## Budget\n" + offline_budget_line(rough_prompt, requirements),
     ])
     if refinement == "detailed" or mode == "deep_spec":
         insert_idx = 4 if active_skills else 3

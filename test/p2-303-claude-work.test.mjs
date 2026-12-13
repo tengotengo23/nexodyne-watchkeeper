@@ -663,3 +663,11 @@ test('the installer makes the briefs folder, private', () => {
   assert.ok(skill.includes(`"${lib.findNode()}" "${path.join(ROOT, 'bin')}/wk-claude.mjs" run --file '${process.env.WK_HOME}/claude-briefs/<short-name>.md' --project '<project folder>'`));
   assert.ok(!/\{\{[A-Z_]+\}\}/.test(skill));
 });
+
+// P2-356 (review N6): the claude-work skill now starts a brief with "**Objective**:". The label is not what the job is about.
+test('P2-356: a brief that starts with "**Objective**:" names the job after what it asks', () => {
+  const s = sandbox();
+  const r = run(s, ['run', '--file', s.brief('- **Objective**: add a print button to the invoice page.\n- **Verification Gate**: the tests pass.\n', 'objective.md'), '--project', s.proj]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(s.ids()[0], /^\d{8}-\d{6}-add-a-print-button-to-the/);
+});

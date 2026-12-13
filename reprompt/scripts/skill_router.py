@@ -1423,7 +1423,7 @@ def inject_skill_directives(
     judgment: dict[str, Any],
     target_provider: str = "auto",
 ) -> str:
-    """Embed ## Skill Directives (Auto-Selected) cleanly after ## Goal or at prompt top."""
+    """Embed ## Skill Directives (Auto-Selected) cleanly after ## Objective (or the older ## Goal) or at prompt top."""
     block = format_skill_directives(judgment, target_provider=target_provider)
     if not block:
         return prompt_text
@@ -1433,7 +1433,7 @@ def inject_skill_directives(
         return block
 
     goal_match = re.search(
-        r"^##\s+Goal\b.*?(?=\n##\s+|\Z)",
+        r"^##\s+(?:Objective|Goal)\b.*?(?=\n##\s+|\Z)",
         cleaned,
         flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
     )

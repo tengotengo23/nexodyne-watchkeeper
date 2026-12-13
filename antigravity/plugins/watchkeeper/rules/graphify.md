@@ -1,6 +1,6 @@
 ---
-trigger: always_on
-description: Consult the graphify knowledge graph at graphify-out/ for codebase and architecture questions.
+trigger: model_decision
+description: Read before the first codebase or architecture question in a project that has graphify-out/graph.json. The graphify commands (query, path, explain, section), the wiki, the report and when to update the graph.
 ---
 
 ## graphify

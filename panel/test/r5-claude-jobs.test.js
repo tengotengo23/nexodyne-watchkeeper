@@ -176,7 +176,12 @@ test('order, kind, done-test, cost, model, turns, result and a title from the br
     { 'brief.md': 'Translate the help page into Spanish.' });
   job('20261207-130200-upkeep', { status: 'running', from: 'engine', kind: 'upkeep', order: 7, steps: 4, last_step: 'Reading the README', preview: 'Brief the team: tidy the logs' });
   job('20261207-130300-plain', { status: 'running', from: 'someone', order: '../x', kind: 'other', model: 'opus' });
+  // P2-356: the claude-work skill starts a brief with "**Objective**:"; the label is not part of the title
+  job('20261207-130400-objective', { status: 'running', from: 'gemini' }, { 'brief.md': '- **Objective**: add a print button to the invoice page\n- **Target Files/Symbols**: `src/invoice.js`' });
+  job('20261207-130500-heading', { status: 'running', from: 'gemini' }, { 'brief.md': '## Objective\nObjective tests for the sign-up form\n' });
   const by = byId(D.readClaudeJobs(WK, { now: NOW }));
+  assert.equal(by['20261207-130400-objective'].title, 'add a print button to the invoice page');
+  assert.equal(by['20261207-130500-heading'].title, 'Objective tests for the sign-up form', 'only a label is dropped, not a first word');
   const e = by['20261207-130000-engine-task'];
   assert.equal(e.from, 'engine');
   assert.equal(e.order, 'W-12');

@@ -1,24 +1,23 @@
 ---
 trigger: always_on
+description: Re-Prompt in every conversation. The rp: and raw: prefixes and the Skill Directives protocol.
 ---
 
-# Re-Prompt & Dynamic Skill Routing
+# Re-Prompt and skill directives
 
-This plugin normalizes rough prompts, selects specialist skills on demand, and integrates Graphify workspace context while honoring Watchkeeper guards and the `~/.wk/KILL` switch.
+Re-Prompt restates a rough prompt as the contract of the protocol rule. It selects specialist skills on demand and adds Graphify context. It honours the Watchkeeper guard and the `~/.wk/KILL` switch.
 
-## Inline Prompt Prefixes & Raw Bypass
+## Prefixes
 
-- Explicit prefixes force immediate prompt normalization before execution:
-  - `rp:` (balanced specification), `rp-spec:` (deep spec), `rp-bug:` (root-cause & fix plan), `rp-refactor:` (architecture & clean diff), `rp-concise:` (tight actionable brief).
-- Automatic rule (owner, 24 Nov 2026): a plain prompt of **more than 30 words** is re-prompted without a prefix, in Antigravity and in Claude Code alike. 30 words or fewer stay exactly as typed. Chinese and Japanese characters count one word each. Slash commands, task reports and already-rewritten text are never re-prompted. Setting: `autoRewriteOverWords` (30; 0 turns the rule off).
-- Prefix with `raw:` or `rp-raw:` (or `:raw `) to pass any prompt through untouched, whatever its length (skipping rewrite injection and skill auto-routing for that turn).
-- Rewriting every prompt (`hookAutoAll`) is an opt-in switch and is off by default.
-- Explicit skill overrides can be written inline: `+skill:<name>` or `@skill:<name>` force-loads a matching skill, and `-skill:<name>` suppresses a skill.
+- A message that starts with `rp:`, `rp-spec:`, `rp-bug:`, `rp-refactor:` or `rp-concise:` asks for the contract first. When no `[Re-Prompt]` contract came with it, restate it yourself in that mode.
+- A message that starts with `raw:`, `rp-raw:` or `:raw ` is final. Take it exactly as typed, with no contract and no skill routing.
+- `+skill:<name>` or `@skill:<name>` in a message loads that skill. `-skill:<name>` keeps it out.
+- The re-prompt-prefixes rule has the word window, the settings and the modes. Read it when the owner asks how Re-Prompt works.
 
-## Dynamic Skill Vault Protocol (`## Skill Directives (Auto-Selected)`)
+## Skill directives (`## Skill Directives (Auto-Selected)`)
 
-When a prompt or hook output contains `## Skill Directives (Auto-Selected)`:
-1. **`Load` directives (max 1-2 skills):** Read only the named `SKILL.md` path(s) with `read_file` and apply their checklist/constraints carefully. Never bulk-read unrelated skills or browse entire skill repositories.
-2. **`Keep Active` directives:** Continue following already-loaded relevant skills without re-reading them unless a specific reference file is needed.
-3. **`Unload` directives:** Drop stale domain instructions that no longer apply to the current turn.
-4. **Watchkeeper boundaries prevail:** Never override `~/.wk/KILL`, Watchkeeper path/secret/push restrictions, or `quarantine` no-tools restrictions.
+When a prompt or a hook output contains `## Skill Directives (Auto-Selected)`:
+1. **`Load`** (one or two skills): read only the named `SKILL.md` path and apply it. Never bulk-read other skills or browse a skill repository.
+2. **`Keep Active`**: continue to follow the loaded skill. Read it again only when you need one of its reference files.
+3. **`Unload`**: drop the instructions of a skill that no longer applies to this turn.
+4. **Watchkeeper boundaries prevail.** Never override `~/.wk/KILL`, the Watchkeeper path, secret and push restrictions, or the `quarantine` no-tools restriction.

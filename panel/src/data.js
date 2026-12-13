@@ -1513,8 +1513,8 @@ const RUNNER_GONE = 'the job runner is gone (the computer restarted, or the proc
 const RUNNER_YOUNG_MS = 120000;   // as wk-claude's view(): a job without a runner is young for 2 minutes
 const MAX_CLAUDE_JOBS = 10, MAX_MERGED_JOBS = 16;
 const msOf = v => { const x = typeof v === 'number' ? v : Date.parse(typeof v === 'string' ? v : ''); return Number.isFinite(x) && x > 0 ? x : 0; };
-// a brief's first line that says something: no list or heading marks, no "Goal:" label and no bare "# Brief" heading
-const titleLine = s => oneLine(String(s == null ? '' : s).replace(/\*\*|__|`/g, '')).replace(/^[#>*\s-]*(?:(?:goal|brief|task)\s*(?::|$))?\s*/i, '');
+// a brief's first line that says something: no list or heading marks, no "Objective:" or "Goal:" label and no bare "# Brief" heading
+const titleLine = s => oneLine(String(s == null ? '' : s).replace(/\*\*|__|`/g, '')).replace(/^[#>*\s-]*(?:(?:objective|goal|brief|task)\s*(?::|$))?\s*/i, '');
 const briefTitle = text => String(text || '').split('\n').map(titleLine).find(l => /[a-z0-9]/i.test(l)) || '';
 function readStart(file, n = 2048) { try { return readHeadTail(file, n).head; } catch { return ''; } }
 const endDot = s => (s && !/[.!?:]$/.test(s) ? s + '.' : s);

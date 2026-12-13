@@ -6,8 +6,10 @@
 // Watchkeeper's rules apply only to the conversations that do Watchkeeper work: from the first call that runs a
 // Watchkeeper script (wk-task, wk-suggest, wk-state, wk-ask-claude, wk-ask, wk-keys), names the data folder, or has a cwd, workspace or
 // path in it, until the conversation ends. That call marks the conversation in <data>/gemini/guarded.jsonl and meets the
-// rules itself. Without a conversationId, each call is judged alone. Your own chats are not changed: no rule, no kill
-// switch, no log, only the pass decision below.
+// rules itself. Without a conversationId, each call is judged alone. Your own chats get none of those rules: no kill
+// switch, no log, only the pass decision below. Two things hold in every conversation since P2-356: the edit rules
+// (editGate in lib.mjs) refuse a whole-file rewrite of a large file for a local change and a comment line in place of
+// code, and a command that destroys work asks you first (force_ask), under Turbo too.
 // Out: {"decision":"deny","reason":"..."} when wk-guard blocks. Otherwise the pass decision:
 //   allow: Antigravity runs the call without asking you. ask: Antigravity asks you first; an unattended run (the hourly
 //   automation) then refuses the call.
@@ -24,7 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { gates, glob2re, touchTaskHeartbeat } from './lib.mjs';
+import { gates, glob2re, touchTaskHeartbeat, editGate, destructiveCommand } from './lib.mjs';
 import { keyGuard } from './api-drive-lib.mjs';
 import { detectPass, commandGrantFor, readCommand, nodeChange, GRANT_TABLE, matchSub, forbiddenFlag } from './antigravity-lib.mjs';
 
@@ -87,10 +89,11 @@ export function toGuard(ev) {
     case 'write_to_file':
     case 'write_file': return t('Write', { file_path: file || '', content: pick(args, ['CodeContent', 'Content', 'content']) || '' });
     case 'replace_file_content':
-    case 'edit_file': return t('Edit', { file_path: file || '', new_string: pick(args, ['ReplacementContent', 'Replacement', 'new_string']) || '' });
+    case 'edit_file': { const was = pick(args, ['TargetContent', 'Target', 'old_string']);   // P2-356: the replaced text, for the edit rules only
+      return t('Edit', { file_path: file || '', new_string: pick(args, ['ReplacementContent', 'Replacement', 'new_string']) || '', ...(was !== undefined ? { old_string: was } : {}) }); }
     case 'multi_replace_file_content': {
       const chunks = Array.isArray(args.ReplacementChunks) ? args.ReplacementChunks : [];
-      return t('MultiEdit', { file_path: file || '', edits: chunks.map(c => ({ new_string: c && typeof c === 'object' ? String(c.ReplacementContent ?? '') : String(c) })) });
+      return t('MultiEdit', { file_path: file || '', edits: chunks.map(c => ({ new_string: c && typeof c === 'object' ? String(c.ReplacementContent ?? '') : String(c), ...(c && typeof c === 'object' && typeof c.TargetContent === 'string' ? { old_string: c.TargetContent } : {}) })) });
     }
     case 'list_dir': return t('LS', { path: pick(args, ['DirectoryPath', 'SearchPath', 'path']) || '' });
     case 'grep_search': return t('Grep', { pattern: pick(args, ['Query', 'pattern']) || '', path: pick(args, ['SearchPath', 'SearchDirectory', 'DirectoryPath', 'path']) || '' });
@@ -459,6 +462,8 @@ export function main(raw) {
   { const kt = keyTouch(callOf(ev), g.cwd); if (kt) return deny(`watchkeeper blocked (keys): ${kt === 'the command' ? 'the command names' : 'the call touches'} the API key folder. The AI never reads the keys; ask the other model with wk-ask.`); }
   // P2-278 (the review's M1, M3, S2, S5): one rule set with the Claude Code guard
   { const kg = keyGuard({ tool: g.tool_name, input: g.tool_input, cwd: g.cwd, paths: pathsIn(callOf(ev).args) }); if (kg) return deny('watchkeeper blocked (keys): ' + kg); }
+  // P2-356: the two edit rules hold in every conversation, your own chats too (editGate in bin/lib.mjs; it reads no policy)
+  { const eg = editGate(g.tool_name, g.tool_input, g.cwd); if (eg) return deny('watchkeeper blocked (edit): ' + eg); }
   {
     const call = callOf(ev), conv = convOf(ev), work = isWkWork(ev, call, g.cwd);
     let guarded = work;
@@ -469,7 +474,13 @@ export function main(raw) {
         guarded = true;
       }
     }
-    if (!guarded) return say(pass(machinePass() || detectPass().pass, call));   // your own chat: no Watchkeeper rule at all
+    if (!guarded) {
+      // your own chat: none of Watchkeeper's work rules, no kill switch, no log. Since P2-356 a command that destroys work
+      // (a hard reset, git clean -f, a forced push, branch -D, rm -r of / or the home folder) asks you first, under Turbo too.
+      // (In a Watchkeeper conversation the shared guard refuses the same commands: destructiveCommand in wk-guard.mjs.)
+      if (g.tool_name === 'Bash' && destructiveCommand(g.tool_input.command)) return say({ decision: 'force_ask', reason: 'Watchkeeper: this command can destroy work (a hard reset, a clean, a forced push, a branch delete or a delete of a whole folder tree). It runs only when you allow it.' });
+      return say(pass(machinePass() || detectPass().pass, call));
+    }
   }
   try { logNodeChange(); } catch {}   // a note only: never blocks, never grants
   if (!g.tool_name) return deny('Watchkeeper got a tool call without a name, so it refused it.');

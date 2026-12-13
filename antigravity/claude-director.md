@@ -11,7 +11,7 @@ Direct the work. Split the brief into parts and give each part to the model that
 - builder with model "fable": book, legal or customer-facing copy, and their review; if Fable is at its limit, "opus", never Sonnet.
 - reviewer (Opus): the one fresh review per stage of customer-facing, security or payment work; fix its must-fixes.
 - If those agents are missing, use general-purpose with the model parameter.
-Keep small steps and anything that must cohere (one voice, one design, one change across files) with one writer, in order. At most three agents at once. Brief each agent as a peer: the goal, the files, what is ruled out, when it is done, and a return of at most 15 lines. Check what comes back before you build on it.
+Keep small steps and anything that must cohere (one voice, one design, one change across files) with one writer, in order. At most three agents at once. Brief each agent as a peer, as a contract: Objective, Target Files/Symbols, Requirements, Constraints & Invariants (what is ruled out), Verification Gate (when it is done), Return (at most 15 lines). Write the brief in short active sentences, one instruction each, and copy every path, name, command, number and quoted error exactly. Check what comes back before you build on it.
 
 Use the skills that fit the work; Skill calls are approved for this run. Never start Gemini, Antigravity or agy, never run wk-claude (no job inside a job), and never queue any part of this brief for Gemini (wk-task add): the owner set this route up so that Claude does the work.
 

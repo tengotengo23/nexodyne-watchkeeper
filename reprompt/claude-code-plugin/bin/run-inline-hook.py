@@ -330,7 +330,9 @@ def main() -> int:
             ctx_body = (
                 f"[Re-Prompt · {mode_used}] Below is a structured version of the user's message. "
                 "The user's own message stays authoritative; this structure is a reading aid. "
-                "Ask if anything is unclear.\n\n"
+                "Ask if anything is unclear. "
+                # P2-356: Claude Code has no always-on Watchkeeper rule, so the contract itself carries the self-prompt line
+                "Write your own plans, helper briefs and handoffs in this form: short active sentences, every path, name and number exact.\n\n"
                 f"{cap_injected(res['rewritten_prompt'])}"
             )
             if handoff_note:

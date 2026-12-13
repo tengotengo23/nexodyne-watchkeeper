@@ -104,7 +104,7 @@ MODES: dict[str, dict[str, str]] = {
         "label": "Balanced",
         "guidance": (
             "Produce a clear, well-proportioned specification with concise sections: "
-            "Goal, Context & Scope, Requirements, Constraints & Edge Cases, and Verification."
+            "Objective, Target Files/Symbols, Requirements, Constraints & Invariants, and Verification Gate."
         ),
     },
     "deep_spec": {
@@ -145,8 +145,8 @@ MODES: dict[str, dict[str, str]] = {
 REFINEMENTS: dict[str, str] = {
     "shorter": "Condense the rewritten prompt by ~35-45% while preserving every critical requirement, constraint, and verification step.",
     "detailed": "Expand the rewritten prompt with more concrete implementation guidance, edge cases, failure modes, and acceptance checks without inventing nonexistent files.",
-    "edge_cases": "Strengthen the Constraints & Edge Cases section to explicitly call out boundary conditions, error states, concurrency/platform pitfalls, and invalid inputs.",
-    "add_tests": "Enhance the Verification section with specific unit, integration, and manual/end-to-end test cases the AI should write and run.",
+    "edge_cases": "Strengthen the Constraints & Invariants section to explicitly call out boundary conditions, error states, concurrency/platform pitfalls, and invalid inputs.",
+    "add_tests": "Enhance the Verification Gate section with specific unit, integration, and manual/end-to-end test cases the AI should write and run.",
 }
 
 # P2-272: providers the Claude Code hook may use. agy, "auto" and the Gemini API are never
@@ -639,7 +639,7 @@ def ensure_skills_section(rewritten_prompt: str, active_skills: list[dict[str, A
         flags=re.DOTALL | re.IGNORECASE,
     ).strip()
 
-    goal_match = re.search(r"^##\s+Goal\b.*?(?=\n##\s+|\Z)", cleaned, flags=re.DOTALL | re.MULTILINE | re.IGNORECASE)
+    goal_match = re.search(r"^##\s+(?:Objective|Goal)\b.*?(?=\n##\s+|\Z)", cleaned, flags=re.DOTALL | re.MULTILINE | re.IGNORECASE)
     if goal_match:
         idx = goal_match.end()
         before = cleaned[:idx].rstrip()
@@ -654,15 +654,15 @@ def build_system_prompt(target: str, mode: str, has_active_skills: bool = False)
     m_info = MODES.get(mode, MODES["balanced"])
     skill_rule = (
         "- ACTIVE SKILLS: Because `<ACTIVE_SKILLS>` is provided, include a compact `## Skills to Load` "
-        "section right after `## Goal` listing ONLY those exact skill names, domains, and verbatim local `SKILL.md` paths "
+        "section right after `## Objective` listing ONLY those exact skill names, domains, and verbatim local `SKILL.md` paths "
         "(instructing the agent to read them on demand before executing). Never alter or invent skill paths.\n"
         if has_active_skills
         else ""
     )
     heading_list = (
-        "`## Goal`, `## Skills to Load`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`, `## Budget`"
+        "`## Objective`, `## Skills to Load`, `## Target Files/Symbols`, `## Requirements`, `## Constraints & Invariants`, `## Verification Gate`, `## Budget`"
         if has_active_skills
-        else "`## Goal`, `## Context & Scope`, `## Requirements`, `## Constraints & Edge Cases`, `## Verification`, `## Budget`"
+        else "`## Objective`, `## Target Files/Symbols`, `## Requirements`, `## Constraints & Invariants`, `## Verification Gate`, `## Budget`"
     )
     return (
         "SYSTEM OVERRIDE: You are Re-Prompt, a deterministic prompt-engineering transformation "
@@ -685,8 +685,20 @@ def build_system_prompt(target: str, mode: str, has_active_skills: bool = False)
         "not present in `<ROUGH_PROMPT>` or `<WORKSPACE_CONTEXT>`. Use generic phrasing (e.g., 'the relevant module') "
         "when exact paths are unknown.\n"
         "- Preserve every explicit user requirement, constraint, technology choice, and preference.\n"
+        "- 80/20 FORM (P2-356): write about 80% of `rewritten_prompt` as Simplified Technical English in the manner "
+        "of ASD-STE100: active voice with the actor named; one instruction or one verifiable claim per sentence; at "
+        "most 20 words in an instruction and 25 in a description; one term for one concept; no preamble, praise, "
+        "restatement or closing summary. Spend the other 20% on precision, written in full: exact file paths, "
+        "signatures, invariants, trust-boundary checks, failure modes, edge cases and trade-offs. Never drop a fact, "
+        "a condition, a command or an uncertainty qualifier to save words. In another language keep the same "
+        "sentence rules.\n"
+        "- LITERALS: copy every file path, symbol, command, flag, number, version, URL and quoted text of "
+        "`<ROUGH_PROMPT>` character for character. List the paths and symbols under `## Target Files/Symbols`; when "
+        "the prompt names none, write `None named: locate them before editing.` there.\n"
+        "- `## Verification Gate`: name the command or the observable result that proves the work, never a vague "
+        "wish; when the prompt gives none, name the narrowest check that fits.\n"
         f"{skill_rule}"
-        f"- Structure `rewritten_prompt` using clean Markdown headings ({heading_list}) — omit `## Context & Scope` only in "
+        f"- Structure `rewritten_prompt` using clean Markdown headings ({heading_list}) — omit `## Target Files/Symbols` only in "
         "`concise` mode if unnecessary.\n"
         "- `## Budget`: one or two lines naming the smallest effort that still gives a complete, correct result: "
         "S (a direct edit, one narrow test, no helpers, no review), M (direct work or one focused helper, the area's "
@@ -816,7 +828,7 @@ def parse_rewrite_response(raw_text: str, original_prompt: str = "") -> dict[str
             else []
         )
         if not improvements:
-            improvements = ["Clear Goal", "Actionable Requirements", "Verification Steps"]
+            improvements = ["Clear Objective", "Actionable Requirements", "Verification Gate"]
         return {
             "rewritten_prompt": rewritten,
             "summary": summary,
@@ -843,6 +855,163 @@ BUDGET_L_WORDS = ("design", "security", "payment", "architecture", "migrat", "re
 BUDGET_M_WORDS = ("feature", "refactor", "test", "page", "flow", "api", "endpoint", "component", "integrat", "upgrade", "setting")
 
 
+# ── P2-356: the 80/20 contract's fixed checks ──────────────────────────────────────────────────────────────────
+# A rewrite may reword the request; it may never lose what the user named. extract_literals() lists the file paths,
+# code spans, quoted text, URLs, flags, identifiers and numbers of the prompt; guard_literals() puts back, word for
+# word, each one the rewrite dropped. Both are plain regular expressions: no model call, the same answer every time.
+# panel/src/reprompt-literals.js is the same table in JavaScript; test/fixtures/reprompt-literal-vectors.json keeps
+# the two in step (re.ASCII here because JavaScript's \w, \d and \b are ASCII).
+_LIT_MAX = 40
+_LIT_SCAN_MAX = 20_000        # the finder reads this much of a prompt; a longer one is a paste, not a request
+_LIT_EXT = (
+    r"(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|json|jsonl|md|mdx|yml|yaml|toml|sh|zsh|bash|html|htm|css|scss|sql|go|rs|java|kt|"
+    r"swift|c|h|cc|cpp|hpp|cs|rb|php|txt|lock|env|cfg|conf|ini|xml|csv|tsv|plist|gradle|vue|svelte|ipynb|pdf|png|jpg|svg|log)"
+)
+_A = re.ASCII
+_LIT_PATTERNS: list[tuple[str, "re.Pattern[str]", int]] = [
+    ("code", re.compile(r"`([^`\n]{1,200})`"), 1),
+    ("quote", re.compile(r"[\"“„«]([^\"“”„«»\n]{2,200})[\"”“»]"), 1),
+    ("url", re.compile(r"\bhttps?://[^\s<>\"'`)\]]+", _A), 0),
+    ("path", re.compile(r"(?<![\w/.~-])(?:~|\.{1,2}|\$\{?[A-Z_][A-Z0-9_]*\}?)?/(?:[\w.@+-]+/)*[\w.@+-]+", _A), 0),
+    ("path", re.compile(r"(?<![\w/.@+-])(?:[\w.@+-]+/)+[\w.@+-]*\.[A-Za-z0-9]{1,8}\b", _A), 0),
+    ("path", re.compile(r"(?<![\w/.@+-])(?:[\w@+-]+/){2,}[\w.@+-]+", _A), 0),
+    ("file", re.compile(r"(?<![\w/.@+-])[\w@+-][\w.@+-]*\." + _LIT_EXT + r"\b", _A), 0),
+    ("file", re.compile(r"(?<![\w/.-])\.[A-Za-z][\w-]*(?:\.[\w-]+)*", _A), 0),
+    ("flag", re.compile(r"(?<![\w-])--[a-z][\w-]+(?:=[^\s,;]+)?", _A), 0),
+    ("env", re.compile(r"\$\{?[A-Z_][A-Z0-9_]{2,}\}?", _A), 0),
+    ("call", re.compile(r"(?:(?<![\w.])|(?<=[^\w.]\.)|(?<=^\.))[A-Za-z_][\w.]*\(\)", _A), 0),
+    ("ident", re.compile(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", _A), 0),
+    ("ident", re.compile(r"\b[A-Za-z]+_[A-Za-z0-9_]+\b", _A), 0),
+    ("ident", re.compile(r"\b[a-z]+[A-Z][A-Za-z0-9]*\b", _A), 0),
+    ("ident", re.compile(r"\bE[A-Z]{4,}\b|\b(?:TS|CS|LNK|E)\d{3,5}\b", _A), 0),
+    ("name", re.compile(r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b", _A), 0),
+    ("number", re.compile(r"(?<![\w.])v?\d+(?:[.,:/]\d+)*[A-Za-z%]*", _A), 0),
+]
+# Each pattern starts once in a run of its own characters (the lookbehinds), so a long `a.a.a.` or `@a@a@a` costs
+# one pass, not one pass for each character.
+# Abbreviations and everyday product names: words, not symbols.
+_LIT_STOP = {
+    "e.g", "i.e", "a.m", "p.m", "u.s", "u.k", "etc", "vs", "iphone", "ipad", "ios", "ipados", "macos", "imac", "icloud", "ebay",
+    "javascript", "typescript", "github", "gitlab", "youtube", "paypal", "wordpress", "linkedin", "whatsapp", "openai", "chatgpt",
+}
+_LIT_TRIM = {"path": ".,;:!?", "url": ".,;:!?", "file": ".,;:!?", "ident": ".,;:!?", "call": ".,;:!?", "number": ".,"}
+_LIT_LIST_KINDS = ("code", "path", "file", "url", "flag", "env", "call", "ident")   # what a Target Files/Symbols list names
+
+
+def _lit_is_list_mark(src: str, start: int, end: int) -> bool:
+    """`1.` or `2)` that numbers a list is not a figure of the request."""
+    if end - start > 2 or not src[start:end].isdigit():
+        return False
+    nxt = src[end:end + 1]
+    line = src[src.rfind("\n", 0, start) + 1:start]
+    if nxt == ")":
+        return line.rfind("(") <= line.rfind(")")          # `2) next step`, not the end of `(was 80)`
+    return nxt == "." and not line.strip() and src[end + 1:end + 2] in (" ", "\t")
+
+
+def extract_literals(text: str, with_kind: bool = False) -> list[Any]:
+    """The prompt's literals in order of first appearance. A match that lies inside a longer one is part of it."""
+    src = str(text or "")[:_LIT_SCAN_MAX]
+    spans: list[tuple[int, int, str, str]] = []
+    for pat_kind, pat, group in _LIT_PATTERNS:
+        for m in pat.finditer(src):
+            kind = pat_kind
+            lit = m.group(group).strip().rstrip(_LIT_TRIM.get(kind, ""))
+            if not lit or (len(lit) < 2 and kind != "number") or lit.lower() in _LIT_STOP:
+                continue
+            start = m.start(group)
+            if kind == "path" and re.fullmatch(r"[\d/.,:]+", lit):
+                kind = "number"                                   # a date such as 2026/12/13 is a figure, not a file
+            if kind == "number" and _lit_is_list_mark(src, start, start + len(lit)):
+                continue
+            spans.append((start, start + len(lit), kind, lit))
+    spans.sort(key=lambda t: (t[0], t[0] - t[1]))
+    kept: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    covered = 0
+    for start, end, kind, lit in spans:
+        if start < covered:
+            continue
+        covered = end
+        if lit not in seen:
+            seen.add(lit)
+            kept.append((kind, lit))
+    kept = kept[:_LIT_MAX]
+    return kept if with_kind else [lit for _, lit in kept]
+
+
+def _lit_present(kind: str, lit: str, text: str) -> bool:
+    """True when the text has the literal as a whole token: `20` is not in `200ms`, `src/app.js` not in `src/app.json`,
+    `.env` not in `.env.local`, `--force` not in `--force-with-lease`. A doubt counts as missing: the guard repeats it."""
+    if kind == "number":
+        return re.search(r"(?<![\w.])" + re.escape(lit) + r"(?![\w])", text, _A) is not None
+    return re.search(r"(?<![\w/.~-])" + re.escape(lit) + r"(?![\w/]|-[\w-]|\.\w)", text, _A) is not None   # `app.js-ში` (a Georgian case ending) still has `app.js`
+
+
+def _lit_fmt(lit: str) -> str:
+    return f'"{lit}"' if "`" in lit else f"`{lit}`"
+
+
+def _cap_first(s: str) -> str:
+    """A capital for a plain lower-case first word only, so an identifier, a path or a flag is never changed.
+    Georgian has no sentence capitals: its letters stay as written."""
+    m = re.match(r"[^\W\d_]+(?=[\s,:;!?]|$)", s or "")
+    if not m or not m.group(0).islower() or "\u10d0" <= s[0] <= "\u10ff":
+        return s or ""
+    return s[0].upper() + s[1:]
+
+
+def _clean_clause(clause: str) -> str:
+    """A clause without list marks and end punctuation; a leading `--flag`, `.env` or `./path` keeps its first characters."""
+    c = re.sub(r"^[\s,]*(?:[-*•]\s+)?", "", str(clause or ""))
+    return re.sub(r"[\s.,;-]+$", "", c)
+
+
+_TARGET_SECTION_RE = re.compile(r"^##\s+Target Files/Symbols\b.*?(?=\n##\s+|\Z)", re.DOTALL | re.MULTILINE | re.IGNORECASE)
+_OBJECTIVE_SECTION_RE = re.compile(r"^##\s+(?:Objective|Goal)\b.*?(?=\n##\s+|\Z)", re.DOTALL | re.MULTILINE | re.IGNORECASE)
+
+
+def guard_literals(original: str, rewritten: str) -> dict[str, Any]:
+    """Return the rewrite with every dropped literal put back under `## Target Files/Symbols`, and the count.
+    A rewrite without that section gets it straight after the Objective (first, when there is none): the place the
+    contract gives it, and one the hooks' 4,000-character cut of a long rewrite does not reach."""
+    lits = extract_literals(original, with_kind=True)
+    text = str(rewritten or "")
+    missing = [lit for kind, lit in lits if not _lit_present(kind, lit, text)]
+    if missing:
+        block = "Verbatim from the user (keep exactly):\n" + "\n".join(f"- {_lit_fmt(lit)}" for lit in missing)
+        m = _TARGET_SECTION_RE.search(text)
+        if m:
+            rest = text[m.end():]   # "" or the next heading with its newline: keep a blank line before it
+            text = text[: m.end()].rstrip() + "\n" + block + ("\n" + rest if rest else "")
+        else:
+            section = "## Target Files/Symbols\n" + block
+            o = _OBJECTIVE_SECTION_RE.search(text)
+            head, tail = (text[: o.end()].rstrip(), text[o.end():].strip()) if o else ("", text.strip())
+            text = "\n\n".join(part for part in (head, section, tail) if part)
+    return {"text": text, "found": len(lits), "restored": missing}
+
+
+def ste_report(text: str) -> dict[str, int]:
+    """Count the contract's sentences and those over 20 words (a code span counts as one word). A measure, not a gate."""
+    body = re.sub(r"`[^`\n]*`", "CODE", str(text or ""))
+    sentences = 0
+    over = 0
+    longest = 0
+    for line in body.splitlines():
+        line = re.sub(r"^\s*(?:[-*•]|\d+\.)\s+", "", line).strip()
+        if not line or line.startswith("#"):
+            continue
+        for sent in re.split(r"(?<=[.!?:;])\s+", line):
+            n = len(re.findall(r"[^\s]+", sent))
+            if not n:
+                continue
+            sentences += 1
+            longest = max(longest, n)
+            over += 1 if n > 20 else 0
+    return {"sentences": sentences, "over_20_words": over, "longest": longest}
+
+
 def offline_budget_line(rough_prompt: str, requirements: list) -> str:
     """One line: the smallest effort (S, M or L) that should still give a complete result, and what to skip."""
     low = str(rough_prompt or "").lower()
@@ -866,64 +1035,67 @@ def offline_rewrite(
     """Deterministic local structural rewriter requiring zero network or external CLIs."""
     base_text = (previous_rewritten if refinement and previous_rewritten.strip() else rough_prompt).strip()
     clean_lines = [line.strip() for line in rough_prompt.strip().splitlines() if line.strip()]
-    goal_line = clean_lines[0] if clean_lines else base_text
+    goal_line = _cap_first(clean_lines[0] if clean_lines else base_text)
 
     # Split clauses for actionable requirements
     raw_clauses = re.split(r"(?:(?<=[^0-9])\.(?=\s+|$)|;|\band\s+(?=add|fix|update|create|build|test|check|make|write|implement|refactor)|\bthen\b|\n)+", rough_prompt.strip(), flags=re.IGNORECASE)
-    requirements = [c.strip(" .,-") for c in raw_clauses if c and c.strip(" .,-")]
+    requirements = [c for c in (_clean_clause(c) for c in raw_clauses if c) if c]
     if not requirements:
         requirements = [goal_line]
 
-    # Capitalize first char cleanly
-    requirements = [r[0].upper() + r[1:] if r else r for r in requirements]
+    # A capital only on a plain first word: `getUser`, `src/app.py` and `--flag` stay as the user wrote them (P2-356)
+    requirements = [_cap_first(r) for r in requirements]
 
+    # P2-356: the 80/20 contract. Each fixed sentence is one instruction of at most 20 words (Simplified Technical English).
     target_note = {
-        "antigravity": "Inspect relevant workspace files before editing, implement changes incrementally, and verify behavior end-to-end.",
-        "claude_code": "Explore the relevant codebase context first, preserve existing conventions, implement minimal clean edits, and verify with tests.",
-        "general": "Address every requirement below directly, avoid guessing missing facts, and present clear verifiable output.",
-    }.get(target, "Implement the goal carefully and verify the result.")
+        "antigravity": "Read the relevant files before you edit. Make the change in small steps. Verify the behaviour end to end.",
+        "claude_code": "Read the relevant code first. Keep the existing conventions. Make the smallest clean edit. Verify with tests.",
+        "general": "Address each requirement directly. Do not guess missing facts. Give output that can be checked.",
+    }.get(target, "Do the work carefully. Verify the result.")
+    named = [t for k, t in extract_literals(rough_prompt, with_kind=True) if k in _LIT_LIST_KINDS]
+    target_lines = "\n".join(f"- {_lit_fmt(t)}" for t in named) if named else "None named: locate them before editing."
 
     if mode == "concise" or refinement == "shorter":
         req_bullets = "\n".join(f"- {r}" for r in requirements[:5])
         ctx_line = f"\n- Workspace context: {workspace_context.strip()}" if workspace_context.strip() else ""
-        parts = [f"## Goal\n{goal_line[0].upper() + goal_line[1:] if goal_line else ''}"]
+        parts = [f"## Objective\n{goal_line}"]
         if active_skills:
             parts.append(format_skills_section(active_skills))
         parts.append(f"## Requirements\n{req_bullets}{ctx_line}")
-        parts.append("## Verification\n- Confirm all requested behavior works without regressions or errors.")
+        parts.append("## Verification Gate\n- Run the narrowest check that proves each requirement. Report its result.")
         return {
             "rewritten_prompt": "\n\n".join(parts),
-            "summary": "Formatted into a compact, scannable specification (offline template).",
-            "improvements": ["Concise Goal", "Bulleted Scope", "Clear Verification"],
+            "summary": "Restated as a compact contract: objective, requirements and a verification gate (offline template).",
+            "improvements": ["Concise Objective", "Bulleted Requirements", "Verification Gate"],
         }
 
     req_bullets = "\n".join(f"- {r}" for r in requirements)
     extra_constraints = [
-        "Preserve existing working behavior and public interfaces unless a change is explicitly required.",
-        "Do not assume unobserved paths, APIs, or configurations—inspect or clarify before modifying.",
+        "Keep existing behaviour and public interfaces unless a requirement changes them.",
+        "Do not assume a path, an API or a setting you have not seen: inspect it or ask.",
     ]
     if refinement == "edge_cases" or mode in ("bug_fix", "deep_spec"):
-        extra_constraints.append("Handle empty/invalid inputs, failure states, and boundary conditions explicitly with clear error reporting.")
+        extra_constraints.append("Handle empty input, invalid input, failure states and boundary values, each with a clear error.")
     if mode == "refactor":
-        extra_constraints.append("Keep behavior 100% backwards-compatible while improving modularity and readability.")
+        extra_constraints.append("Keep behaviour fully backwards compatible. Improve structure and readability only.")
 
     verify_steps = [
-        "Run existing automated tests, linters, or type checks covering the modified components.",
-        "Confirm edge cases and error paths behave as expected with no regressions.",
+        "Run the tests, linters or type checks that cover the changed code.",
+        "Confirm that edge cases and error paths behave as expected.",
     ]
     if refinement == "add_tests" or mode in ("bug_fix", "deep_spec"):
-        verify_steps.insert(0, "Add or update automated unit/integration tests covering both normal paths and failure/edge cases.")
+        verify_steps.insert(0, "Add or update automated tests for the normal path and for each failure case.")
 
     sections = [
-        f"## Goal\n{goal_line[0].upper() + goal_line[1:] if goal_line else ''}",
+        f"## Objective\n{goal_line}",
     ]
     if active_skills:
         sections.append(format_skills_section(active_skills))
     sections.extend([
-        f"## Context & Scope\n{target_note}" + (f"\n\nActive context:\n{workspace_context.strip()}" if workspace_context.strip() else ""),
+        f"## Target Files/Symbols\n{target_lines}\n{target_note}" + (f"\n\nActive context:\n{workspace_context.strip()}" if workspace_context.strip() else ""),
         f"## Requirements\n{req_bullets}",
-        "## Constraints & Edge Cases\n" + "\n".join(f"- {c}" for c in extra_constraints),
-        "## Verification\n" + "\n".join(f"- {v}" for v in verify_steps),
+        "## Constraints & Invariants\n" + "\n".join(f"- {c}" for c in extra_constraints),
+        "## Verification Gate\n" + "\n".join(f"- {v}" for v in verify_steps),
         "## Budget\n" + offline_budget_line(rough_prompt, requirements),
     ])
     if refinement == "detailed" or mode == "deep_spec":
@@ -931,15 +1103,15 @@ def offline_rewrite(
         sections.insert(
             insert_idx,
             "## Implementation Approach\n"
-            "- Trace the current entrypoints and data flow before making edits.\n"
-            "- Break changes into small, testable units with clear responsibilities.\n"
-            "- Summarize modified files and verification results upon completion.",
+            "- Trace the entry points and the data flow before you edit.\n"
+            "- Split the change into small units that can each be tested.\n"
+            "- Report the changed files and the result of each check.",
         )
 
     return {
         "rewritten_prompt": "\n\n".join(sections),
-        "summary": "Expanded rough request into structured goal, scope, constraints, and verification (offline template).",
-        "improvements": ["Structured Goal", "Explicit Constraints", "Verification Checklist"],
+        "summary": "Restated as the 80/20 contract: objective, targets, requirements, constraints and a verification gate (offline template).",
+        "improvements": ["Clear Objective", "Literal Targets", "Verification Gate"],
     }
 
 
@@ -1545,12 +1717,18 @@ def rewrite_with_provider(
     elif active_skills:
         parsed["rewritten_prompt"] = ensure_skills_section(parsed["rewritten_prompt"], active_skills)
 
+    # P2-356: whatever wrote the rewrite, no literal of the user's prompt is lost (a fixed check, no model call)
+    lit_guard = guard_literals(rewrite_input, parsed["rewritten_prompt"])
+    parsed["rewritten_prompt"] = lit_guard["text"]
+
     duration_ms = int((time.monotonic() - started) * 1000)
     history_id = uuid.uuid4().hex[:12]
     result = {
         "history_id": history_id,
         "original": clean_prompt,
         "rewritten_prompt": parsed["rewritten_prompt"],
+        "literals": {"found": lit_guard["found"], "restored": lit_guard["restored"]},
+        "ste": ste_report(parsed["rewritten_prompt"]),
         "summary": parsed["summary"],
         "improvements": parsed["improvements"],
         "target": chosen_target,

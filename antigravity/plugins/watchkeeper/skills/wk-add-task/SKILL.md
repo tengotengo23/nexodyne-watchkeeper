@@ -16,12 +16,12 @@ Use this for a separate piece of work you should not do now: something outside y
 Run:
 
 ```
-"{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" add --from gemini --repo '<absolute path of the git repository>' --title '<short title>' --kind <kind> --allow '<glob>' --text '<what to do, why, and how to know it is done>'
+"{{NODE}}" "{{WK_BIN_DIR}}/wk-task.mjs" add --from gemini --repo '<absolute path of the git repository>' --title '<short title>' --kind <kind> --allow '<glob>' --text '<the contract on one line>'
 ```
 
 - Write it as one plain command: every value in single quotes, on one line, with no apostrophes and no shell characters (`;`, `|`, `&`, `<`, `>`, backticks, `$`). Keep `add --from gemini` exactly as written; `--test`, `--merge` and `--class` are refused.
 - `--title`: up to 200 characters, plain words.
-- `--text`: everything the next session needs: the files, the goal, and how to check it, on one line.
+- `--text`: everything the next session needs, as the contract of the protocol rule on one line: `Objective: ... Target files: ... Requirements: ... Constraints: ... Verification gate: ...`. End each part with a full stop. Copy every path, name and number exactly.
 - `--allow`: the files the task may change, as globs relative to the repository (for example `src/app/**`). Repeat it for more. Leave it out to allow every file.
 - You cannot set a test: the owner or Claude sets tests.
 - `--kind` picks the suggested model (leave it out to let Watchkeeper choose from the words):

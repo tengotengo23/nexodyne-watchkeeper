@@ -635,11 +635,13 @@ test('item 12: Watchkeeper rules apply only to the conversations that do Watchke
   const guarded = path.join(w.wk, 'gemini', 'guarded.jsonl'), hookFile = path.join(w.wk, 'antigravity-hook.json');
   const marked = () => { try { return fs.readFileSync(guarded, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).conversation_id); } catch { return []; } };
   fs.mkdirSync(w.wk, { recursive: true });
-  // the owner's own chat: no rule at all; no per-machine file means ask, the file's pass otherwise, for every tool
+  // the owner's own chat: none of Watchkeeper's work rules; no per-machine file means ask, the file's pass otherwise, for every tool
   assert.deepEqual(hook(ev('own-1', 'run_command', { CommandLine: 'git push origin main', Cwd: ws })), { decision: 'ask' });
   fs.writeFileSync(hookFile, '{bad'); assert.deepEqual(hook(ev('own-1', 'run_command', { CommandLine: 'git push origin main' })), { decision: 'ask' }, 'a bad file means ask');
   fs.writeFileSync(hookFile, JSON.stringify({ pass: 'allow', source: 'flag' }));
-  for (const [name, args] of [['run_command', { CommandLine: 'git push origin main', Cwd: ws }], ['run_command', { CommandLine: 'git push --force origin main' }], ['run_command', { CommandLine: 'cat .env' }],
+  // P2-356: a command that destroys work asks the owner first in their own chat, under this machine's allow too
+  assert.equal(hook(ev('own-1', 'run_command', { CommandLine: 'git push --force origin main' })).decision, 'force_ask');
+  for (const [name, args] of [['run_command', { CommandLine: 'git push origin main', Cwd: ws }], ['run_command', { CommandLine: 'cat .env' }],
     ['read_url_content', { Url: 'example.com' }], ['mcp_x_y', { q: 1 }], ['browser_click', { Index: 1 }], ['write_to_file', { TargetFile: path.join(ws, 'a.js'), CodeContent: 'x' }]])
     assert.deepEqual(hook(ev('own-1', name, args)), { decision: 'allow' }, `${name} ${JSON.stringify(args)}`);
   // the kill switch is Watchkeeper's: the owner's chats go on

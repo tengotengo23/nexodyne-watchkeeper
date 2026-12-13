@@ -2106,7 +2106,7 @@ function injectSkillDirectives(promptText, judgment, targetProvider = "auto") {
   const cleaned = stripSkillDirectives(promptText);
   if (!cleaned) return block;
 
-  const goalMatch = /^##\s+Goal\b[\s\S]*?(?=\n##\s+|$)/im.exec(cleaned);
+  const goalMatch = /^##\s+(?:Objective|Goal)\b[\s\S]*?(?=\n##\s+|(?![\s\S]))/im.exec(cleaned);
   if (goalMatch) {
     const idx = goalMatch.index + goalMatch[0].length;
     const before = cleaned.slice(0, idx).replace(/\s+$/, "");

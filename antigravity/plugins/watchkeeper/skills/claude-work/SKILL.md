@@ -13,12 +13,13 @@ The owner set this up in their own words (6 Dec 2026): "i talk to gemini it uses
 
 ## 1. Write the brief
 
-Write it with your file tool to `{{WK_HOME}}/claude-briefs/<short-name>.md` (lower-case letters, digits and hyphens; a new name for each brief). Claude sees only this brief, so make it a complete prompt:
+Write it with your file tool to `{{WK_HOME}}/claude-briefs/<short-name>.md` (lower-case letters, digits and hyphens; a new name for each brief). Claude sees only this brief, so make it a complete prompt. Write it as the contract of the protocol rule, in short active sentences:
 
-- **Goal**: what the owner wants and why, with the owner's own words quoted exactly.
-- **Where**: the project folder, and the files, pages or addresses you already know of. Do not open the project's files to prepare: Claude reads them itself.
-- **Done when**: what proves it works (the tests that pass, the page that loads, the live check).
-- **Limits**: what must not change, and what the owner said about money, deploys, publishing or deadlines. Claude never buys, spends, changes accounts, sends mail or does server work other than a tested deploy on a brief's word: it returns those as questions for the owner.
+- **Objective**: what the owner wants and why, with the owner's own words quoted exactly.
+- **Target Files/Symbols**: the project folder, and the files, pages or addresses you already know of. Do not open the project's files to prepare: Claude reads them itself.
+- **Requirements**: one line for each thing the result must do. Copy every path, name, command, number and quoted error exactly.
+- **Constraints & Invariants**: what must not change, and what the owner said about money, deploys, publishing or deadlines. Claude never buys, spends, changes accounts, sends mail or does server work other than a tested deploy on a brief's word: it returns those as questions for the owner.
+- **Verification Gate**: what proves it works (the tests that pass, the page that loads, the live check).
 - **Context**: what was already tried or decided in this chat.
 
 Never put a key, token or password in a brief; name the file it is in instead.

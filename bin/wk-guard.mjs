@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// PreToolUse (every tool): quarantine, kill switch, policy-file guard, path guard, dangerous Bash, lane privacy, secrets in outgoing
+// PreToolUse (every tool): quarantine, kill switch, policy-file guard, path guard, edit rules, dangerous Bash, lane privacy, secrets in outgoing
 // content, then gated classes that only a standing approval opens. All rules come from config/gates.json. Exit 2 blocks and tells the model why.
 // P2-305 R1: check(ev) holds every rule, so bin/wk-hook.mjs runs the guard inside its own process (one node start per tool call,
 // no python). Run as a script (core/hook_bus.py, the tests, by hand) it behaves as before: exit 2 blocks with the reason, and an
@@ -9,7 +9,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
 import { gates, stdin, glob2re, logBlock, laneOn, laneRoots, scanPII, inLaneRoots, policyFile, realPath, killOn, killFile, quarantineEnv, quarantineAgent, gatedCheck, touchTaskHeartbeat,
-  policyPin, pinFile, READ_ONLY, PIN_MSG, LANE_PIN_MSG, policyShellCheck, proj } from './lib.mjs';
+  policyPin, pinFile, READ_ONLY, PIN_MSG, LANE_PIN_MSG, policyShellCheck, proj, editGate, destructiveCommand } from './lib.mjs';
 import { keyGuard } from './api-drive-lib.mjs';
 // bin/wk-hook.mjs sets this before it imports the guard; without it this file runs as the script it always was
 const IN_PROCESS = Symbol.for('watchkeeper.hook.in-process');
@@ -51,11 +51,15 @@ function rules(ev) {
   const paths = [ti.file_path, ti.path, ti.notebook_path, ti.pattern && /\//.test(ti.pattern) ? ti.pattern : null].filter(p => typeof p === 'string' && p);
   const res = [...g.denyPathGlobs, ...(laneOn() ? g.lane.denyPathGlobs : [])].map(glob2re);
   for (const p of paths) if (res.some(r => r.test(p))) block('path', `${p} is excluded by gates.json; ask the owner for a gate.`);
+  // P2-356: the edit rules of the protocol rule (a whole-file rewrite of a large file for a local change; a comment line in place of code)
+  { const eg = editGate(ev.tool_name, ti, ev.cwd || proj()); if (eg) block('edit', eg); }
   // Claude answering Gemini for the owner (wk-ask-claude sets WK_ASK=1) never searches for secrets: a Grep over a folder opens files the path globs never see
   if (process.env.WK_ASK === '1' && ev.tool_name === 'Grep' && /sk_live|sk_test|sk-ant|AKIA|ghp_|PRIVATE KEY|_authToken|passw(or)?d|api[_-]?key|secret[_-]?key|client[_-]?secret|bearer|\.env\b/i.test(`${ti.pattern || ''} ${ti.glob || ''}`)) block('secret', 'answering for the owner, Claude does not search for keys, tokens or passwords.');
   if (ev.tool_name === 'Bash' && ti.command) {
     const c = ti.command;
     for (const d of g.denyBash) if (new RegExp(d).test(c)) block('bash', `command matches deny rule ${d}`);
+    // P2-356: the other spellings of the same commands (rm -fr /, rm -r -f /, git push origin +main): a code default, read as a shell reads the line
+    if (destructiveCommand(c)) block('bash', 'this command can destroy work (a hard reset, git clean with force, a forced push or a delete on the remote, branch -D, or a recursive delete of the root or the home folder). Watchkeeper does not run it; the owner runs it by hand when it is meant.');
     // reading an excluded file through the shell
     for (const r of res) { for (const tok of c.split(/\s+/)) if (tok.includes('/') || tok.startsWith('.')) if (r.test(tok.replace(/^['"]|['"]$/g, '')) && /\b(cat|less|head|tail|cp|scp|curl|base64|grep|sed|awk|source|\.)\b/.test(c)) block('path', `shell read of excluded path ${tok}`); }
   }

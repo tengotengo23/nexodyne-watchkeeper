@@ -43,7 +43,7 @@ const MODES = {
     label: "Balanced",
     guidance:
       "Produce a clear, well-proportioned specification with concise sections: " +
-      "Goal, Context & Scope, Requirements, Constraints & Edge Cases, and Verification.",
+      "Objective, Target Files/Symbols, Requirements, Constraints & Invariants, and Verification Gate.",
   },
   deep_spec: {
     id: "deep_spec",
@@ -82,9 +82,9 @@ const REFINEMENTS = {
   detailed:
     "Expand the rewritten prompt with more concrete implementation guidance, edge cases, failure modes, and acceptance checks without inventing nonexistent files.",
   edge_cases:
-    "Strengthen the Constraints & Edge Cases section to explicitly call out boundary conditions, error states, concurrency/platform pitfalls, and invalid inputs.",
+    "Strengthen the Constraints & Invariants section to explicitly call out boundary conditions, error states, concurrency/platform pitfalls, and invalid inputs.",
   add_tests:
-    "Enhance the Verification section with specific unit, integration, and manual/end-to-end test cases the AI should write and run.",
+    "Enhance the Verification Gate section with specific unit, integration, and manual/end-to-end test cases the AI should write and run.",
 };
 
 const DEFAULT_SETTINGS = {
@@ -289,8 +289,20 @@ function buildSystemPrompt(target, mode) {
     "not present in `<ROUGH_PROMPT>` or `<WORKSPACE_CONTEXT>`. Use generic phrasing (e.g., 'the relevant module') " +
     "when exact paths are unknown.\n" +
     "- Preserve every explicit user requirement, constraint, technology choice, and preference.\n" +
-    "- Structure `rewritten_prompt` using clean Markdown headings (`## Goal`, `## Context & Scope`, " +
-    "`## Requirements`, `## Constraints & Edge Cases`, `## Verification`) — omit `## Context & Scope` only in " +
+    "- 80/20 FORM (P2-356): write about 80% of `rewritten_prompt` as Simplified Technical English in the manner " +
+    "of ASD-STE100: active voice with the actor named; one instruction or one verifiable claim per sentence; at " +
+    "most 20 words in an instruction and 25 in a description; one term for one concept; no preamble, praise, " +
+    "restatement or closing summary. Spend the other 20% on precision, written in full: exact file paths, " +
+    "signatures, invariants, trust-boundary checks, failure modes, edge cases and trade-offs. Never drop a fact, " +
+    "a condition, a command or an uncertainty qualifier to save words. In another language keep the same " +
+    "sentence rules.\n" +
+    "- LITERALS: copy every file path, symbol, command, flag, number, version, URL and quoted text of " +
+    "`<ROUGH_PROMPT>` character for character. List the paths and symbols under `## Target Files/Symbols`; when " +
+    "the prompt names none, write `None named: locate them before editing.` there.\n" +
+    "- `## Verification Gate`: name the command or the observable result that proves the work, never a vague " +
+    "wish; when the prompt gives none, name the narrowest check that fits.\n" +
+    "- Structure `rewritten_prompt` using clean Markdown headings (`## Objective`, `## Target Files/Symbols`, " +
+    "`## Requirements`, `## Constraints & Invariants`, `## Verification Gate`) — omit `## Target Files/Symbols` only in " +
     "`concise` mode if unnecessary.\n" +
     "- Do NOT execute tools, read files, or answer the prompt yourself — ONLY rewrite it.\n" +
     "- Output ONLY a single valid JSON object (no markdown preamble or postscript) with this exact schema:\n" +
@@ -411,7 +423,7 @@ function parseRewriteResponse(rawText, originalPrompt = "") {
     return {
       rewritten_prompt: parsed.rewritten_prompt.trim(),
       summary: String(parsed.summary || "Structured goal, constraints, and verification steps.").trim(),
-      improvements: improvements.length ? improvements : ["Clear Goal", "Actionable Requirements", "Verification Steps"],
+      improvements: improvements.length ? improvements : ["Clear Objective", "Actionable Requirements", "Verification Gate"],
     };
   }
 
@@ -430,7 +442,10 @@ function parseRewriteResponse(rawText, originalPrompt = "") {
 }
 
 function capFirst(str) {
-  return str ? str[0].toUpperCase() + str.slice(1) : "";
+  // P2-356: a capital for a plain lower-case first word only; `getUser`, `src/app.js`, `--flag` and Georgian stay as written
+  const s = String(str || "");
+  if (!/^\p{Ll}+(?=[\s,:;!?]|$)/u.test(s) || /^[\u10d0-\u10ff]/.test(s)) return s;
+  return s[0].toUpperCase() + s.slice(1);
 }
 
 function offlineRewrite({
@@ -450,78 +465,80 @@ function offlineRewrite({
   const rawClauses = String(roughPrompt || "")
     .trim()
     .split(/(?:\.\s+|;|\bthen\b|\n|\band\s+(?=add|fix|update|create|build|test|check|make|write|implement|refactor))/i);
-  let requirements = rawClauses.map((c) => c.replace(/^[\s.,-]+|[\s.,-]+$/g, "")).filter(Boolean);
+  let requirements = rawClauses
+    .map((c) => String(c || "").replace(/^[\s,]*(?:[-*\u2022]\s+)?/, "").replace(/[\s.,;-]+$/, ""))
+    .filter(Boolean);
   if (!requirements.length) requirements = [goalLine];
   requirements = requirements.map(capFirst);
 
   const targetNote =
     {
       antigravity:
-        "Inspect relevant workspace files before editing, implement changes incrementally, and verify behavior end-to-end.",
+        "Read the relevant files before you edit. Make the change in small steps. Verify the behaviour end to end.",
       claude_code:
-        "Explore the relevant codebase context first, preserve existing conventions, implement minimal clean edits, and verify with tests.",
+        "Read the relevant code first. Keep the existing conventions. Make the smallest clean edit. Verify with tests.",
       general:
-        "Address every requirement below directly, avoid guessing missing facts, and present clear verifiable output.",
-    }[target] || "Implement the goal carefully and verify the result.";
+        "Address each requirement directly. Do not guess missing facts. Give output that can be checked.",
+    }[target] || "Do the work carefully. Verify the result.";
 
   if (mode === "concise" || refinement === "shorter") {
     const reqBullets = requirements.slice(0, 5).map((r) => `- ${r}`).join("\n");
     const ctxLine = workspaceContext.trim() ? `\n- Workspace context: ${workspaceContext.trim()}` : "";
     return {
       rewritten_prompt:
-        `## Goal\n${capFirst(goalLine)}\n\n` +
+        `## Objective\n${capFirst(goalLine)}\n\n` +
         `## Requirements\n${reqBullets}${ctxLine}\n\n` +
-        `## Verification\n- Confirm all requested behavior works without regressions or errors.`,
-      summary: "Formatted into a compact, scannable specification (offline template).",
-      improvements: ["Concise Goal", "Bulleted Scope", "Clear Verification"],
+        `## Verification Gate\n- Run the narrowest check that proves each requirement. Report its result.`,
+      summary: "Restated as a compact contract: objective, requirements and a verification gate (offline template).",
+      improvements: ["Concise Objective", "Bulleted Requirements", "Verification Gate"],
     };
   }
 
   const reqBullets = requirements.map((r) => `- ${r}`).join("\n");
   const constraints = [
-    "Preserve existing working behavior and public interfaces unless a change is explicitly required.",
-    "Do not assume unobserved paths, APIs, or configurations—inspect or clarify before modifying.",
+    "Keep existing behaviour and public interfaces unless a requirement changes them.",
+    "Do not assume a path, an API or a setting you have not seen: inspect it or ask.",
   ];
   if (refinement === "edge_cases" || mode === "bug_fix" || mode === "deep_spec") {
     constraints.push(
-      "Handle empty/invalid inputs, failure states, and boundary conditions explicitly with clear error reporting."
+      "Handle empty input, invalid input, failure states and boundary values, each with a clear error."
     );
   }
   if (mode === "refactor") {
-    constraints.push("Keep behavior 100% backwards-compatible while improving modularity and readability.");
+    constraints.push("Keep behaviour fully backwards compatible. Improve structure and readability only.");
   }
 
   const verify = [
-    "Run existing automated tests, linters, or type checks covering the modified components.",
-    "Confirm edge cases and error paths behave as expected with no regressions.",
+    "Run the tests, linters or type checks that cover the changed code.",
+    "Confirm that edge cases and error paths behave as expected.",
   ];
   if (refinement === "add_tests" || mode === "bug_fix" || mode === "deep_spec") {
-    verify.unshift("Add or update automated unit/integration tests covering both normal paths and failure/edge cases.");
+    verify.unshift("Add or update automated tests for the normal path and for each failure case.");
   }
 
   const sections = [
-    `## Goal\n${capFirst(goalLine)}`,
-    `## Context & Scope\n${targetNote}` +
+    `## Objective\n${capFirst(goalLine)}`,
+    `## Target Files/Symbols\nLocate the files and symbols that the requirements name before you edit.\n${targetNote}` +
       (workspaceContext.trim() ? `\n\nActive context:\n${workspaceContext.trim()}` : ""),
     `## Requirements\n${reqBullets}`,
-    `## Constraints & Edge Cases\n${constraints.map((c) => `- ${c}`).join("\n")}`,
-    `## Verification\n${verify.map((v) => `- ${v}`).join("\n")}`,
+    `## Constraints & Invariants\n${constraints.map((c) => `- ${c}`).join("\n")}`,
+    `## Verification Gate\n${verify.map((v) => `- ${v}`).join("\n")}`,
   ];
   if (refinement === "detailed" || mode === "deep_spec") {
     sections.splice(
       3,
       0,
       "## Implementation Approach\n" +
-        "- Trace current entrypoints and data flow before editing.\n" +
-        "- Break changes into small, testable units with clear responsibilities.\n" +
-        "- Summarize modified files and verification results upon completion."
+        "- Trace the entry points and the data flow before you edit.\n" +
+        "- Split the change into small units that can each be tested.\n" +
+        "- Report the changed files and the result of each check."
     );
   }
 
   return {
     rewritten_prompt: sections.join("\n\n"),
-    summary: "Expanded rough request into structured goal, scope, constraints, and verification (offline template).",
-    improvements: ["Structured Goal", "Explicit Constraints", "Verification Checklist"],
+    summary: "Restated as the 80/20 contract: objective, targets, requirements, constraints and a verification gate (offline template).",
+    improvements: ["Clear Objective", "Literal Targets", "Verification Gate"],
   };
 }
 

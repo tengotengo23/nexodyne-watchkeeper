@@ -119,7 +119,7 @@ test('Re-Prompt module activates alongside Watchkeeper panel, registers views/co
 
   const rewriteRes = await wv.request(2, 'rewrite', { prompt: 'harden login endpoint', target: 'claude_code', mode: 'balanced' });
   assert.equal(rewriteRes.error, null);
-  assert.match(rewriteRes.result.rewritten_prompt, /## Goal/i);
+  assert.match(rewriteRes.result.rewritten_prompt, /## Objective/); // P2-356: the 80/20 contract's headings
 
   const previewRes = await wv.request(3, 'orchestratorPreview', { task: 'summarize logs' });
   assert.equal(previewRes.error, null);

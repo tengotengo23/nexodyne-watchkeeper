@@ -92,7 +92,7 @@ test('1. Vague rp: prompt + Graphify workspace + +skill:/-skill: pinning + zero 
     // P2-272 (owner's spec): the header names the mode and keeps the owner's own message authoritative.
     assert.match(sysText, /^\[Re-Prompt · [\w-]+\] Below is a structured version of the user's message\./, 'inline hook should emit rewritten specification');
     assert.match(sysText, /The user's own message stays authoritative/, "the owner's words stay authoritative");
-    assert.match(sysText, /##\s*Goal/i, 'structured Goal section present');
+    assert.match(sysText, /##\s*Objective/i, 'structured Objective section present (the contract of P2-356; it was Goal)');
     assert.match(sysText, /graphify-out\/graph\.json/i, 'Graphify context surfaced automatically');
     assert.match(sysText, /evidence/i, 'explicit +skill:evidence loaded');
 

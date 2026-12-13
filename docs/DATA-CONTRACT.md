@@ -80,7 +80,7 @@ The bytes of `git diff --binary --no-renames --no-ext-diff --no-textconv --no-re
 ### `gemini/guarded.jsonl` (0600, folder 0700)
 One line per conversation that did Watchkeeper work: `{ "at" (ISO), "conversation_id" (Antigravity's `conversationId`, ≤200) }`; the last 500 kept.
 - Written by the PreToolUse hook on the first call of a conversation that runs `wk-task`, `wk-suggest`, `wk-state` or `wk-ask-claude` (or anything from Watchkeeper's `bin/`), names the data folder in a command, or has a cwd, workspace path or path argument in it. That call and every later call of the conversation meet Watchkeeper's rules; other conversations meet none. Without a `conversationId` each call is judged alone and nothing is written.
-- Watchkeeper's rules apply to the conversations that do Watchkeeper work: from the moment a conversation takes a task or touches `~/.wk` until it ends. Your own chats are not changed.
+- Watchkeeper's rules apply to the conversations that do Watchkeeper work: from the moment a conversation takes a task or touches `~/.wk` until it ends. Your own chats get none of these rules. Two checks hold in every chat: the edit rules of the protocol rule, and a check on commands that destroy work: your own chat asks you first, a Watchkeeper conversation refuses.
 - allow: Antigravity runs the call without asking you. ask: Antigravity asks you first; an unattended run (the hourly automation) then refuses the call.
 
 ### `tasks/<id>/verify.json`

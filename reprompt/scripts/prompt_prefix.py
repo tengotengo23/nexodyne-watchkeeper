@@ -16,7 +16,7 @@ Never rewritten: machine turns (the text is nothing but harness or editor tags a
 `<task-notification>`, `<agent-message ...>` or `<browser_instruction>`; words typed after such a block are the
 owner's, and `<pasted_content ...>` is the owner's own message) and loop
 text (already rewritten or compiled: "[Re-Prompt ·", "[Re-Prompt Inline", "[WK-SPEC-V2:", the Re-Prompt system
-override, or a spec with both "## Goal" and "## Verification").
+override, or a spec with "## Objective" (before 4.1.0 "## Goal") and "## Verification").
 Take-over command: `/wk-take-task [id]` and `/wk take-task [id]`.
 Automatic rewriting by length (P2-273, the owner's rule): a plain prompt of more than AUTO_OVER_WORDS (30) words is
 rewritten without a prefix, in Claude Code and in Antigravity alike; 30 words or fewer stay exactly as typed unless
@@ -148,7 +148,7 @@ def is_loop_text(text: Any) -> bool:
         return True
     if any(marker in s for marker in LOOP_MARKERS):
         return True
-    return "## Goal" in s and "## Verification" in s
+    return ("## Goal" in s or "## Objective" in s) and "## Verification" in s   # "## Verification Gate" too (P2-356)
 
 
 def match_take_task(text: Any) -> Optional[Tuple[str]]:

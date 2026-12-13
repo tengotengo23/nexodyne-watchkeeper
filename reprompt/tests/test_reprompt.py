@@ -83,16 +83,16 @@ class EngineUnitTests(unittest.TestCase):
                 mode=mode,
                 workspace_context="src/login.ts",
             )
-            self.assertIn("## Goal", res["rewritten_prompt"])
-            self.assertIn("## Verification", res["rewritten_prompt"])
+            self.assertIn("## Objective", res["rewritten_prompt"])
+            self.assertIn("## Verification Gate", res["rewritten_prompt"])
             if mode != "concise":
                 self.assertIn("src/login.ts", res["rewritten_prompt"])
 
         shorter = offline_rewrite("a. b. c.", refinement="shorter", previous_rewritten="old")
-        self.assertNotIn("## Constraints & Edge Cases", shorter["rewritten_prompt"])
+        self.assertNotIn("## Constraints & Invariants", shorter["rewritten_prompt"])
 
         tests_ref = offline_rewrite("fix bug", refinement="add_tests", previous_rewritten="old")
-        self.assertIn("unit/integration tests", tests_ref["rewritten_prompt"])
+        self.assertIn("automated tests for the normal path", tests_ref["rewritten_prompt"])  # P2-356: the 80/20 wording
 
     def test_store_settings_secrets_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,14 +163,14 @@ p=no
 for a in "$@"; do case "$a" in -p=*) p=yes;; esac; done
 printf 'called model=%s prompt=%s\\n' "$3" "$p" >> "$(dirname "$0")/calls.log"
 cat <<'EOF'
-## Goal
+## Objective
 Fix the login timeout bug and add regression unit tests.
 
 ## Steps
 1. Find where the login timeout is set and fix it.
 2. Add regression unit tests for the timeout.
 
-## Verification
+## Verification Gate
 Run the unit tests; the new ones pass.
 EOF
 """
@@ -418,7 +418,7 @@ class McpProtocolTests(unittest.TestCase):
                 })
                 rw_res = recv()["result"]
                 self.assertFalse(rw_res["isError"])
-                self.assertIn("## Goal", rw_res["structuredContent"]["rewritten_prompt"])
+                self.assertIn("## Objective", rw_res["structuredContent"]["rewritten_prompt"])
 
                 # 7. app_get_state confirms history recorded
                 send({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "app_get_state", "arguments": {}}})
@@ -477,8 +477,8 @@ class InlineHooksTests(unittest.TestCase):
             steps = res_rp.get("injectSteps", [])
             self.assertEqual(len(steps), 1)
             sys_msg = steps[0]["systemMessage"]
-            self.assertIn("## Goal", sys_msg["systemMessage"])
-            self.assertIn("## Verification", sys_msg["systemMessage"])
+            self.assertIn("## Objective", sys_msg["systemMessage"])
+            self.assertIn("## Verification Gate", sys_msg["systemMessage"])
             # P2-272 (owner, A4): the chat shows one line; the full rewrite stays in the system message.
             # P2-302: Antigravity panics on a string-valued `metadata` map, so there is none.
             self.assertNotIn("metadata", sys_msg)
@@ -519,7 +519,7 @@ class InlineHooksTests(unittest.TestCase):
                 res_colon = self._run_hook(
                     hook_script, {"conversationId": f"conv-colon-{i}", "lastUserInput": text}, env
                 )
-                self.assertIn("## Goal", res_colon["injectSteps"][0]["systemMessage"]["systemMessage"], text)
+                self.assertIn("## Objective", res_colon["injectSteps"][0]["systemMessage"]["systemMessage"], text)
 
             # Recursion guard
             res_guard = self._run_hook(
@@ -539,7 +539,7 @@ class InlineHooksTests(unittest.TestCase):
             self.assertEqual(self._run_hook(hook_script, payload_kill, env), {})
             # The older, narrower scope stays available as an opt-in: outside Watchkeeper's folders it rewrites.
             res_scoped = self._run_hook(hook_script, payload_kill, {**env, "WK_KILL_SCOPE": "worktrees"})
-            self.assertIn("## Goal", res_scoped["injectSteps"][0]["systemMessage"]["systemMessage"])
+            self.assertIn("## Objective", res_scoped["injectSteps"][0]["systemMessage"]["systemMessage"])
             os.remove(kill_file)
 
             # hookAutoAll skips bare acks, respects raw: bypass, and auto-rewrites short & Georgian prompts directly
@@ -571,7 +571,7 @@ class InlineHooksTests(unittest.TestCase):
                     env,
                 )
                 sys_auto = res_auto["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("## Goal", sys_auto)
+                self.assertIn("## Objective", sys_auto)
                 # P2-272 (owner's spec): never "Do NOT pause to ask"; the owner's own message stays authoritative.
                 self.assertNotIn("Do NOT pause to ask", sys_auto)
                 self.assertIn("stays authoritative", sys_auto)
@@ -588,7 +588,7 @@ class InlineHooksTests(unittest.TestCase):
             res = self._run_hook(hook_script, {"prompt": "rp-refactor: split parser module"}, env)
             out = res.get("hookSpecificOutput", {})
             self.assertEqual(out.get("hookEventName"), "UserPromptSubmit")
-            self.assertIn("## Goal", out.get("additionalContext", ""))
+            self.assertIn("## Objective", out.get("additionalContext", ""))
             # P2-272 (owner's spec): the owner's own message stays authoritative; never "Do NOT pause to ask".
             self.assertIn("stays authoritative", out.get("additionalContext", ""))
             self.assertNotIn("Do NOT pause", out.get("additionalContext", ""))
@@ -602,13 +602,13 @@ class InlineHooksTests(unittest.TestCase):
             self.assertIn("raw marker", res_raw.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertEqual(res_raw.get("systemMessage"), "⚡ Raw · sent as typed")
             res_short = self._run_hook(hook_script, {"prompt": "fix login bug"}, env)
-            self.assertNotIn("## Goal", res_short.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res_short.get("hookSpecificOutput", {}).get("additionalContext", ""))
             task_turn = {"prompt": "<task-notification><status>completed</status></task-notification>"}
             self.assertEqual(self._run_hook(hook_script, task_turn, env), {})
             # Opt-in "always": long requests are rewritten, on the local template even though the provider is agy.
             store.save_settings({"claudeCodeRewrite": "always"})
             res_long = self._run_hook(hook_script, {"prompt": "please split the parser module into lexer and parser files"}, env)
-            self.assertIn("## Goal", res_long.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertIn("## Objective", res_long.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertIn("locally", res_long.get("systemMessage", ""))
 
     def test_takeover_command_and_shared_handoff_hooks(self) -> None:
@@ -848,19 +848,19 @@ class WordRuleTests(unittest.TestCase):
             store.save_settings({"provider": "agy", "claudeCodeProvider": "offline_template", "hookAutoAll": False})
             env = {"REPROMPT_DATA_DIR": tmp, "TMPDIR": tmp, "WK_HOME": os.path.join(tmp, "wk-home")}
             res = self._run(hook, {"prompt": self.W31, "session_id": "c-31"}, env)
-            self.assertIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertIn("## Objective", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertRegex(res.get("systemMessage", ""), r"^✨ Re-prompted locally in [0-9.]+ s · 31 words ·")
             res30 = self._run(hook, {"prompt": self.W30, "session_id": "c-30"}, env)
-            self.assertNotIn("## Goal", res30.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res30.get("hookSpecificOutput", {}).get("additionalContext", ""))
             res_raw = self._run(hook, {"prompt": "raw: " + self.W31, "session_id": "c-raw"}, env)
             self.assertEqual(res_raw.get("systemMessage"), "⚡ Raw · sent as typed")
             self.assertEqual(self._run(hook, {"prompt": "<task-notification>" + self.W31, "session_id": "c-t"}, env), {})
             store.save_settings({"claudeCodeRewrite": "prefix"})
             res_p = self._run(hook, {"prompt": self.W31 + " again", "session_id": "c-p"}, env)
-            self.assertNotIn("## Goal", res_p.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res_p.get("hookSpecificOutput", {}).get("additionalContext", ""))
             store.save_settings({"claudeCodeRewrite": "words", "autoRewriteOverWords": 0})
             res_o = self._run(hook, {"prompt": self.W31 + " once more", "session_id": "c-o"}, env)
-            self.assertNotIn("## Goal", res_o.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res_o.get("hookSpecificOutput", {}).get("additionalContext", ""))
 
 
 class PackagingAndCspTests(unittest.TestCase):
@@ -991,7 +991,7 @@ class PasteGuardTests(unittest.TestCase):
 
             res = runner._run_hook(hook_script, {"prompt": self.NOTE + "\n" + self.TYPED, "session_id": "s1"}, env)
             ctx = res.get("hookSpecificOutput", {}).get("additionalContext", "")
-            self.assertIn("## Goal", ctx)
+            self.assertIn("## Objective", ctx)
             self.assertIn("## Budget", ctx)
             self.assertNotIn("ide_opened_file", ctx)
             self.assertNotIn("Bugalteria", ctx)
@@ -999,11 +999,11 @@ class PasteGuardTests(unittest.TestCase):
 
             pasted = self.TYPED + "\n$ npm test\nError: cannot find module x\n    at Object.<anonymous> (/srv/a/b/c.js:1:1)"
             res = runner._run_hook(hook_script, {"prompt": pasted, "session_id": "s2"}, env)
-            self.assertNotIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertTrue(res.get("systemMessage", "").startswith("⏭ Re-Prompt off for this message · pasted text"), res)
 
             res = runner._run_hook(hook_script, {"prompt": " ".join(["plain"] * 95), "session_id": "s3"}, env)
-            self.assertNotIn("## Goal", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
+            self.assertNotIn("## Objective", res.get("hookSpecificOutput", {}).get("additionalContext", ""))
             self.assertIn("over the 80-word window", res.get("systemMessage", ""))
 
             self.assertEqual(runner._run_hook(hook_script, {"prompt": self.NOTE, "session_id": "s4"}, env), {})

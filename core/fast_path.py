@@ -98,7 +98,7 @@ def evaluate_fast_path(
     if not text:
         return FastPathDecision(True, "empty_prompt", "bypass", "")
 
-    if SPEC_SENTINEL in text or ("## Goal" in text and "## Verification" in text):
+    if SPEC_SENTINEL in text or (("## Goal" in text or "## Objective" in text) and "## Verification" in text):
         return FastPathDecision(True, "already_compiled_spec", "bypass", text)
 
     if text.startswith("SYSTEM OVERRIDE: You are Re-Prompt"):

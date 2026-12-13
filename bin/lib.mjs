@@ -438,3 +438,173 @@ export function earlierWorkLines(meta, dataDir) {
     return out;
   } catch { return []; }
 }
+
+// P2-356: the edit rules of the protocol rule as fixed checks. Code defaults: gates.json does not hold them, so they
+// also run where no policy is read (your own chats in Antigravity, bin/wk-edit-gate.mjs in your own Claude Code tabs).
+// editGate(tool, input, cwd) returns the refusal text, or null. It never throws: a file it cannot read is let through.
+// Both rules check code and data files; documents (.md, .txt, ...) are left to the written rule.
+//  1. A Write over a file of 200 lines or more that leaves 80% or more of its lines in place is a whole-file rewrite
+//     for a local change: the model is told to send only the changed part. "In place" is the longest run of lines the
+//     two texts share in order (blank lines aside), over the longer text: an append, a reorder and a restructure pass,
+//     and so does the same text again. A change of more than maxChanges lines is not measured and passes.
+//  2. A whole comment line that stands in for code ("// ... existing code ...") is refused when the change adds one:
+//     more such lines in the new text than in the text it replaces. A test that needs such a line as data writes it
+//     inside a one-line string.
+export const EDIT_GATE = Object.freeze({ minLines: 200, keptShare: 0.8, maxBytes: 2 * 1024 * 1024, maxChanges: 4000 });
+const DOC_FILE = /\.(?:md|mdx|markdown|txt|rst|adoc|org|tex)$/i;
+const ELLIPSIS = String.raw`(?:\.{3,}|…)`;
+const COMMENT_LINE = new RegExp(String.raw`^[ \t]*(?:\{[ \t]*)?(?:\/\/+|#+|\/\*+|<!--|--|;+|%+)(?:[ \t]+|(?=${ELLIPSIS}|[(\[])|$)(.*?)[ \t]*(?:\*+\/[ \t]*\}?|-->)?[ \t]*$`);
+const LEAD = new RegExp(`^${ELLIPSIS}\\s*`), TRAIL = new RegExp(`\\s*${ELLIPSIS}$`);
+// the words a comment that stands in for code is made of; a comment with any other word is a real comment
+const ELIDE_WORDS = new Set(('the this that all of in for as is are and or to etc with from it its ' +
+  'existing rest remaining remainder other others more previous prior same similar unchanged unmodified omitted elided skipped truncated original old current additional ' +
+  'code file files function functions method methods import imports implementation logic content contents component components class classes test tests case cases field fields line lines body block blocks part parts section sections ' +
+  'here above below remains remain stays stay continues goes keep kept before after earlier intact untouched brevity not shown').split(' '));
+const ELIDE_SURE = /\b(?:existing|unchanged|unmodified|omitted|elided|truncated|rest of|same as|as before|as is|for brevity|remains?|stays? the same)\b/;
+const unwrap = s => s.replace(/^[(\[]\s*/, '').replace(/\s*[)\]]$/, '');
+// true for a whole comment line that only says "code goes here": a bare ellipsis, an ellipsis on both sides of a few
+// words, or only words of the list above with an ellipsis or a sure word ("existing", "unchanged", "rest of")
+function isElision(line) {
+  if (line.length > 200) return false;
+  const m = COMMENT_LINE.exec(line); if (!m) return false;
+  let b = unwrap(m[1].trim().toLowerCase());
+  const lead = LEAD.test(b); if (lead) b = b.replace(LEAD, '');
+  const trail = TRAIL.test(b); if (trail) b = b.replace(TRAIL, '');
+  b = unwrap(b).replace(/[.:]$/, '').trim();
+  const words = b ? b.split(/[\s,]+/) : [];
+  if (!words.length) return lead || trail;
+  if (words.length > 12 || words.some(w => !/^[a-z][a-z'-]*$/.test(w))) return false;
+  if (lead && trail && words.length <= 8) return true;
+  return words.every(w => ELIDE_WORDS.has(w)) && (lead || trail || ELIDE_SURE.test(words.join(' ')));
+}
+export const elisionLines = s => typeof s === 'string' ? s.split('\n').filter(isElision).length : 0;
+const textLines = s => s.split('\n').map(l => l.trimEnd()).filter(l => l.trim());
+const lineCount = s => { const p = s.split('\n'); return p.length - (p[p.length - 1] === '' ? 1 : 0); };
+// Myers' greedy line difference (1986): how many lines to delete and insert to turn a into b, or null above max
+export function lineChanges(a, b, max) {
+  let lo = 0, ea = a.length, eb = b.length;
+  while (lo < ea && lo < eb && a[lo] === b[lo]) lo++;
+  while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  const n = ea - lo, m = eb - lo;
+  if (!n || !m) return n + m <= max ? n + m : null;
+  if (Math.abs(n - m) > max) return null;
+  const off = max + 1, v = new Int32Array(2 * max + 3).fill(-1);
+  v[off + 1] = 0;
+  for (let d = 0; d <= max; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      const down = v[off + k + 1], right = v[off + k - 1];
+      let x = -1;
+      if (down >= 0 && down - k >= 0 && down - k <= m) x = down;
+      if (right >= 0 && right + 1 <= n && right + 1 > x) x = right + 1;
+      if (x < 0) { v[off + k] = -1; continue; }
+      let y = x - k;
+      while (x < n && y < m && a[lo + x] === b[lo + y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) return d;
+    }
+  }
+  return null;
+}
+// the share of lines that stay in place: the longest run of lines both texts hold in order, over the longer text.
+// 0 when the share is under EDIT_GATE.keptShare or the change passes EDIT_GATE.maxChanges lines (not measured).
+export function keptShare(old, next) {
+  const a = textLines(old), b = textLines(next), longer = Math.max(a.length, b.length);
+  if (!a.length || !b.length) return 0;
+  const need = Math.ceil(longer * EDIT_GATE.keptShare - 1e-9);   // the lines that must stay in place for a refusal
+  const d = lineChanges(a, b, Math.min(EDIT_GATE.maxChanges, a.length + b.length - 2 * need));
+  return d === null ? 0 : (a.length + b.length - d) / 2 / longer;
+}
+export function editGate(tool, input, cwd) {
+  try {
+    const ti = input && typeof input === 'object' ? input : {};
+    if (!['Write', 'Edit', 'MultiEdit'].includes(tool)) return null;
+    const file = [ti.file_path, ti.path].find(v => typeof v === 'string' && v);
+    if (!file || DOC_FILE.test(file)) return null;
+    const abs = path.isAbsolute(file) ? file : path.resolve(typeof cwd === 'string' && cwd ? cwd : proj(), file);
+    const current = () => { try { const st = fs.statSync(abs); return st.isFile() && st.size <= EDIT_GATE.maxBytes ? fs.readFileSync(abs, 'utf8') : null; } catch { return null; } };
+    let before, after;
+    if (tool === 'Write') {
+      if (typeof ti.content !== 'string') return null;
+      const old = current();
+      if (old !== null && old !== ti.content && lineCount(old) >= EDIT_GATE.minLines) {
+        const share = keptShare(old, ti.content);
+        if (share > 0) return `this would rewrite ${path.basename(abs)} whole (${lineCount(old)} lines) with ${Math.floor(share * 100 + 1e-9)}% of its lines unchanged. Send only the part that changes, with a targeted edit (Edit or MultiEdit; in Antigravity replace_file_content or multi_replace_file_content).`;
+      }
+      before = old ?? ''; after = ti.content;
+    } else {
+      const edits = tool === 'MultiEdit' ? (Array.isArray(ti.edits) ? ti.edits : []) : [ti];
+      after = edits.map(e => typeof e?.new_string === 'string' ? e.new_string : '').join('\n');
+      // without the replaced text (an unknown tool shape), the file as it stands is the measure
+      before = edits.length && edits.every(e => typeof e?.old_string === 'string') ? edits.map(e => e.old_string).join('\n') : (current() ?? '');
+    }
+    if (elisionLines(after) > elisionLines(before)) return `the new text of ${path.basename(abs)} has a comment line in place of code (such as "// ... existing code ..."). Write the complete code; to keep code as it is, leave it out of the edit.`;
+    return null;
+  } catch { return null; }
+}
+// Commands that destroy work: a hard reset, git clean with force, a forced push or a delete on the remote, branch -D,
+// and a recursive delete of the root or the home folder. The line is read as a shell reads it, with its quotes kept:
+// only a command counts (at the start, after ; & | ( ) { } or a line break, after sudo and the like, inside
+// sh -c "...", ssh, eval and $( )), so the same words in an echo or a commit message do not. Watchkeeper's
+// conversations refuse these (gates.json denyBash names the usual spellings, this check the others); in your own
+// Antigravity chats the hook asks you first. Not a boundary: a script file or an interpreter can still hide one.
+function simpleCommands(cmd) {
+  const out = []; let cur = [], word = '', open = false, quote = '';
+  const endWord = () => { if (open) cur.push(word); word = ''; open = false; };
+  const endCmd = () => { endWord(); if (cur.length) out.push(cur); cur = []; };
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else if (ch === '\\' && quote === '"' && i + 1 < cmd.length) word += cmd[++i];
+      else word += ch;
+    } else if (ch === "'" || ch === '"') { quote = ch; open = true; }
+    else if (ch === '\\' && i + 1 < cmd.length) { word += cmd[++i]; open = true; }
+    else if (ch === '\n' || ';&|()`'.includes(ch)) endCmd();
+    else if (/\s/.test(ch)) { if (word === '{' || word === '}') { word = ''; open = false; endCmd(); } else endWord(); }
+    else { word += ch; open = true; }
+  }
+  endCmd();
+  return out;
+}
+const shortFlag = (words, ch) => words.some(w => /^-[A-Za-z]+$/.test(w) && w.includes(ch));
+function gitDestroys(a) {
+  let i = 0; while (i < a.length && a[i].startsWith('-')) i += ['-C', '-c', '--git-dir', '--work-tree', '--namespace'].includes(a[i]) ? 2 : 1;
+  const sub = a[i], rest = a.slice(i + 1), has = f => rest.includes(f), dry = has('--dry-run') || shortFlag(rest, 'n');
+  if (sub === 'reset') return has('--hard');
+  if (sub === 'clean') return !dry && (has('--force') || shortFlag(rest, 'f'));
+  if (sub === 'push') return !dry && (rest.some(w => /^--force(?:-with-lease|-if-includes)?(?:=|$)/.test(w) || w === '--mirror' || w === '--delete' || /^[+:]\S/.test(w)) || shortFlag(rest, 'f') || shortFlag(rest, 'd'));
+  if (sub === 'branch') return shortFlag(rest, 'D') || ((has('--delete') || shortFlag(rest, 'd')) && (has('--force') || shortFlag(rest, 'f')));
+  return false;
+}
+function rmDestroys(a) {
+  const flags = a.filter(w => w.startsWith('-')), home = os.homedir();
+  if (flags.includes('--no-preserve-root')) return true;
+  if (!flags.includes('--recursive') && !shortFlag(flags, 'r') && !shortFlag(flags, 'R')) return false;
+  return a.some(w => /^\/+(?:\*|\.)?$/.test(w) || /^(?:~|\$HOME|\$\{HOME\})(?:\/+(?:\*|\.)?)?$/.test(w) || w.replace(/\/+(?:\*|\.)?$/, '') === home);
+}
+function wordsDestroy(words, depth) {
+  const w = words.slice();
+  for (;;) {      // to the command itself: past VAR=value words and the wrappers of normaliseShell, with their options
+    while (w.length && /^[A-Za-z_]\w*=/.test(w[0])) w.shift();
+    const wrap = w.length ? path.basename(w[0]).toLowerCase() : '';
+    if (!WRAP.has(wrap)) break;
+    w.shift();
+    while (w.length && (w[0].startsWith('-') || (wrap === 'timeout' && /^\d+(?:\.\d+)?[smhd]?$/.test(w[0])))) { const takes = (ARGOPT[wrap] || []).includes(w[0].toLowerCase()); w.shift(); if (takes) w.shift(); }
+  }
+  if (!w.length) return false;
+  const name = path.basename(w[0]).toLowerCase(), args = w.slice(1);
+  if (name === 'git') return gitDestroys(args);
+  if (name === 'rm') return rmDestroys(args);
+  // commands given as text or as the rest of the line: sh -c "...", eval, ssh host "...", find -exec
+  if (SHELLS.has(name)) { const c = args.findIndex(x => /^-[A-Za-z]*c[A-Za-z]*$/.test(x)); return c >= 0 && destructiveCommand(args[c + 1] || '', depth + 1); }
+  if (name === 'eval') return destructiveCommand(args.join(' '), depth + 1);
+  if (name === 'ssh') return args.some((x, i) => (/\s/.test(x) && destructiveCommand(x, depth + 1)) || (i > 0 && /^(?:git|rm|sudo)$/.test(path.basename(x)) && wordsDestroy(args.slice(i), depth + 1)));
+  const ex = args.findIndex(x => /^-(?:exec|execdir|ok|okdir)$/.test(x));
+  if (ex >= 0 && wordsDestroy(args.slice(ex + 1), depth + 1)) return true;
+  // inside double quotes, $( ) and backticks still run
+  return words.some(x => /\$\(|`/.test(x) && destructiveCommand(x.replace(/^[^$`]*(?:\$\(|`)/, ''), depth + 1));
+}
+export function destructiveCommand(cmd, depth = 0) {
+  if (typeof cmd !== 'string' || !cmd || depth > 3 || cmd.length > 100000) return false;
+  try { return simpleCommands(dropInertHeredocs(cmd)).some(words => wordsDestroy(words, depth)); } catch { return false; }
+}

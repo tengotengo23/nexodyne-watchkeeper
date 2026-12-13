@@ -1,0 +1,507 @@
+{
+ "note": "P2-356: one table, two languages. reprompt/server/reprompt_engine.py and panel/src/reprompt-literals.js must both give these answers.",
+ "extract": [
+  {
+   "text": "fix the getUser() bug in src/api/users.py, it throws \"TypeError: undefined is not a function\" when id is 0, use --force only if .env has DEBUG_MODE, keep under 200ms and dont touch tests/test_users.py, version v2.3.1",
+   "literals": [
+    [
+     "call",
+     "getUser()"
+    ],
+    [
+     "path",
+     "src/api/users.py"
+    ],
+    [
+     "quote",
+     "TypeError: undefined is not a function"
+    ],
+    [
+     "number",
+     "0"
+    ],
+    [
+     "flag",
+     "--force"
+    ],
+    [
+     "file",
+     ".env"
+    ],
+    [
+     "ident",
+     "DEBUG_MODE"
+    ],
+    [
+     "number",
+     "200ms"
+    ],
+    [
+     "path",
+     "tests/test_users.py"
+    ],
+    [
+     "number",
+     "v2.3.1"
+    ]
+   ]
+  },
+  {
+   "text": "please make the page nicer, e.g. for new people, and keep it short",
+   "literals": []
+  },
+  {
+   "text": "open https://example.com/a/b?x=1, read $HOME_DIR, fix ENOENT and TS2345 in `npm run build -- --force`",
+   "literals": [
+    [
+     "url",
+     "https://example.com/a/b?x=1"
+    ],
+    [
+     "env",
+     "$HOME_DIR"
+    ],
+    [
+     "ident",
+     "ENOENT"
+    ],
+    [
+     "ident",
+     "TS2345"
+    ],
+    [
+     "code",
+     "npm run build -- --force"
+    ]
+   ]
+  },
+  {
+   "text": "1. rename parseConfig to load_config in ~/.claude/settings.json\n2. retry 3 times, wait 20 s (not 200)\n3) keep BrightPath on iPhone and JavaScript",
+   "literals": [
+    [
+     "ident",
+     "parseConfig"
+    ],
+    [
+     "ident",
+     "load_config"
+    ],
+    [
+     "path",
+     "~/.claude/settings.json"
+    ],
+    [
+     "number",
+     "3"
+    ],
+    [
+     "number",
+     "20"
+    ],
+    [
+     "number",
+     "200"
+    ],
+    [
+     "name",
+     "BrightPath"
+    ]
+   ]
+  },
+  {
+   "text": "შეასწორე ფაილი panel/src/app.js და დატოვე „გამარჯობა მსოფლიო“ 15% ფასდაკლებით, user.profile.name არ შეცვალო",
+   "literals": [
+    [
+     "path",
+     "panel/src/app.js"
+    ],
+    [
+     "quote",
+     "გამარჯობა მსოფლიო"
+    ],
+    [
+     "number",
+     "15%"
+    ],
+    [
+     "ident",
+     "user.profile.name"
+    ]
+   ]
+  },
+  {
+   "text": "run /wk status and/or check 24/7 uptime at 13:45, Node.js 22.1, see ./scripts/build.sh and ../lib/x",
+   "literals": [
+    [
+     "path",
+     "/wk"
+    ],
+    [
+     "number",
+     "24/7"
+    ],
+    [
+     "number",
+     "13:45"
+    ],
+    [
+     "file",
+     "Node.js"
+    ],
+    [
+     "number",
+     "22.1"
+    ],
+    [
+     "path",
+     "./scripts/build.sh"
+    ],
+    [
+     "path",
+     "../lib/x"
+    ]
+   ]
+  },
+  {
+   "text": "the UserService class calls fetchAll(); bump MAX_RETRIES=5 and port 8080 (was 80).",
+   "literals": [
+    [
+     "name",
+     "UserService"
+    ],
+    [
+     "call",
+     "fetchAll()"
+    ],
+    [
+     "ident",
+     "MAX_RETRIES"
+    ],
+    [
+     "number",
+     "5"
+    ],
+    [
+     "number",
+     "8080"
+    ],
+    [
+     "number",
+     "80"
+    ]
+   ]
+  },
+  {
+   "text": "a) first b) second 1) third (see 2) and (3) then 4.",
+   "literals": [
+    [
+     "number",
+     "2"
+    ],
+    [
+     "number",
+     "3"
+    ],
+    [
+     "number",
+     "4"
+    ]
+   ]
+  },
+  {
+   "text": "исправь ошибку «не найдено» в bin/wk-guard.mjs; --dry-run=true, ${WK_HOME}/state.json, x.y.z()",
+   "literals": [
+    [
+     "quote",
+     "не найдено"
+    ],
+    [
+     "path",
+     "bin/wk-guard.mjs"
+    ],
+    [
+     "flag",
+     "--dry-run=true"
+    ],
+    [
+     "path",
+     "${WK_HOME}/state.json"
+    ],
+    [
+     "call",
+     "x.y.z()"
+    ]
+   ]
+  },
+  {
+   "text": "compare 1,000 rows at 2026/12/13 with 16:9 and 0.5x; keep `a_b` and `SELECT * FROM t`; say “hello world”",
+   "literals": [
+    [
+     "number",
+     "1,000"
+    ],
+    [
+     "number",
+     "2026/12/13"
+    ],
+    [
+     "number",
+     "16:9"
+    ],
+    [
+     "number",
+     "0.5x"
+    ],
+    [
+     "code",
+     "a_b"
+    ],
+    [
+     "code",
+     "SELECT * FROM t"
+    ],
+    [
+     "quote",
+     "hello world"
+    ]
+   ]
+  },
+  {
+   "text": "",
+   "literals": []
+  },
+  {
+   "text": "call api.getUser() and a.b.c() then wait; see @/components/Button.vue and git@github.com:org/repo.git, +lib/x.py",
+   "literals": [
+    [
+     "call",
+     "api.getUser()"
+    ],
+    [
+     "call",
+     "a.b.c()"
+    ],
+    [
+     "path",
+     "@/components/Button.vue"
+    ],
+    [
+     "ident",
+     "github.com"
+    ],
+    [
+     "path",
+     "org/repo.git"
+    ],
+    [
+     "path",
+     "+lib/x.py"
+    ]
+   ]
+  },
+  {
+   "text": "x1.y() and self.save() stay; this.items.map() too, also parse() and a@b/c@d/e.ts",
+   "literals": [
+    [
+     "call",
+     "x1.y()"
+    ],
+    [
+     "call",
+     "self.save()"
+    ],
+    [
+     "call",
+     "this.items.map()"
+    ],
+    [
+     "call",
+     "parse()"
+    ],
+    [
+     "path",
+     "a@b/c@d/e.ts"
+    ]
+   ]
+  }
+ ],
+ "guard": [
+  {
+   "original": "fix the getUser() bug in src/api/users.py, it throws \"TypeError: undefined is not a function\" when id is 0, use --force only if .env has DEBUG_MODE, keep under 200ms and dont touch tests/test_users.py, version v2.3.1",
+   "rewritten": "## Objective\nFix the user bug.\n\n## Requirements\n- Fix it.\n\n## Budget\n- S: one file.",
+   "text": "## Objective\nFix the user bug.\n\n## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `getUser()`\n- `src/api/users.py`\n- `TypeError: undefined is not a function`\n- `0`\n- `--force`\n- `.env`\n- `DEBUG_MODE`\n- `200ms`\n- `tests/test_users.py`\n- `v2.3.1`\n\n## Requirements\n- Fix it.\n\n## Budget\n- S: one file.",
+   "found": 10,
+   "restored": [
+    "getUser()",
+    "src/api/users.py",
+    "TypeError: undefined is not a function",
+    "0",
+    "--force",
+    ".env",
+    "DEBUG_MODE",
+    "200ms",
+    "tests/test_users.py",
+    "v2.3.1"
+   ]
+  },
+  {
+   "original": "fix src/api/users.py and lib/db.py",
+   "rewritten": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/api/users.py`\n\n## Requirements\n- Fix.\n",
+   "text": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/api/users.py`\nVerbatim from the user (keep exactly):\n- `lib/db.py`\n\n## Requirements\n- Fix.\n",
+   "found": 2,
+   "restored": [
+    "lib/db.py"
+   ]
+  },
+  {
+   "original": "fix src/api/users.py",
+   "rewritten": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/api/users.py`\n\n## Requirements\n- Fix.\n",
+   "text": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/api/users.py`\n\n## Requirements\n- Fix.\n",
+   "found": 1,
+   "restored": []
+  },
+  {
+   "original": "retry 20 times in app.py",
+   "rewritten": "## Objective\nRetry within 200ms in app.py.",
+   "text": "## Objective\nRetry within 200ms in app.py.\n\n## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `20`",
+   "found": 2,
+   "restored": [
+    "20"
+   ]
+  },
+  {
+   "original": "make it nicer please",
+   "rewritten": "## Objective\nMake it nicer.",
+   "text": "## Objective\nMake it nicer.",
+   "found": 0,
+   "restored": []
+  },
+  {
+   "original": "keep `a`b` and x_y",
+   "rewritten": "## Objective\nKeep things.\n\n## target files/symbols\nNone named: locate them before editing.\n",
+   "text": "## Objective\nKeep things.\n\n## target files/symbols\nNone named: locate them before editing.\nVerbatim from the user (keep exactly):\n- `x_y`",
+   "found": 1,
+   "restored": [
+    "x_y"
+   ]
+  },
+  {
+   "original": "fix src/app.js, read .env, use --force, set x_y and call getUser()",
+   "rewritten": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/app.json`\n- `.env.local`\n- `--force-with-lease`\n- `max_y`\n- `getUser().name`\n",
+   "text": "## Objective\nFix it.\n\n## Target Files/Symbols\n- `src/app.json`\n- `.env.local`\n- `--force-with-lease`\n- `max_y`\n- `getUser().name`\nVerbatim from the user (keep exactly):\n- `src/app.js`\n- `.env`\n- `--force`\n- `x_y`\n- `getUser()`",
+   "found": 5,
+   "restored": [
+    "src/app.js",
+    ".env",
+    "--force",
+    "x_y",
+    "getUser()"
+   ]
+  },
+  {
+   "original": "fix src/app.js, read .env, use --force, set x_y and call getUser()",
+   "rewritten": "## Objective\nFix src/app.js. Read .env, then use --force. Set x_y, call getUser().\n",
+   "text": "## Objective\nFix src/app.js. Read .env, then use --force. Set x_y, call getUser().\n",
+   "found": 5,
+   "restored": []
+  },
+  {
+   "original": "შეასწორე app.js და lib/db.py",
+   "rewritten": "## Objective\nშეასწორე შეცდომა app.js-ში და lib/db.py-ში.",
+   "text": "## Objective\nშეასწორე შეცდომა app.js-ში და lib/db.py-ში.",
+   "found": 2,
+   "restored": []
+  },
+  {
+   "original": "fix src/app.js",
+   "rewritten": "Fix the file.",
+   "text": "## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `src/app.js`\n\nFix the file.",
+   "found": 1,
+   "restored": [
+    "src/app.js"
+   ]
+  },
+  {
+   "original": "fix src/app.js",
+   "rewritten": "## Goal\nFix the file.\n\n## Verification\n- Test.",
+   "text": "## Goal\nFix the file.\n\n## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `src/app.js`\n\n## Verification\n- Test.",
+   "found": 1,
+   "restored": [
+    "src/app.js"
+   ]
+  },
+  {
+   "original": "fix src/app.js in 20 lines",
+   "rewritten": "## Objective\nFix the file.\n\n## Requirements\n- Fix.\n\n## Verification Gate\n- Test.\n",
+   "text": "## Objective\nFix the file.\n\n## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `src/app.js`\n- `20`\n\n## Requirements\n- Fix.\n\n## Verification Gate\n- Test.",
+   "found": 2,
+   "restored": [
+    "src/app.js",
+    "20"
+   ]
+  },
+  {
+   "original": "fix src/app.js",
+   "rewritten": "",
+   "text": "## Target Files/Symbols\nVerbatim from the user (keep exactly):\n- `src/app.js`",
+   "found": 1,
+   "restored": [
+    "src/app.js"
+   ]
+  }
+ ],
+ "cap": [
+  {
+   "in": "fix the bug",
+   "out": "Fix the bug"
+  },
+  {
+   "in": "getUser returns null",
+   "out": "getUser returns null"
+  },
+  {
+   "in": "src/app.py is slow",
+   "out": "src/app.py is slow"
+  },
+  {
+   "in": "--force must stay off",
+   "out": "--force must stay off"
+  },
+  {
+   "in": ".env holds it",
+   "out": ".env holds it"
+  },
+  {
+   "in": "Already fine",
+   "out": "Already fine"
+  },
+  {
+   "in": "исправь ошибку",
+   "out": "Исправь ошибку"
+  },
+  {
+   "in": "შეასწორე ფაილი",
+   "out": "შეასწორე ფაილი"
+  },
+  {
+   "in": "user_id must stay",
+   "out": "user_id must stay"
+  },
+  {
+   "in": "x",
+   "out": "X"
+  },
+  {
+   "in": "",
+   "out": ""
+  },
+  {
+   "in": "añade una prueba",
+   "out": "Añade una prueba"
+  },
+  {
+   "in": "e.g. this",
+   "out": "e.g. this"
+  }
+ ]
+}

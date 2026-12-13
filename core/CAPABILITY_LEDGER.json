@@ -2,7 +2,7 @@
   "schema_version": "2.0.0",
   "generated_at": "2026-11-22T16:34:55.625868+00:00",
   "summary": {
-    "total_capabilities": 162,
+    "total_capabilities": 164,
     "watchkeeper_counts": {
       "bin": 37,
       "hooks": 8,
@@ -10,7 +10,7 @@
       "agents": 4,
       "skills": 8,
       "panel": 25,
-      "antigravity": 29
+      "antigravity": 31
     },
     "reprompt_v130_files": 45,
     "graphify_status": {
@@ -1107,6 +1107,28 @@
       "lifecycle_trigger": "AntigravityPluginInstall",
       "target_unified_module": "antigravity/plugins/watchkeeper/rules/graphify.md",
       "verification_assertion": "file_exists('antigravity/plugins/watchkeeper/rules/graphify.md')"
+    },
+    {
+      "id": "agy-antigravity/plugins/watchkeeper/rules/protocol.md",
+      "origin_component": "watchkeeper",
+      "source_file": "antigravity/plugins/watchkeeper/rules/protocol.md",
+      "symbols_or_entrypoints": [
+        "protocol.md"
+      ],
+      "lifecycle_trigger": "AntigravityPluginInstall",
+      "target_unified_module": "antigravity/plugins/watchkeeper/rules/protocol.md",
+      "verification_assertion": "file_exists('antigravity/plugins/watchkeeper/rules/protocol.md')"
+    },
+    {
+      "id": "agy-antigravity/plugins/watchkeeper/rules/re-prompt-prefixes.md",
+      "origin_component": "re-prompt-v1.3.0",
+      "source_file": "antigravity/plugins/watchkeeper/rules/re-prompt-prefixes.md",
+      "symbols_or_entrypoints": [
+        "re-prompt-prefixes.md"
+      ],
+      "lifecycle_trigger": "AntigravityPluginInstall",
+      "target_unified_module": "antigravity/plugins/watchkeeper/rules/re-prompt-prefixes.md",
+      "verification_assertion": "file_exists('antigravity/plugins/watchkeeper/rules/re-prompt-prefixes.md')"
     },
     {
       "id": "agy-antigravity/plugins/watchkeeper/rules/re-prompt.md",

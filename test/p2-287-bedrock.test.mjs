@@ -51,9 +51,9 @@ test('the installer deploys bedrock.md unchanged, next to the other rules', () =
   const out = JSON.parse(r.stdout);
   assert.equal(out.state, 'installed');
   const target = out.target;
-  assert.deepEqual(fs.readdirSync(path.join(target, 'rules')).sort(), ['bedrock.md', 'graphify.md', 're-prompt.md', 'watchkeeper.md']);
+  assert.deepEqual(fs.readdirSync(path.join(target, 'rules')).sort(), ['bedrock.md', 'graphify.md', 'protocol.md', 're-prompt-prefixes.md', 're-prompt.md', 'watchkeeper.md']);
   assert.equal(fs.readFileSync(path.join(target, 'rules', 'bedrock.md'), 'utf8'), fs.readFileSync(RULE, 'utf8'), 'the rule has no placeholders, so the deployed copy is the source');
   const st = spawnSync(process.execPath, [path.join(root, 'bin', 'wk-antigravity.mjs'), 'status'], { cwd: base, env, encoding: 'utf8' });
-  assert.match(st.stdout, /Rules: bedrock\.md, graphify\.md, re-prompt\.md, watchkeeper\.md\./);
+  assert.match(st.stdout, /Rules: bedrock\.md, graphify\.md, protocol\.md, re-prompt-prefixes\.md, re-prompt\.md, watchkeeper\.md\./);
   fs.rmSync(base, { recursive: true, force: true });
 });

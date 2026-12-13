@@ -4,7 +4,7 @@ trigger: always_on
 
 # Watchkeeper rules
 
-- Watchkeeper's rules apply to the conversations that do Watchkeeper work: from the moment a conversation takes a task or touches `~/.wk` until it ends. Your own chats are not changed.
+- Watchkeeper's rules apply to the conversations that do Watchkeeper work: from the moment a conversation takes a task or touches `~/.wk` until it ends. Your own chats get none of these rules. Two checks hold in every chat: the edit rules of the protocol rule, and a check on commands that destroy work: your own chat asks you first, a Watchkeeper conversation refuses.
 - Project work goes to Claude (the owner's choice, 6 Dec 2026: "i talk to gemini it uses claude to complete the highest quality work"). When the owner asks for something to be built, fixed, changed, written, tested or deployed in a project, hand it to Claude Code with the `claude-work` skill instead of doing it yourself; answer questions and talk the plan through yourself. The owner is in that chat, so ask them there when a decision is theirs. Passing on the owner's request for a deploy or a release is not doing it yourself: Claude follows the owner's own rules for those.
 - Kill switch: while the file `~/.wk/KILL` exists, do no Watchkeeper work. Stop and say so in one line.
 - Watchkeeper tasks: work only inside the task's worktree (the path `wk-task take` prints). Never change the main folder of the repository.

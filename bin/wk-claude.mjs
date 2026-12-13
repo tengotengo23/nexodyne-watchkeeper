@@ -926,7 +926,7 @@ async function run(o) {
     }
     // the id: the time and the brief's first line that says something (a bare "# Goal" heading does not)
     const now = new Date();
-    const first = brief.split('\n').map(l => l.replace(/^[#>*\s-]*(?:(?:goal|brief|task)\b\s*:?)?\s*/i, '')).find(l => /[a-z0-9]/i.test(l)) || 'work';
+    const first = brief.split('\n').map(l => l.replace(/^[#>*\s-]*(?:(?:objective|goal|brief|task)\b\s*:?)?\s*/i, '')).find(l => /[a-z0-9]/i.test(l)) || 'work';
     let id = `${stamp(now)}-${slug(first)}`, d;
     for (let i = 2; ; i++) {   // mkdir, not a check first: two runs in the same second never share a folder
       d = jobDir(id);

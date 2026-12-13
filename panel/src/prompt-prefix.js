@@ -93,7 +93,7 @@ function isLoopText(text) {
   const s = String(text || "");
   if (s.trimStart().startsWith(SYSTEM_OVERRIDE_SENTINEL)) return true;
   if (LOOP_MARKERS.some((marker) => s.includes(marker))) return true;
-  return s.includes("## Goal") && s.includes("## Verification");
+  return (s.includes("## Goal") || s.includes("## Objective")) && s.includes("## Verification"); // "## Verification Gate" too (P2-356)
 }
 
 function matchTakeTask(text) {

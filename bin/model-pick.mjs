@@ -1,6 +1,6 @@
-// Watchkeeper's model picker (P2-227). The owner's rule (16 Nov 2026): legal wording is always checked by the newest top model
-// (Fable 5.2 today, or any later one), and a user without Fable gets the best model they have.
-// The order of each lane is in config/models.json; a newer Fable needs one change there: its id first in "legal".
+// Watchkeeper's model picker (P2-227). The owner's rule (16 Nov 2026): legal wording is always checked by the best model the
+// plan has. Since 20 Dec 2026 that is Claude Pro, which has no Fable: Opus, then Sonnet.
+// The order of each lane is in config/models.json; on a plan with Fable, its id goes first in "legal".
 // There is no separate probe call (a bare call costs about US$0.16 to US$0.42 in start-up context): the first real call is the probe.
 //   - The next model is tried ONLY on the "not available" signal: is_error with api_error_status 404, or the text
 //     "There's an issue with the selected model". Claude Code also prints [claude-code:unrecognized_model] on stderr for
@@ -26,11 +26,21 @@ export const configFile = () => path.join(root(), 'config', 'models.json');
 export const MODEL_ID = /^[a-z][a-z0-9.-]{1,63}$/;
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const HOUR = 3600000;
-// "work" (P2-303): the model a Claude job of wk-claude starts on (the owner's choice, 6 Dec 2026: Fable 5.1), and at a Fable
-// usage limit the "work_fallback" model at its own effort (the owner's rule of 19 Nov 2026: Opus at max, never Sonnet).
-const DEFAULTS = { legal: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'], legal_effort_job: 'xhigh', legal_effort_ask: 'max', cache_hours: 24,
-  work: ['claude-fable-5-1', 'claude-fable-5-2', 'opus'], work_effort: 'xhigh', work_fallback: ['opus'], work_fallback_effort: 'max' };
-const EFFORT_KEYS = ['legal_effort_job', 'legal_effort_ask', 'work_effort', 'work_fallback_effort'];
+// The lanes of a Claude job of wk-claude (P2-303), for the owner's Claude Pro plan (20 Dec 2026; before it, on Max, every job ran
+// on Fable at xhigh with Opus at max behind it): "quick" on Haiku, "work" on Sonnet, "hard" on Sonnet with one Opus helper.
+const DEFAULTS = { legal: ['opus', 'sonnet'], legal_effort_job: 'high', legal_effort_ask: 'high', cache_hours: 24,
+  quick: ['haiku', 'sonnet'], quick_effort: 'medium', work: ['sonnet', 'haiku'], work_effort: 'medium', plan_effort: 'high',
+  work_fallback: ['haiku'], work_fallback_effort: 'medium', hard: ['sonnet'], hard_effort: 'high', hard_helper: ['opus'], hard_helper_effort: 'high' };
+const EFFORT_KEYS = ['legal_effort_job', 'legal_effort_ask', 'quick_effort', 'work_effort', 'plan_effort', 'work_fallback_effort', 'hard_effort', 'hard_helper_effort'];
+// What a piece of work runs on, by its kind (a queued task's kind, or an order's): { lane, effort, helper, helperEffort }. helper
+// is the one model a hard piece may call in besides Haiku and Sonnet, else null. A kind nobody knows is ordinary work.
+const QUICK_KINDS = new Set(['read', 'quick']), HARD_KINDS = new Set(['hard', 'review', 'legal']);
+export function laneFor(kind, c = config()) {
+  const k = String(kind || '').toLowerCase();
+  if (QUICK_KINDS.has(k)) return { lane: 'quick', effort: c.quick_effort, helper: null, helperEffort: null };
+  if (HARD_KINDS.has(k)) return { lane: 'hard', effort: c.hard_effort, helper: c.hard_helper[0], helperEffort: c.hard_helper_effort };
+  return { lane: 'work', effort: k === 'plan' ? c.plan_effort : c.work_effort, helper: null, helperEffort: null };
+}
 
 export function config() {
   let c = {}; try { c = JSON.parse(fs.readFileSync(configFile(), 'utf8')); } catch { /* the defaults */ }

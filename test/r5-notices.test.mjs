@@ -179,6 +179,20 @@ test('noticeDecide: a running engine whose state is over 30 minutes old gives on
   assert.deepEqual(look(r.state, { jobs: [], engine: eng(T0 + 5000), engineAlive: true, now: T0 + 20000, parts: MORNING }).sends, []);
 });
 
+test('noticeDecide: an engine that looks every 30 minutes is late only 15 minutes after its next look was due; a dead one is told at once', () => {
+  const eng = (tick, next) => ({ running: true, pid: 4242, startedAt: T0 - HOUR, lastTickAt: tick, nextLookAt: next });
+  const first = (engine, engineAlive = true) => {
+    let st = look(null, { jobs: [], engine, engineAlive: true, now: T0 }).state;
+    for (let t = T0 + MIN; t <= T0 + 120 * MIN; t += MIN) { const r = look(st, { jobs: [], engine, engineAlive, now: t }); st = r.state; if (r.sends.length) return [(t - T0) / MIN, r.sends[0].group]; }
+    return null;
+  };
+  assert.deepEqual(first(eng(T0, T0 + 30 * MIN)), [46, 'engine-stale'], 'the next look is due at 30 minutes');
+  assert.deepEqual(first(eng(T0, iso(T0 + 30 * MIN))), [46, 'engine-stale'], 'the state file writes ISO times');
+  assert.deepEqual(first(eng(T0, T0 + 5 * MIN)), [31, 'engine-stale'], 'a shorter beat keeps the 30-minute rule');
+  assert.deepEqual(first(eng(T0, T0 - MIN)), [31, 'engine-stale'], 'a next look from before the last one counts for nothing');
+  assert.equal(first(eng(T0, T0 + 30 * MIN), false)[0] <= 31, true, 'a dead process gets no extra time');
+});
+
 test('noticeDecide: quiet hours hold a notice until they end; off sends and keeps nothing; a push no phone got is tried again after 15 minutes', () => {
   let r = look(null, { jobs: [job('N', 'running')], now: T0, parts: NIGHT });
   r = look(r.state, { jobs: [job('N', 'done', T0 + 5000)], now: T0 + 10000, parts: NIGHT });

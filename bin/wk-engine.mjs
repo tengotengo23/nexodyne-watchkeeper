@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // wk-engine: Watchkeeper's week engine (P2-305 R3). A plain Node process that looks at the week every engine.tickMin minutes and,
-// when every rule holds, hands exactly one order from the owner's board to wk-claude. No model is called in any look, so a held
-// engine costs no tokens. The only worker it ever starts is `wk-claude run --from engine --order <id>`; an order's done-test never
-// passes through here (wk-claude reads it from the owner's board itself).
+// when every rule holds, hands exactly one piece of work to wk-claude: the next order from the owner's board or, when no order can
+// start, the next task waiting in the queue (~/.wk/tasks, wk-task add). Every piece is one new Claude chat of its own. No model is
+// called in any look, so a held engine costs no tokens. The only workers it ever starts are `wk-claude run --from engine --order
+// <id>` and `... --task <id>`; a done-test never passes through here (wk-claude reads it from the board, wk-task from the queue).
 //
 //   wk-engine start --owner-pid <pid>    start the engine, tied to the Claude tab or W panel window with that process id
 //   wk-engine stop                       stop the engine and every running Claude job
 //   wk-engine status [--json]            what the engine is doing, in plain words
-//   wk-engine tick [--json]              one look now: {decision, reason, nextLookAt, order}; a look by hand starts nothing
+//   wk-engine tick [--json]              one look now: {decision, reason, nextLookAt, order, tickMin, waitingTasks}; a look by
+//                                        hand starts nothing. order is the order or the queued task (then "task": true)
 //   wk-engine live                       leave the practice run (refused until docs/TERMS-REGISTER.md has the owner's approval line)
 //   wk-engine practice [--why "<text>"] [--bypass]    back to the practice run; --bypass records a safety bypass
 //
@@ -34,9 +36,10 @@ import { root, gates, killOn, tempHome, SYSTEM_ENV, PS_BIN, helperEnv } from './
 import { loadConfig, paceDecision, weekWindow, meterOk, fiveHourOf, ownerActive, meterFile, HOUR, WEEK, iso } from './steward-lib.mjs';
 import { wkHome, listTasks, ensureDir, writeFile, appendLine, readJSON, oneLine, withLock } from './gemini-lib.mjs';
 import { aliveInFlight } from './wk-dispatch.mjs';
+import { minutesOf } from './wk-task.mjs';
 import { pickReady, moveOrder, readOrders, syncBoard, SIZES, SOURCE_NAMES } from './board-lib.mjs';
-import { listJobs, view, breakerNow, lowRamFile, briefsDir, ID_RE, HOURLY_MAX, BREAK_AFTER } from './wk-claude.mjs';
-import { config as modelConfig } from './model-pick.mjs';
+import { listJobs, view, breakerNow, lowRamFile, briefsDir, waitingTasks, giveTaskBack, ID_RE, HOURLY_MAX, BREAK_AFTER } from './wk-claude.mjs';
+import { config as modelConfig, laneFor } from './model-pick.mjs';
 
 const SELF = fileURLToPath(import.meta.url), CLAUDE_WORK = path.join(path.dirname(SELF), 'wk-claude.mjs');
 const MIN = 60000, FINAL = new Set(['done', 'failed', 'stopped']);
@@ -69,6 +72,7 @@ const ago = min => (min < 1 ? 'just now' : `${plural(Math.round(min), 'minute')}
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // a clock time for the owner: 18:00 when it is today, else Tue 18:00
 export const clock = (t, now = Date.now()) => { const d = new Date(t), hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`; return d.toDateString() === new Date(now).toDateString() ? hm : `${DAYS[d.getDay()]} ${hm}`; };
+const jobWork = cj => `${cj.task ? 'task' : 'order'} ${cj.order}`;   // what a job of the engine works on: order is the id of the order or the task
 const shareWords = v => (v === 0.25 ? 'a quarter' : v === 0.5 ? 'half' : v >= 1 ? 'all' : pct(v));
 
 // ---------------------------------------------------------------- files
@@ -101,7 +105,7 @@ const realOf = p => { try { return fs.realpathSync(p); } catch { return null; } 
 // home; the rule itself is tempHome in lib.mjs, which wk-claude's clock follows too
 export function testSettingsOn() { return tempHome(wkHome()); }
 const testEnv = k => (process.env[k] && testSettingsOn() ? process.env[k] : null);
-const tickMsOf = cfg => { const t = Number(testEnv('WK_ENGINE_TICK_MS')); return Number.isFinite(t) && t >= 5 ? t : ((cfg && isObj(cfg.engine) && cfg.engine.tickMin) || 15) * MIN; };
+const tickMsOf = cfg => { const t = Number(testEnv('WK_ENGINE_TICK_MS')); return Number.isFinite(t) && t >= 5 ? t : ((cfg && isObj(cfg.engine) && cfg.engine.tickMin) || 30) * MIN; };
 
 // ---------------------------------------------------------------- the process list (who started this, and is the window still open)
 const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/;
@@ -310,16 +314,28 @@ export function paceMeter(m, now) {
   const w = isObj(m.windows) ? m.windows.seven_day : null;
   return isObj(w) && Number.isFinite(w.utilization) && Number.isFinite(w.resetsAt) && w.resetsAt * 1000 > now ? { ...m, utilization: w.utilization, resetsAt: w.resetsAt } : m;
 }
-// Fable while its own weekly window has room under the week's limit; otherwise Opus at max; neither: nothing starts.
-// set is the model handed to wk-claude (null: wk-claude's own order, Fable first, with its own fall-back to Opus at max).
-export function modelFor(meter, limit, now, mc = null) {
-  const room = k => { const w = isObj(meter) && isObj(meter.windows) ? meter.windows[k] : null; return isObj(w) && Number.isFinite(w.utilization) && (!Number.isFinite(w.resetsAt) || w.resetsAt * 1000 > now) ? w.utilization : null; };
-  const fable = room('seven_day_fable'), opus = room('seven_day_opus');
-  if (fable === null || fable < limit) return { name: 'Fable', set: null, why: fable === null ? 'the reading has no Fable window, so Fable has room' : `Fable's week is at ${pct(fable)}` };
-  if (opus !== null && opus >= limit) return { name: null, set: null, why: `Fable's week is at ${pct(fable)} and Opus's at ${pct(opus)}, both at the limit of ${pct(limit)}` };
-  let c = mc; if (!c) { try { c = modelConfig(); } catch { c = {}; } }
-  return { name: 'Opus', set: (Array.isArray(c.work_fallback) && typeof c.work_fallback[0] === 'string' && c.work_fallback[0]) || 'opus', why: `Fable's week is at ${pct(fable)}, so Opus at max` };
+// The model a piece of work starts on, by its kind (laneFor, config/models.json; the owner's Pro plan, 20 Dec 2026): Haiku for
+// read and quick, Sonnet for the rest. A model whose own weekly window is at the week's limit is passed over for the next one of
+// its lane (ordinary work: Haiku); hard work has no other model and waits. A reading without a window for a model leaves it room.
+// set is the model handed to wk-claude (null: wk-claude's own order, with its own fall-back at a usage limit).
+export function modelFor(meter, limit, now, mc = null, kind = 'work') {
+  const c = mc || modelConfig(), { lane } = laneFor(kind, c);
+  const full = m => { const k = (/(haiku|sonnet|opus|fable)/.exec(m) || [])[1], w = k && isObj(meter) && isObj(meter.windows) ? meter.windows[`seven_day_${k}`] : null; return isObj(w) && Number.isFinite(w.utilization) && (!Number.isFinite(w.resetsAt) || w.resetsAt * 1000 > now) && w.utilization >= limit ? w.utilization : null; };
+  const name = m => { const k = (/(haiku|sonnet|opus|fable)/.exec(m) || [])[1] || m; return k[0].toUpperCase() + k.slice(1); };
+  const order = [...new Set([...(c[lane] || []), ...(lane === 'work' ? c.work_fallback || [] : [])])], at = order.map(full), i = at.findIndex(u => u === null);
+  const spent = order.slice(0, i < 0 ? order.length : i).map((m, n) => `${name(m)}'s week is at ${pct(at[n])}`).join(' and ');
+  if (i < 0) return { name: null, set: null, why: `${spent}, at the limit of ${pct(limit)}` };
+  return { name: name(order[i]), set: i ? order[i] : null, why: i ? `${spent}, so ${name(order[i])}` : `${name(order[i])} has room` };
 }
+// How big a queued task is, in the board's own sizes, so that one set of rules holds for both: by the minutes it was queued with
+// or its kind's estimate (config/gemini.json). A read or quick task is small.
+const LIGHT_KINDS = new Set(['read', 'quick']);
+export function taskSize(m) {
+  if (LIGHT_KINDS.has(m.kind)) return 'S';
+  const n = minutesOf(m); return n <= 30 ? 'S' : n <= 120 ? 'M' : 'L';
+}
+// a queued task in the shape of an order, for the state file, the job record and the status
+const taskOrder = m => ({ id: m.id, title: m.title, project: m.repo, kind: m.kind || null, size: taskSize(m), task: true });
 // The owner's own agents (CP A4): a subagent of one of the owner's sessions wrote its transcript in the last pace.ownerActiveMin
 // minutes. They live in <projects>/<folder>/<session id>/subagents/; only file times are read. The jobs' own sessions are skipped.
 export function agentsAtWork(cfg, now, skipSessions = new Set()) {
@@ -359,17 +375,32 @@ function paceHold(d, win, used, meter, p, now) {
   const f = isObj(meter) ? meter.fiveHour : null, t = isObj(f) && Number.isFinite(f.resetsAt) && f.resetsAt * 1000 > now ? f.resetsAt * 1000 : null;
   return hold('five_hour', `the five-hour window is nearly full; ${t ? `next start after ${clock(t, now)}` : 'the engine waits for it to reset'}`, t);
 }
-function noOrder(skipped, { last, lastSizes, listed, p, ageMin }) {
+function noOrder(skipped, { last, lastSizes, listed, p, ageMin, slow, oldWhy }) {
   const lock = skipped.find(x => /^the \S+ area is held by /.test(x.why)), big = skipped.filter(x => /^size /.test(x.why));
   if (lock) return hold('area_locked', `order ${lock.id} waits: ${lock.why}`);
   if (big.length) {
     const size = (/^size (\S+)/.exec(big[0].why) || [])[1], n = plural(big.length, 'larger order'), w = big.length === 1 ? 'waits' : 'wait';
     return last && !lastSizes.includes(size) ? hold('size_wait', `only ${lastSizes.join(' and ')} orders start in the last ${p.lastHours} hours of the week; ${n} ${w} for the new week`)
+      : slow !== null ? hold('size_wait', `${slowText(slow)}; ${n} ${w} for the window to reset`)
+      : oldWhy ? hold('size_wait', `${oldWhy}, so only small orders start; ${n} ${w} for a fresh reading (a Claude tab you open gives one)`)
       : hold('size_wait', `the usage reading is ${Math.round(ageMin)} minutes old, so only small orders start; ${n} ${w} for a fresh reading (a Claude tab you open gives one)`);
   }
   let more = false; try { more = listed.length > 0 && readOrders().some(o => o.lane === 'ready' && listed.includes(o.id)); } catch {}
   if (more) return hold('practice_listed', `practice run: every order that could start is on the would-start list already (${listed.length})`);
   return hold('no_order', 'no order is ready on the board (an order needs a done-test and a free area)');
+}
+const slowText = f => `${pct(f)} of the five-hour window is used, so only small work starts and the rest stays free for you`;
+// The queue's turn, once no order can start: the first waiting task that may start now. {task} or a hold that says why none can;
+// {none: true} when nothing waits.
+function nextTask({ now, sizes, refused, listed, slow, last, lastSizes, p, oldWhy, ageMin }) {
+  const q = waitingTasks({ now: new Date(now) }); if (!q.tasks.length) return { none: true };
+  const n = plural(q.tasks.length, 'queued task'), w = q.tasks.length === 1 ? 'waits' : 'wait';
+  if (q.refusal) return hold('task_wait', `${n} ${w}: ${String(q.refusal.msg).replace(/\.$/, '')}`);
+  const can = q.tasks.filter(x => x.why === null && !refused.includes(x.task.id)), fits = can.filter(x => sizes.includes(taskSize(x.task))), free = fits.filter(x => !listed.includes(x.task.id));
+  if (free.length) return { task: free[0].task };
+  if (fits.length) return hold('practice_listed', `practice run: every queued task that could start is on the would-start list already (${fits.length})`);
+  if (can.length) return hold('size_wait', `${n} ${w}: ${last && !lastSizes.includes(taskSize(can[0].task)) ? `only ${lastSizes.join(' and ')} work starts in the last ${p.lastHours} hours of the week` : slow !== null ? slowText(slow) : `${oldWhy || `the usage reading is ${Math.round(ageMin)} minutes old`}, so only small work starts`}`);
+  const x = q.tasks[0]; return hold('task_wait', `${n} ${w} and none can start; ${x.task.id} ${x.why || 'was refused a little while ago'}`);
 }
 // One look at the week. It reads files and file times only and starts nothing; the caller acts on the answer:
 // {decision: start | would-start | working | hold | stop, code, reason, nextStartAfter, order, ...}. running: a live engine
@@ -399,10 +430,10 @@ export function look({ now = Date.now(), cfg, state = null, running = false, tab
   if (low) return out(halt('low_ram', lowText(low)));
   // nothing else at work (CP A4): one Claude job at a time, no Gemini task taken, the owner away and the owner's agents quiet
   const jobs = listJobs(200), liveJobs = jobs.filter(m => !FINAL.has(m.status));
-  if (cj && liveJobs.some(m => m.id === cj.id)) return out({ decision: 'working', code: 'working', reason: `working on order ${cj.order}: ${cj.title} (job ${cj.id})`, nextStartAfter: null, order: { id: cj.order, title: cj.title, project: cj.project }, job: cj.id });
+  if (cj && liveJobs.some(m => m.id === cj.id)) return out({ decision: 'working', code: 'working', reason: `working on ${jobWork(cj)}: ${cj.title} (job ${cj.id})`, nextStartAfter: null, order: { id: cj.order, title: cj.title, project: cj.project, ...(cj.task ? { task: true } : {}) }, job: cj.id });
   if (liveJobs.length) return out(hold('job_running', `a Claude job is running (${liveJobs[0].id}); one piece of work at a time`));
   let taken = []; try { taken = aliveInFlight(listTasks(), new Date(now)); } catch {}
-  if (taken.length) return out(hold('gemini_task', `Gemini has a task taken (${taken[0].id}); one piece of work at a time`));
+  if (taken.length) return out(hold('gemini_task', `${taken[0].worker === 'claude' ? 'a Claude chat' : 'Gemini'} has a task taken (${taken[0].id}); one piece of work at a time`));
   const skip = new Set(); for (const m of jobs) for (const k of [m.session_id, m.resume_session]) if (typeof k === 'string' && k) skip.add(k);
   const own = ownerActive(cfg, now, { excludeSessionIds: skip });
   if (own.active) return out(hold('owner_active', `you are at the Mac (a Claude tab wrote ${ago(own.ageMin)}); the engine waits until you have been away ${p.ownerActiveMin} minutes`, now + (p.ownerActiveMin - Math.max(0, own.ageMin)) * MIN));
@@ -411,7 +442,7 @@ export function look({ now = Date.now(), cfg, state = null, running = false, tab
   // the week against its line, on the usage reading alone (no reading: no start, and no model is asked for one)
   const maxAge = p.meterMaxAgeH * HOUR;
   if (!meterOk(pm, now, maxAge)) return out(hold('no_reading', `there is no usable usage reading (none yet, or the last is older than ${p.meterMaxAgeH} hours); the engine starts nothing blind and asks no model for one. A Claude tab you open refreshes it`));
-  const win = weekWindow(cfg, now, pm), d = paceDecision({ cfg, win, used: pm.utilization, fiveHour: fiveHourOf(meter, now, maxAge) });
+  const five = fiveHourOf(meter, now, maxAge), win = weekWindow(cfg, now, pm), d = paceDecision({ cfg, win, used: pm.utilization, fiveHour: five });
   if (!d.go) return out(paceHold(d, win, pm.utilization, meter, p, now));
   // live only: the share of the day this step of the ramp allows
   if (md.mode === 'live' && md.live.share < 1) {
@@ -423,20 +454,29 @@ export function look({ now = Date.now(), cfg, state = null, running = false, tab
   if (br && br.held) return out(hold('breaker', `${BREAK_AFTER} Claude jobs in a row failed, so new jobs wait until ${clock(br.holdUntil, now)}; then one job may try`, br.holdUntil));
   const hour = jobs.map(m => ms(m.created_at)).filter(t => t !== null && t > now - HOUR);
   if (hour.length >= HOURLY_MAX) { const t = Math.min(...hour) + HOUR; return out(hold('hourly', `${hour.length} Claude jobs started in the last hour, and ${HOURLY_MAX} an hour is the most; next start after ${clock(t, now)}`, t)); }
-  // the next order: its area's lock free, its size allowed now (S and M in the last day; only small ones on an old reading)
+  // the next piece of work: its area's lock free, its size allowed now (S and M in the last day; only small ones on an old
+  // reading, on one that has not seen the last job's own use, and from pace.fiveHourSlow of the five-hour window)
+  const unseen = jobs.find(m => m.from === 'engine' && m.meter_seen === false && (ms(m.finished_at) ?? 0) > Date.parse(pm.fetchedAt));
+  const slow = five !== null && five >= (p.fiveHourSlow ?? 0.75) ? five : null, oldWhy = unseen ? `the usage reading is older than the last job (${unseen.id})` : null;
   const ageMin = (now - Date.parse(pm.fetchedAt)) / MIN, lastSizes = Array.isArray(E.lastDaySizes) ? E.lastDaySizes : ['S', 'M'], small = Array.isArray(E.smallSizes) ? E.smallSizes : ['S'];
-  let sizes = d.lastStretch ? SIZES.filter(x => lastSizes.includes(x)) : [...SIZES]; if (ageMin > p.meterFreshMin) sizes = sizes.filter(x => small.includes(x));
+  let sizes = d.lastStretch ? SIZES.filter(x => lastSizes.includes(x)) : [...SIZES]; if (ageMin > p.meterFreshMin || unseen || slow !== null) sizes = sizes.filter(x => small.includes(x));
   const refused = Object.entries(isObj(s.refused) ? s.refused : {}).filter(([, v]) => isObj(v) && (ms(v.until) ?? 0) > now).map(([id]) => id);
   const listed = md.mode === 'practice' ? (Array.isArray(s.wouldStart) ? s.wouldStart : []).map(x => isObj(x) && x.id).filter(Boolean) : [];
-  if (!sizes.length) return out(hold('size_wait', 'no order size may start now (engine.smallSizes and engine.lastDaySizes leave none)'));
+  if (!sizes.length) return out(hold('size_wait', 'no size of work may start now (engine.smallSizes and engine.lastDaySizes leave none)'));
   const pk = pickReady({ now: new Date(now), cfg: { worker: 'claude', sizes, skip: [...refused, ...listed] } });
-  if (!pk.order) return out(noOrder(pk.skipped || [], { last: d.lastStretch, lastSizes, listed, p, ageMin }));
-  const low2 = lowRam([pk.order.project]); if (low2) return out(halt('low_ram', lowText(low2)));
-  const model = modelFor(meter, d.limit, now);
+  const why = { last: d.lastStretch, lastSizes, listed, p, ageMin, slow, oldWhy };
+  let o = pk.order, isTask = false;
+  if (!o) {   // the queue's turn; a task that waits says more than an empty board
+    const none = noOrder(pk.skipped || [], why), q = nextTask({ now, sizes, refused, ...why });
+    if (!q.task) return out(q.none || !['no_order', 'practice_listed'].includes(none.code) ? none : q);
+    o = taskOrder(q.task); isTask = true;
+  }
+  const low2 = lowRam([o.project]); if (low2) return out(halt('low_ram', lowText(low2)));
+  const model = modelFor(meter, d.limit, now, null, o.kind);
   if (!model.name) return out(hold('models_full', `${model.why}; nothing starts until one of them has room`));
-  const o = pk.order, line = `${pct(pm.utilization)} of the week used with ${pct(win.elapsed)} of it gone`;
-  if (md.mode !== 'live') return out({ decision: 'would-start', code: 'practice', reason: `practice run: would start order ${o.id}: ${o.title} (${model.name}; ${line}); ${md.why}`, nextStartAfter: null, order: o, row: pk.row, model });
-  return out({ decision: 'start', code: 'start', reason: `behind the line (${line}): order ${o.id}: ${o.title}, on ${model.name}`, nextStartAfter: null, order: o, row: pk.row, model });
+  const what = `${isTask ? 'task' : 'order'} ${o.id}: ${o.title}`, line = `${pct(pm.utilization)} of the week used with ${pct(win.elapsed)} of it gone`;
+  if (md.mode !== 'live') return out({ decision: 'would-start', code: 'practice', reason: `practice run: would start ${what} (${model.name}; ${line}); ${md.why}`, nextStartAfter: null, order: o, row: pk.row, model });
+  return out({ decision: 'start', code: 'start', reason: `behind the line (${line}): ${what}, on ${model.name}`, nextStartAfter: null, order: o, row: pk.row, model });
 }
 
 // ---------------------------------------------------------------- acting on a look (the running engine only)
@@ -449,36 +489,40 @@ function briefText(o, row) {
 }
 // `wk-claude stop` calls no model, so it gets the helpers' environment: no login, key or token (helperEnv in lib.mjs)
 const stopJob = id => { try { spawn(process.execPath, [CLAUDE_WORK, 'stop', id], { detached: true, stdio: 'ignore', env: helperEnv() }).unref(); } catch {} };
-// Hand one order to wk-claude. Only the order's id goes on the command line: wk-claude reads the order and its done-test from the
-// owner's board itself. {job} when it started, else {code, why}.
+// Hand one order or one queued task to wk-claude. Only its id goes on the command line: wk-claude reads the order and its done-test
+// from the owner's board itself, and a task from the queue. {job} when it started, else {code, why}.
 function runOrder(o, row, modelSet) {
+  if (o.task) return runWork(`task ${o.id}`, ['--task', o.id], modelSet);
   const dir = briefsDir(); let st = null; try { st = fs.lstatSync(dir); } catch {}
   if (st && !st.isDirectory()) return { code: 'error', why: `the briefs folder (${tilde(dir)}) is a link or a file, not a folder; nothing starts` };
   const file = path.join(dir, `engine-${o.id}.md`);
   try { if (!st) ensureDir(dir); fs.rmSync(file, { force: true }); fs.writeFileSync(file, briefText(o, row), { flag: 'wx', mode: 0o600 }); }
   catch (e) { return { code: 'error', why: `the brief for order ${o.id} could not be written (${e.code || oneLine(e.message)})` }; }
+  return runWork(`order ${o.id}`, ['--order', o.id, '--project', untilde(o.project), '--file', file], modelSet);
+}
+function runWork(what, args, modelSet) {
   // This child is the way to `claude -p` (wk-claude run, then its job runner, then bin/claude-run.mjs), which works on the
   // plan's login, so the environment goes on whole; the launcher itself takes API keys and the parent session's variables
   // out. WK_ENGINE=1 is the mark wk-claude asks for before it takes --from engine. The job marker stays: wk-claude starts
   // no job inside a job (R3 review, should-fix 3).
   const env = { ...process.env, WK_ENGINE: '1' }; if (modelSet) env.WK_CLAUDE_MODEL = modelSet;
-  const x = spawnSync(process.execPath, [CLAUDE_WORK, 'run', '--from', 'engine', '--order', o.id, '--wait', '0', '--project', untilde(o.project), '--file', file], { encoding: 'utf8', env, timeout: 120000 });
+  const x = spawnSync(process.execPath, [CLAUDE_WORK, 'run', '--from', 'engine', ...args, '--wait', '0'], { encoding: 'utf8', env, timeout: 120000 });
   const lines = t => String(t || '').split('\n').map(l => l.trim()).filter(Boolean), so = lines(x.stdout), se = lines(x.stderr);
   if (x.status === 5 && so[0] && ID_RE.test(so[0])) return { job: so[0] };
   const said = oneLine((x.status === 2 ? se[se.length - 1] : so[0]) || se[se.length - 1] || so[0] || (x.error && x.error.message) || 'it gave no answer').replace(/^wk-claude: /, '').slice(0, 400);
   if (x.status === 3) return { code: 'stop_switch', why: said };
-  if (x.status === 2) return { code: 'refused', why: `wk-claude refused order ${o.id}: ${said}` };
+  if (x.status === 2) return { code: 'refused', why: `wk-claude refused ${what}: ${said}` };
   if (x.status === 4) return { code: 'brake', why: said };
-  return { code: 'error', why: `wk-claude did not start order ${o.id}: ${said}` };
+  return { code: 'error', why: `wk-claude did not start ${what}: ${said}` };
 }
 function startOrder(r, s, now) {
   const o = r.order, x = runOrder(o, r.row, r.model.set), keep = { mode: r.mode, modeWhy: r.modeWhy, live: r.live, weekEndsAt: r.weekEndsAt, weekFrom: r.weekFrom };
   if (x.job) {
-    s.currentJob = { id: x.job, order: o.id, title: o.title, project: o.project, doneTest: o.doneTest, model: r.model.name, startedAt: iso(now) };
+    s.currentJob = { id: x.job, order: o.id, title: o.title, project: o.project, doneTest: o.doneTest, model: r.model.name, startedAt: iso(now), ...(o.task ? { task: true } : {}) };
     logEvent('job-start', { job: x.job, order: o.id, title: o.title, model: r.model.name }, now);
-    try { moveOrder(o.id, 'working', { job: x.job, by: 'engine' }, { now: new Date(now) }); }
+    if (!o.task) try { moveOrder(o.id, 'working', { job: x.job, by: 'engine' }, { now: new Date(now) }); }   // the job itself takes a queued task
     catch (e) { stopJob(x.job); s.currentJob.stopAsked = iso(now); logEvent('job-stop', { job: x.job, order: o.id, why: `the board refused the move to Working: ${oneLine(e && e.message)}` }, now); }
-    return { ...r, reason: `started order ${o.id}: ${o.title} (job ${x.job}, on ${r.model.name})`, job: x.job };
+    return { ...r, reason: `started ${o.task ? 'task' : 'order'} ${o.id}: ${o.title} (job ${x.job}, on ${r.model.name})`, job: x.job };
   }
   if (x.code === 'stop_switch') return { ...halt('stop_switch', STOPPED.stop_switch), ...keep };
   if (x.code === 'refused') { s.refused = { ...(isObj(s.refused) ? s.refused : {}), [o.id]: { until: iso(now + REFUSED_HOURS * HOUR), why: x.why } }; logEvent('refused', { order: o.id, why: x.why }, now); }
@@ -488,13 +532,14 @@ function noteWouldStart(r, s, now) {
   const list = Array.isArray(s.wouldStart) ? s.wouldStart : [];
   if (!list.some(x => isObj(x) && x.id === r.order.id)) {
     list.push({ id: r.order.id, title: r.order.title, size: r.order.size, model: r.model.name, at: iso(now) });
-    logEvent('would-start', { order: r.order.id, text: `would start ${r.order.id}: ${r.order.title}`, model: r.model.name }, now);
+    logEvent('would-start', { order: r.order.id, text: `would start ${r.order.task ? 'task ' : ''}${r.order.id}: ${r.order.title}`, model: r.model.name }, now);
   }
   s.wouldStart = list.slice(-LIST_MAX);
 }
 // what a job record must share with the order the engine sent; anything else is a safety bypass
 function jobMismatch(m, cj) {
   if (m.from !== 'engine') return `it is recorded as coming from ${oneLine(m.from) || 'nobody'}`;
+  if (cj.task) return m.task === cj.order && !m.order ? null : `it is recorded for task ${oneLine(m.task) || 'none'}`;   // it runs in the task's own copy, and wk-task holds the test
   if (m.order !== cj.order) return `it is recorded for order ${oneLine(m.order) || 'none'}`;
   if (cj.project && m.project_real && realOf(untilde(cj.project)) !== m.project_real) return 'it runs in another folder';
   if (cj.doneTest && (!isObj(m.doneTest) || m.doneTest.cmd !== cj.doneTest)) return 'its done-test is not the one on the owner\'s board';
@@ -509,18 +554,30 @@ function tendJob(s, now) {
   if (!m) { logEvent('job-end', { job: cj.id, order: cj.order, status: 'missing' }, now); s.currentJob = null; return; }
   const odd = cj.adopted ? null : jobMismatch(m, cj);
   if (odd && !cj.flagged) {
-    cj.flagged = true; safetyBypass(`job ${cj.id} does not match order ${cj.order}: ${odd}`, { now });
-    if (!FINAL.has(m.status) && !cj.stopAsked) { cj.stopAsked = iso(now); stopJob(cj.id); logEvent('job-stop', { job: cj.id, order: cj.order, why: `the job does not match its order: ${odd}` }, now); }
+    cj.flagged = true; safetyBypass(`job ${cj.id} does not match ${jobWork(cj)}: ${odd}`, { now });
+    if (!FINAL.has(m.status) && !cj.stopAsked) { cj.stopAsked = iso(now); stopJob(cj.id); logEvent('job-stop', { job: cj.id, order: cj.order, why: `the job does not match its ${cj.task ? 'task' : 'order'}: ${odd}` }, now); }
   }
   if (FINAL.has(m.status)) {
     try { syncBoard({ now: new Date(now) }); } catch {}
     logEvent('job-end', { job: m.id, order: cj.order, status: m.status, testCode: isObj(m.doneTest) ? m.doneTest.code ?? null : null }, now);
-    s.lastJob = { id: m.id, order: cj.order, title: cj.title, status: m.status, endedAt: m.finished_at || iso(now) }; s.currentJob = null; return;
+    s.lastJob = { id: m.id, order: cj.order, title: cj.title, status: m.status, endedAt: m.finished_at || iso(now), ...(cj.task ? { task: true } : {}) }; s.currentJob = null; return;
   }
+  if (cj.task) return;   // the board has no row for it: wk-task stop, /wk engine stop and the Stop switch end it
   const row = rows && rows.find(o => o.id === cj.order);
   if (rows && (!row || row.lane !== 'working') && !cj.stopAsked) {
     cj.stopAsked = iso(now); stopJob(cj.id);
     logEvent('job-stop', { job: cj.id, order: cj.order, why: row ? `the order left Working on the owner's board (it is in ${row.lane})` : 'the order is no longer on the owner\'s board' }, now);
+  }
+}
+// A queued task whose Claude chat is gone (the Mac restarted, the process was ended) goes back to the queue with its change saved,
+// so it never blocks the next look. Only an attempt that a job of wk-claude took and no longer works on.
+function sweepTasks(now) {
+  const held = listTasks().filter(t => t.status === 'taken' && t.worker === 'claude'); if (!held.length) return;
+  const jobs = listJobs(200);
+  for (const t of held) {
+    const of = jobs.filter(m => m.task === t.id); if (!of.length || of.some(m => !FINAL.has(m.status))) continue;
+    const b = giveTaskBack(of[0], of[0].error || 'its Claude chat ended before the task was finished');
+    if (b) logEvent('task-back', { job: of[0].id, task: t.id, ok: b.ok, status: b.status, why: b.text }, now);
   }
 }
 // At an engine's start: a job an earlier engine left running becomes this engine's job, and an engine job whose order never
@@ -528,6 +585,10 @@ function tendJob(s, now) {
 function adopt(s, now) {
   let rows = []; try { rows = readOrders(); } catch {}
   for (const m of listJobs(200)) {
+    if (m.from === 'engine' && typeof m.task === 'string' && m.task) {
+      if (!FINAL.has(m.status) && !s.currentJob) s.currentJob = { id: m.id, order: m.task, title: oneLine(m.preview).slice(0, 120), project: m.project_real || null, doneTest: null, model: null, startedAt: m.created_at || iso(now), adopted: true, task: true };
+      continue;
+    }
     if (m.from !== 'engine' || typeof m.order !== 'string') continue;
     const row = rows.find(o => o.id === m.order);
     if (!FINAL.has(m.status) && !s.currentJob) s.currentJob = { id: m.id, order: m.order, title: row ? row.title : oneLine(m.preview).slice(0, 120), project: m.project_real || (row ? row.project : null), doneTest: isObj(m.doneTest) ? m.doneTest.cmd : null, model: null, startedAt: m.created_at || iso(now), adopted: true };
@@ -536,7 +597,7 @@ function adopt(s, now) {
     }
   }
 }
-const slim = o => (isObj(o) ? { id: o.id, title: o.title, project: o.project, ...(o.area ? { area: o.area } : {}), ...(o.size ? { size: o.size } : {}), ...(o.kind ? { kind: o.kind } : {}), ...(o.doneTest ? { doneTest: o.doneTest } : {}) } : null);
+const slim = o => (isObj(o) ? { id: o.id, title: o.title, project: o.project, ...(o.area ? { area: o.area } : {}), ...(o.size ? { size: o.size } : {}), ...(o.kind ? { kind: o.kind } : {}), ...(o.doneTest ? { doneTest: o.doneTest } : {}), ...(o.task ? { task: true } : {}) } : null);
 export function newState({ now = Date.now(), cfg, ownerPid, table = null, pid = process.pid } = {}) {
   const meter = paceMeter(readJSON(meterFile(), null), now), md = modeNow(cfg, now), me = table && table.get(pid), own = table && table.get(ownerPid);
   const read = isObj(meter) && Number.isFinite(meter.resetsAt) && meter.resetsAt * 1000 > now;
@@ -557,7 +618,7 @@ export function engineTick({ now = Date.now(), table, every = null } = {}) {
   let cfg = null, r;
   try {
     cfg = loadConfig();
-    if (isObj(cfg.engine)) { keepLiveSince(cfg, now); tendJob(s, now); }
+    if (isObj(cfg.engine)) { keepLiveSince(cfg, now); tendJob(s, now); sweepTasks(now); }
     const seen = { now, cfg, state: s, running: true, table: table === undefined ? processTable() : table };
     r = look(seen);
     // the engine's job ended while this look ran: its end is recorded first and the look is made again, so that nothing
@@ -574,7 +635,7 @@ export function engineTick({ now = Date.now(), table, every = null } = {}) {
   if (r.decision === 'stop' && r.code === 'low_ram' && isObj(s.currentJob)) {
     const cj = s.currentJob;
     if (!cj.stopAsked) { cj.stopAsked = iso(now); stopJob(cj.id); logEvent('job-stop', { job: cj.id, order: cj.order, why: r.reason }, now); }
-    r = { ...r, reason: `${r.reason}; job ${cj.id} (order ${cj.order}) was asked to stop` };
+    r = { ...r, reason: `${r.reason}; job ${cj.id} (${jobWork(cj)}) was asked to stop` };
   }
   Object.assign(s, { lastTickAt: iso(now), ticks: (Number.isInteger(s.ticks) ? s.ticks : 0) + 1, decision: r.decision, code: r.code, reason: r.reason, nextStartAfter: r.nextStartAfter ?? null, order: slim(r.order), model: r.model ? r.model.name : null });
   if (r.mode) Object.assign(s, { mode: r.mode, modeWhy: r.modeWhy ?? null, live: liveView(r.live) });
@@ -635,8 +696,8 @@ function cfgOrSay() {
 }
 export function statusLine(s, now = Date.now()) {
   if (!isObj(s) || s.running !== true) return 'stopped: press Start the week (in a Claude tab: /wk engine start)';
-  if (s.decision === 'working' || s.decision === 'start') return `working: ${isObj(s.currentJob) ? `order ${s.currentJob.order}, ${s.currentJob.title}` : s.reason}`;
-  if (s.decision === 'would-start' && isObj(s.order)) return `practice run: would start order ${s.order.id}, ${s.order.title}`;
+  if (s.decision === 'working' || s.decision === 'start') return `working: ${isObj(s.currentJob) ? `${jobWork(s.currentJob)}, ${s.currentJob.title}` : s.reason}`;
+  if (s.decision === 'would-start' && isObj(s.order)) return `practice run: would start ${s.order.task ? 'task' : 'order'} ${s.order.id}, ${s.order.title}`;
   if (s.code === 'owner_active') return 'waiting: you are at the Mac';
   if (s.code === 'ahead' && ms(s.nextStartAfter) !== null) return `ahead; next start after ${clock(ms(s.nextStartAfter), now)}`;
   if (!s.decision) return 'starting: the first look is on its way';
@@ -719,7 +780,7 @@ function cmdStatus(o) {
     out.push(`It stopped ${ms(s.stoppedAt) !== null ? clock(ms(s.stoppedAt), now) : 'earlier'}: ${s.stoppedReason}.`);
     // the job it left at work: the owner reads that it still runs, and what ends it
     const cj = isObj(s.currentJob) && ID_RE.test(String(s.currentJob.id)) ? s.currentJob : null; let m = null; try { m = cj ? view(cj.id, now) : null; } catch {}
-    if (m && !FINAL.has(m.status)) out.push(cj.stopAsked ? `Job ${cj.id} (order ${cj.order}) was asked to stop and is ending.` : `Job ${cj.id} (order ${cj.order}) is still running and finishes its order. /wk engine stop or the Stop switch ends it.`);
+    if (m && !FINAL.has(m.status)) out.push(cj.stopAsked ? `Job ${cj.id} (${jobWork(cj)}) was asked to stop and is ending.` : `Job ${cj.id} (${jobWork(cj)}) is still running and finishes its ${cj.task ? 'task' : 'order'}. /wk engine stop or the Stop switch ends it.`);
   }
   const list = s && Array.isArray(s.wouldStart) ? s.wouldStart.filter(isObj) : [];
   if (md.mode === 'practice' && list.length) { out.push(`Would start, in this order (${list.length}):`); for (const x of list.slice(-12)) out.push(`  ${x.id} (${x.size}, ${x.model}) ${x.title}`); }
@@ -731,10 +792,13 @@ function cmdTick(o) {
   const now = Date.now(), table = processTable(), s = readState(), running = engineAlive(s, table);
   let r; try { r = look({ now, cfg, state: running ? s : { currentJob: s ? s.currentJob : null }, running, table }); }
   catch (e) { r = hold('error', `this look failed (${oneLine(e && e.message).slice(0, 300)})`); }
-  if (r.decision === 'start') r = { ...r, decision: 'would-start', code: running ? 'next_look' : 'not_running', reason: running ? `the running engine starts order ${r.order.id} (${r.order.title}) at its next look` : `order ${r.order.id} (${r.order.title}) would start, but the engine is not running: press Start the week` };
-  const res = { decision: r.decision, reason: r.reason, nextLookAt: running ? s.nextLookAt ?? null : null, order: slim(r.order), code: r.code, nextStartAfter: r.nextStartAfter ?? null, mode: r.mode ?? null, running };
+  if (r.decision === 'start') r = { ...r, decision: 'would-start', code: running ? 'next_look' : 'not_running', reason: running ? `the running engine starts ${r.order.task ? 'task' : 'order'} ${r.order.id} (${r.order.title}) at its next look` : `${r.order.task ? 'task' : 'order'} ${r.order.id} (${r.order.title}) would start, but the engine is not running: press Start the week` };
+  // the queue as the engine sees it, also when the look held before it came to the queue
+  let waiting = []; try { waiting = waitingTasks({ now: new Date(now) }).tasks.map(({ task: m, why }) => ({ id: m.id, title: m.title, kind: m.kind || null, size: taskSize(m), repo: tilde(m.repo), why })); } catch {}
+  const res = { decision: r.decision, reason: r.reason, nextLookAt: running ? s.nextLookAt ?? null : null, order: slim(r.order), code: r.code, nextStartAfter: r.nextStartAfter ?? null, mode: r.mode ?? null, running, tickMin: cfg.engine.tickMin, waitingTasks: waiting };
   if (o.json) console.log(JSON.stringify(res));
-  else console.log([`Week engine, a look by hand: ${res.decision}: ${res.reason}.`, running ? `The engine's next look: ${ms(res.nextLookAt) !== null ? clock(ms(res.nextLookAt), now) : 'soon'}.` : 'The engine is not running.'].join('\n'));
+  else console.log([`Week engine, a look by hand: ${res.decision}: ${res.reason}.`, running ? `The engine's next look: ${ms(res.nextLookAt) !== null ? clock(ms(res.nextLookAt), now) : 'soon'}.` : 'The engine is not running.',
+    ...(waiting.length ? [`Waiting in the queue (${waiting.length}):`, ...waiting.slice(0, 12).map(w => `  ${w.id} ${w.title}: ${w.why ? `cannot start, it ${w.why}` : 'can start'}`)] : [])].join('\n'));
   return 0;
 }
 function cmdLive() {

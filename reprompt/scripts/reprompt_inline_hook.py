@@ -478,6 +478,14 @@ def main() -> int:
         if bridge_note:
             handoff_note = f"{handoff_note}\n\n{bridge_note}" if handoff_note else bridge_note
 
+        try:
+            from wk_selective import hint
+            coding = hint('gemini', conv_id, user_input, cwd=workspace_dir)
+            if coding:
+                handoff_note = '\n\n'.join(filter(None, (handoff_note, coding)))
+        except ImportError:
+            pass
+
         parsed = parse_inline_trigger(user_input, auto_all=auto_all, over_words=over_words)
         if not parsed:
             if not user_input.startswith("/"):

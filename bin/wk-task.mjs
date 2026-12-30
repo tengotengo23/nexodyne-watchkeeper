@@ -7,6 +7,8 @@
 //   wk-task take [--id <id>] [--model-used <m>] [--run new|<run id>] -> claims the next task, makes its worktree, prints the brief;
 //               --run new starts an automation run (~/.wk/runs/<id>.json), --run <id> takes the run's next task while its budget lasts
 //   wk-task done <id> [--attempt <n>] [--note "<t>"] [--model-used <m>] -> diff, scope check, test, commit in the worktree, a suggestion
+//   wk-task take --worker claude / giveback <id> [--attempt <n>] --note "<why>"   -> the week engine's Claude job (wk-claude) claims a
+//               task (it is not Gemini's check-in), or puts it back in the queue with its change saved when the job could not finish it
 //   wk-task merge <id>                                              -> merges a verified task into its repo (never pushes)
 //   wk-task discard <id>                                            -> removes the worktree, keeps change.diff
 //   wk-task sweep [--recover] [--json]                              -> scans or recovers hung tasks via watchdog
@@ -45,7 +47,7 @@ const MAX_TRIES = 3, AUTO_REQUEUE_CAP = 3;
 export function parseArgs(argv) {
   if (argv.includes('--help') || argv.includes('-h')) return { cmd: 'help', id: null, allow: [], json: false, recover: false };
   const o = { cmd: argv[0] || '', id: null, allow: [], json: false, recover: false };
-  const VAL = { '--repo': 'repo', '--title': 'title', '--kind': 'kind', '--model': 'model', '--test': 'test', '--from': 'from', '--text': 'text', '--id': 'id', '--model-used': 'modelUsed', '--note': 'note', '--base': 'base', '--attempt': 'attempt', '--hours': 'hours', '--minutes': 'minutes', '--run': 'run', '--merge': 'merge', '--class': 'class' };
+  const VAL = { '--repo': 'repo', '--title': 'title', '--kind': 'kind', '--model': 'model', '--test': 'test', '--from': 'from', '--text': 'text', '--id': 'id', '--model-used': 'modelUsed', '--note': 'note', '--base': 'base', '--attempt': 'attempt', '--hours': 'hours', '--minutes': 'minutes', '--run': 'run', '--merge': 'merge', '--worker': 'worker', '--class': 'class' };
   const a = argv.slice(1), seen = new Set(); // P2-295: a value option given twice is refused (a guard reading the first must see what is used)
   while (a.length) {
     const x = a.shift();
@@ -64,6 +66,10 @@ export function parseArgs(argv) {
 const taskDir = id => path.join(tasksDir(), id);
 const saveMeta = m => writeFile(path.join(taskDir(m.id), 'meta.json'), JSON.stringify(m, null, 2) + '\n');
 const metaOf = id => { if (!id || !TASK_ID.test(id)) bad('give a task id (see wk-task list)'); const m = readTask(id); if (!m) bad(`no task ${id}`); return m; };
+// who works on a taken task: Gemini in Antigravity (the default), or a Claude job of the week engine (20 Dec 2026). It only
+// words the messages and the commit; every check is the same for both.
+const WORKERS = ['gemini', 'claude'];
+const workerName = m => (m && m.worker === 'claude' ? 'Claude' : 'Gemini');
 const shortTitle = (t, n) => (t.length > n ? t.slice(0, n - 1).trimEnd() + '…' : t);
 // P2-282: a task's size in minutes. meta.minutes when add set it, else config estimate_minutes[kind], else 30.
 const MIN_MINUTES = 5, MAX_MINUTES = 480;
@@ -367,7 +373,7 @@ export function checkIn(command, run, now = new Date(), extra = null) {
 
 // P2-295 FA (A-M1): a lasting reason a queued task cannot be taken. Such a task is put on hold by take (by: 'take'), so it
 // never blocks the tasks behind it; take lifts that hold by itself once the reason is gone. Nothing is deleted or moved.
-function takeBlock(t) {
+export function takeBlock(t) {
   if (!t.repo || !fs.existsSync(t.repo)) return { reason: 'repo-gone', folder: t.repo || null };
   if (git(t.repo, ['rev-parse', '--git-dir'], { allowFail: true }) === null) return { reason: 'not-git', folder: t.repo };
   const wt = wtOf(t);
@@ -419,6 +425,7 @@ const sameDay = (iso, now) => { const d = new Date(iso); return !isNaN(d) && sta
 const printNode = () => workerNode({ root: path.resolve(BIN, '..') });
 const doneCmd = m => `${JSON.stringify(printNode())} ${JSON.stringify(path.join(BIN, 'wk-task.mjs'))} done ${m.id}${attemptOf(m) >= 2 ? ` --attempt ${attemptOf(m)}` : ''}`;
 export function takeTask(o, now = new Date()) {
+  if (o.worker !== undefined && !WORKERS.includes(o.worker)) bad(`--worker takes ${WORKERS.join(' or ')}`);
   let runId = o.run !== undefined && o.run !== 'new' ? String(o.run) : null;
   let outcome = 'error', reason = null, emptyReason = null;
   try {
@@ -433,7 +440,8 @@ export function takeTask(o, now = new Date()) {
     else { outcome = 'error'; reason = oneLine(String(e && e.message || e)).slice(0, 160) || 'take failed'; }
     throw e;
   }
-  finally { checkIn('take', runId, now, { outcome, reason }); }
+  // the check-in is the sign of life of the owner's Antigravity automation: a Claude job's take never stands in for it
+  finally { if (o.worker !== 'claude') checkIn('take', runId, now, { outcome, reason }); }
 }
 function takeLocked(o, now, setRun, setEmpty = () => {}) {
   if (killed()) throw new Stop(3, KILL_MSG());
@@ -513,7 +521,7 @@ function takeLocked(o, now, setRun, setEmpty = () => {}) {
       git(m.repo, ['worktree', 'add', '--detach', wt, base]);
       wtAdded = true;
       // base_branch: the branch the owner's repository was on; an automatic merge lands only there (null: on no branch)
-      Object.assign(m, { status: 'taken', taken_at: now.toISOString(), worktree: wt, base, base_branch: branchOf(m.repo), attempt, claim_nonce: nonce, ...(o.modelUsed ? { model_used: oneLine(o.modelUsed).slice(0, 80) } : {}) });
+      Object.assign(m, { status: 'taken', taken_at: now.toISOString(), worktree: wt, base, base_branch: branchOf(m.repo), attempt, claim_nonce: nonce, worker: o.worker === 'claude' ? 'claude' : null, ...(o.modelUsed ? { model_used: oneLine(o.modelUsed).slice(0, 80) } : {}) });
       saveMeta(m);
       pinSeal(m, { base_branch: m.base_branch, base, attempt });
       recordCrossing({ kind: 'task', id: m.id, from: m.from, to: oneLine(o.modelUsed || 'gemini').slice(0, 40), event: 'taken', title: m.title }, now);
@@ -623,7 +631,7 @@ export function doneTask(o, now = new Date()) {
   if (r && r.m && r.m.status && r.m.status !== 'taken') {
     const st = r.m.status;
     const event = st === 'queued' ? 'requeued' : st === 'merged' || st === 'verified' ? 'done' : r.code === 0 ? 'done' : 'failed';
-    recordCrossing({ kind: 'task', id: r.m.id, from: r.m.model_used || 'gemini', to: r.m.from || 'owner', event, title: r.m.title }, now);
+    recordCrossing({ kind: 'task', id: r.m.id, from: r.m.model_used || r.m.worker || 'gemini', to: r.m.from || 'owner', event, title: r.m.title }, now);
   }
   return r;
 }
@@ -648,6 +656,23 @@ export function releaseTask(o) {
   const had = fs.existsSync(f);
   fs.rmSync(f, { force: true });
   return { m, code: 0, msg: had ? `Released ${m.id}.` : `${m.id} was not held.` };
+}
+// A Claude job that ended before its task was done (a usage limit, the Stop switch, a crash) puts the task back in the queue: the
+// work so far is saved first as a diff (change.diff and change.attempt<N>.diff, untracked files included), then the worktree
+// goes and a fresh attempt may start. Only a task a Claude job holds; a diff that cannot be written leaves everything in place.
+export function giveBackTask(o, now = new Date()) {
+  metaOf(o.id);
+  return withTaskLock(o.id, () => {
+    const m = metaOf(o.id), rq = requeuedRefusal(m, o);
+    if (rq) fail(rq);
+    if (m.status !== 'taken' || m.worker !== 'claude') fail(`task ${m.id} is ${m.status}${m.status === 'taken' ? ', and no Claude job holds it' : ''}; giveback is for a task a Claude job took`);
+    const wt = liveWt(m);
+    if (wt) { if (stageAll(wt, m).length) writeDiff(wt, m); else fs.rmSync(diffFile(m), { force: true }); }
+    const note = oneLine(o.note || 'the Claude job ended before the task was done').slice(0, MAX_NOTE);
+    const r = requeueAfterMerge(m, now, note.replace(/[.\s]*$/, '.'), { lead: 'Given back', could: 'finish' });
+    recordCrossing({ kind: 'task', id: m.id, from: 'claude', to: m.from || 'owner', event: r.code ? 'failed' : 'requeued', title: m.title }, now);
+    return r;
+  });
 }
 // P2-276 review: an agent from an earlier attempt (its task was requeued after it went quiet) must not hand in its work as
 // the new attempt's: from attempt 2 on, done needs --attempt with the current number.
@@ -682,10 +707,10 @@ function doneLocked(o, now) {
   const files = stageAll(wt, m);
   const t = shortTitle(m.title, 120);
   const models = `Suggested model: ${m.model}. Model used: ${m.model_used || 'not given'}.`;
-  const say = (title, lines, action) => addSuggestion({ from: 'watchkeeper', title, detail: [...lines, models, ...(m.note ? [`Gemini's note: ${m.note}`] : [])].join('\n').slice(0, 4000), action }, now);
+  const say = (title, lines, action) => addSuggestion({ from: 'watchkeeper', title, detail: [...lines, models, ...(m.note ? [`${workerName(m)}'s note: ${m.note}`] : [])].join('\n').slice(0, 4000), action }, now);
   if (!files.length) {
     m.status = 'no-change'; removeWorktree(m); saveMeta(m);
-    say(`Gemini finished "${t}" with no change`, ['Nothing was changed, so there is nothing to merge.']);
+    say(`${workerName(m)} finished "${t}" with no change`, ['Nothing was changed, so there is nothing to merge.']);
     return { m, code: 0, msg: `No change in ${m.id}. The worktree is removed.` };
   }
   writeDiff(wt, m);
@@ -698,7 +723,7 @@ function doneLocked(o, now) {
       return { m, code: 1, msg: `Out of scope: ${out.slice(0, 10).join(', ')}. Change only the allowed files (${v.allow.join(', ')}). In the worktree, fix it and run done again (try ${n} of ${MAX_TRIES}).` };
     }
     m.status = 'out-of-scope'; writeFile(path.join(taskDir(m.id), 'verify.json'), JSON.stringify(verify, null, 2) + '\n'); saveMeta(m);
-    say(`Gemini changed files outside "${t}"`, [`Files outside the allowed list (${v.allow.join(', ')}): ${out.slice(0, 20).join(', ')}${out.length > 20 ? ', …' : ''}.`, 'Nothing was merged. The change is kept: discard it, or Gemini can fix it and run done again.']);
+    say(`${workerName(m)} changed files outside "${t}"`, [`Files outside the allowed list (${v.allow.join(', ')}): ${out.slice(0, 20).join(', ')}${out.length > 20 ? ', …' : ''}.`, `Nothing was merged. The change is kept: discard it, or ${workerName(m)} can fix it and run done again.`]);
     return { m, code: 1, msg: `Out of scope: ${out.slice(0, 10).join(', ')}. Change only the allowed files (${v.allow.join(', ')}), then run done again.` };
   }
   if (v.test) {
@@ -734,13 +759,13 @@ function doneLocked(o, now) {
       return { m, code: 1, msg: `The test ${why}. Last lines:\n${tail(verify.test.tail, 15)}\nIn the worktree, fix it and run done again (try ${n} of ${MAX_TRIES}).` };
     }
     m.status = 'failed'; saveMeta(m);
-    say(`Gemini's work on "${t}" failed its test`, [`Test: ${v.test} (${why}).`, `Last lines:\n${tail(verify.test.tail, 10)}`, 'Nothing was merged. Gemini can fix it and run done again, or you discard it.']);
+    say(`${workerName(m)}'s work on "${t}" failed its test`, [`Test: ${v.test} (${why}).`, `Last lines:\n${tail(verify.test.tail, 10)}`, `Nothing was merged. ${workerName(m)} can fix it and run done again, or you discard it.`]);
     return { m, code: 1, msg: `The test ${why}. Last lines:\n${tail(verify.test.tail, 15)}\nFix it in the worktree and run done again.` };
   }
   // passed (or no test set): commit inside the worktree; the repository's own hooks run as usual
   if (git(wt, ['diff', '--cached', '--quiet'], { allowFail: true }) === null) {
     const who = (git(wt, ['config', 'user.email'], { allowFail: true }) || '').trim() ? [] : ['-c', 'user.name=Watchkeeper', '-c', 'user.email=watchkeeper@localhost'];
-    try { git(wt, [...who, 'commit', '-q', '-m', `Gemini: ${shortTitle(m.title, 150)}`, '-m', `Watchkeeper task ${m.id}. ${models}`]); }
+    try { git(wt, [...who, 'commit', '-q', '-m', `${workerName(m)}: ${shortTitle(m.title, 150)}`, '-m', `Watchkeeper task ${m.id}. ${models}`]); }
     catch (e) { m.status = 'failed'; saveMeta(m); say(`Watchkeeper could not commit "${t}"`, [e.message, 'Nothing was merged.']); return { m, code: 1, msg: `The commit failed: ${e.message}` }; }
   }
   m.commit = git(wt, ['rev-parse', 'HEAD']).trim();
@@ -768,7 +793,7 @@ function doneLocked(o, now) {
     return { m, code: 0, msg: `Verified ${m.id}${v.test ? ': the test passes' : ' (no test set)'}. ${tc ? tc + ' ' : ''}Claude reviews it; ${after}` };
   }
   const sealLine = seal.ok ? [] : [`Watchkeeper will not merge it by itself: ${SEAL_WHY[seal.why] || SEAL_WHY.changed}.`];
-  const s = say(`Gemini finished "${t}". ${v.test ? 'Tests pass' : 'No test was set'}. Merge it?`,
+  const s = say(`${workerName(m)} finished "${t}". ${v.test ? 'Tests pass' : 'No test was set'}. Merge it?`,
     [...sealLine, ...tcLine, `Files: ${files.slice(0, 30).join(', ')}${files.length > 30 ? ', …' : ''}.`, v.test ? `Test: ${v.test} (passed).` : 'No test was set for this task, so only the file check ran.'], { type: 'task-merge', ref: m.id });
   if (!seal.ok) { m.seal_card_at = now.toISOString(); saveMeta(m); }
   return { m, code: 0, msg: `Verified ${m.id}${v.test ? ': the test passes' : ' (no test set)'}. The owner sees it in the W panel as suggestion ${s.id}.` };
@@ -1041,7 +1066,8 @@ export function envWaitMsg(m, line) {
 }
 // Like the watchdog's requeue: the change is saved as change.attempt<N>.diff, the worktree and the claim are removed, and the
 // task goes back in the queue for a fresh attempt. After AUTO_REQUEUE_CAP requeues the task ends failed.
-function requeueAfterMerge(m, now, note) {
+// P2-295's way back, also used by giveback below: what says what did not happen, in the messages.
+function requeueAfterMerge(m, now, note, { lead = 'Not merged', could = 'merge' } = {}) {
   const sealOk = readSeal(m.id, m).ok;   // read before the base is cleared
   const n = attemptOf(m);
   try { if (fs.lstatSync(diffFile(m)).isFile()) fs.copyFileSync(diffFile(m), path.join(taskDir(m.id), `change.attempt${n}.diff`)); } catch {}
@@ -1050,16 +1076,16 @@ function requeueAfterMerge(m, now, note) {
   const t = shortTitle(m.title, 120);
   if ((Number(m.requeue_count) || 0) >= AUTO_REQUEUE_CAP) {
     m.status = 'failed'; m.requeue_note = note; delete m.merge_wait; saveMeta(m);
-    addSuggestion({ from: 'watchkeeper', title: `Watchkeeper could not merge "${t}"`, detail: [note, `It was requeued ${AUTO_REQUEUE_CAP} times, so it stops here. Nothing was merged. The last change is in change.attempt${n}.diff.`].join('\n').slice(0, 4000) }, now);
-    return { m, code: 1, msg: `Not merged: ${note} The task was requeued ${AUTO_REQUEUE_CAP} times, so it ends failed.` };
+    addSuggestion({ from: 'watchkeeper', title: `Watchkeeper could not ${could} "${t}"`, detail: [note, `It was requeued ${AUTO_REQUEUE_CAP} times, so it stops here. Nothing was merged. The last change is in change.attempt${n}.diff.`].join('\n').slice(0, 4000) }, now);
+    return { m, code: 1, msg: `${lead}: ${note} The task was requeued ${AUTO_REQUEUE_CAP} times, so it ends failed.` };
   }
   Object.assign(m, { status: 'queued', taken_at: null, worktree: null, base: null, stalled_at: null, stall_note: null, stalled_suggestion_id: null,
-    last_activity_at: null, claim_nonce: null, commit: null, merge_wait: null, requeue_count: (Number(m.requeue_count) || 0) + 1, attempt: n + 1,
+    last_activity_at: null, claim_nonce: null, worker: null, commit: null, merge_wait: null, requeue_count: (Number(m.requeue_count) || 0) + 1, attempt: n + 1,
     last_recovered_at: now.toISOString(), requeue_note: note, done_tries: 0 });
   delete m.start_base;
   saveMeta(m);
   if (sealOk) writeSeal(m.id, sealFieldsOf(m), null);   // A-M2 (b): an intact seal follows the requeue (pin cleared); a bad one stays bad
-  return { m, code: 0, msg: `Not merged: ${note} The task is back in the queue for attempt ${n + 1}; the earlier change is saved as change.attempt${n}.diff.` };
+  return { m, code: 0, msg: `${lead}: ${note} The task is back in the queue for attempt ${n + 1}; the earlier change is saved as change.attempt${n}.diff.` };
 }
 export const noPinMsg = m => `Gemini started this task while the repository was on no branch, so Watchkeeper cannot tell where the change belongs; check out the branch you want and merge it yourself: wk-task merge ${m.id}.`;
 function mergeWait(m, now, reason, msg, files = []) {
@@ -1383,15 +1409,15 @@ function show(o) {
 
 const isMain = (() => { try { return !!process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname); } catch { return false; } })();
 if (isMain) {
-  const USAGE = 'usage: wk-task add [--minutes <5-480>]|take [--run new|<run id>]|done|merge|automerge [--all] [--id <id>] [--json]|undo <id>|discard|hold|release|sweep|list|show|inbox --brief (see the top of bin/wk-task.mjs)';
+  const USAGE = 'usage: wk-task add [--minutes <5-480>]|take [--run new|<run id>]|done|giveback|merge|automerge [--all] [--id <id>] [--json]|undo <id>|discard|hold|release|sweep|list|show|inbox --brief (see the top of bin/wk-task.mjs)';
   let code = 0;
   try {
     const o = parseArgs(process.argv.slice(2));
     if (o.cmd === 'help') console.log(USAGE);
     else if (o.cmd === 'add') console.log(addTask(o).id);
     else if (o.cmd === 'take') { const m = takeTask(o); console.log(o.json ? JSON.stringify(m) : brief(m)); }
-    else if (['done', 'merge', 'undo', 'discard', 'hold', 'release'].includes(o.cmd)) {
-      const r = { done: doneTask, merge: mergeTask, undo: undoTask, discard: discardTask, hold: holdTask, release: releaseTask }[o.cmd](o);
+    else if (['done', 'giveback', 'merge', 'undo', 'discard', 'hold', 'release'].includes(o.cmd)) {
+      const r = { done: doneTask, giveback: giveBackTask, merge: mergeTask, undo: undoTask, discard: discardTask, hold: holdTask, release: releaseTask }[o.cmd](o);
       (r.code ? console.error : console.log)(r.msg); code = r.code;
     }
     else if (o.cmd === 'sweep') code = runWatchdogCli([o.recover ? 'recover' : 'scan', ...(o.json ? ['--json'] : [])]);

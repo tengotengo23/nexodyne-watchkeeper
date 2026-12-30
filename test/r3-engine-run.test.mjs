@@ -97,11 +97,11 @@ function fresh() {
   return Date.now();
 }
 // the usage reading (written in one step: the running engine reads it at any moment)
-function reading(now, { used = 0.30, hoursLeft = 84, ageMin = 1, fable = 0.20, opus = 0.10 } = {}) {
+function reading(now, { used = 0.30, hoursLeft = 84, ageMin = 1, sonnet = 0.20, haiku = 0.10 } = {}) {
   const resetsAt = Math.round((now + hoursLeft * HOUR) / 1000), w = u => ({ utilization: u, resetsAt, status: 'allowed' });
   const five = { utilization: 0.10, resetsAt: Math.round((now + 2 * HOUR) / 1000) };
   const m = { fetchedAt: iso(now - ageMin * MIN), utilization: used, resetsAt, status: 'allowed', fiveHour: five,
-    windows: { seven_day: w(used), seven_day_fable: w(fable), seven_day_opus: w(opus), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
+    windows: { seven_day: w(used), seven_day_sonnet: w(sonnet), seven_day_haiku: w(haiku), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
   const f = path.join(WK, 'steward', 'meter.json'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', JSON.stringify(m)); fs.renameSync(f + '.tmp', f);
   return resetsAt * 1000;
 }
@@ -166,7 +166,7 @@ test('the weekly reset: a usage reading of the new week stops the engine, and th
   const w = openWindow(), e = press(w);
   assert.match(e.out, /It stops when this window closes, on the Stop switch, at the weekly reset \(.+\) or on LOW_RAM\./);
   const s0 = await looks(3); assert.equal(s0.weekEndsAt, iso(end)); assert.equal(s0.weekFrom, 'reading'); assert.equal(s0.running, true);
-  reading(Date.now(), { used: 0.01, hoursLeft: 167.5, fable: 0, opus: 0 });   // the week turned over
+  reading(Date.now(), { used: 0.01, hoursLeft: 167.5, sonnet: 0, haiku: 0 });   // the week turned over
   const s = await stopped();
   assert.equal(s.stoppedCode, 'weekly_reset'); assert.equal(s.stoppedReason, 'the week has reset; the new week needs a new press');
   assert.ok(await until(() => gone(e.pid), 10000));
@@ -245,10 +245,10 @@ test('a held engine calls no model: 100 looks of the real engine, 0 calls of the
   const j1 = await atWork();
   const t0 = state().ticks; await looks(t0 + 10);
   assert.deepEqual(jobIds(), [j1], 'exactly one job'); assert.equal(calls().length, 1);
-  let s = state(); assert.equal(s.decision, 'working'); assert.equal(s.currentJob.id, j1); assert.equal(s.currentJob.order, 'o1'); assert.equal(s.currentJob.model, 'Fable');
+  let s = state(); assert.equal(s.decision, 'working'); assert.equal(s.currentJob.id, j1); assert.equal(s.currentJob.order, 'o1'); assert.equal(s.currentJob.model, 'Sonnet');
   assert.equal(lane('o1'), 'working'); assert.equal(row('o1').job, j1); assert.equal(lane('o2'), 'ready');
   const m = C.view(j1); assert.equal(m.from, 'engine'); assert.equal(m.order, 'o1'); assert.equal(m.doneTest.cmd, 'test -f built.txt', 'the done-test is the board\'s own'); assert.equal(m.project_real, PROJ);
-  assert.match(run(['status'], LIVE).stdout, new RegExp(`^Week engine: working: order o1, ${TITLE}\\nMode: live, step 1 of 3[^\\n]*\\nLast look [^\\n]* It runs while claude \\(process ${w.pid}\\) stays open\\.\\nJob ${j1} on Fable, started `));
+  assert.match(run(['status'], LIVE).stdout, new RegExp(`^Week engine: working: order o1, ${TITLE}\\nMode: live, step 1 of 3[^\\n]*\\nLast look [^\\n]* It runs while claude \\(process ${w.pid}\\) stays open\\.\\nJob ${j1} on Sonnet, started `));
   // the job ends and its done-test passes: the board closes the order, and the engine goes on to the next one
   fs.writeFileSync(GATE, '');
   assert.ok(await until(() => lane('o1') === 'done' && lane('o2') === 'done'), 'both orders are done');

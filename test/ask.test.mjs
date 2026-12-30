@@ -47,27 +47,27 @@ const runAsync = (s, args, extra = {}) => new Promise(resolve => {
 });
 const Q = 'Should the next app be a bedtime story builder for ages 4 to 7, or a calm breathing timer for 8 to 11?';
 
-test('ask uses the picker: a 404 falls back to fable and is remembered; a 429 asks the same model again', () => {
+test('ask uses the picker: a 404 falls back to the order\'s next model and is remembered; a 429 asks the same model again', () => {
   const s = sandbox();
-  let r = run(s, [Q], { FAKE_MISSING: 'claude-fable-5-2' });
+  let r = run(s, [Q], { FAKE_MISSING: 'opus' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /claude-fable-5-2 is not available on this plan; asking fable instead\./);
+  assert.match(r.stdout, /opus is not available on this plan; asking sonnet instead\./);
   const models = () => s.calls().map(c => c.argv[c.argv.indexOf('--model') + 1]);
-  assert.deepEqual(models(), ['claude-fable-5-2', 'fable']);
-  assert.ok(s.calls().every(c => c.argv[c.argv.indexOf('--effort') + 1] === 'max'));
+  assert.deepEqual(models(), ['opus', 'sonnet']);
+  assert.ok(s.calls().every(c => c.argv[c.argv.indexOf('--effort') + 1] === 'high'));
   const [id] = fs.readdirSync(s.advice).filter(x => !x.startsWith('.'));
   const meta = JSON.parse(fs.readFileSync(path.join(s.advice, id, 'meta.json'), 'utf8'));
-  assert.equal(meta.model, 'fable'); assert.deepEqual(meta.unavailable, ['claude-fable-5-2']); assert.equal(meta.status, 'answered');
+  assert.equal(meta.model, 'sonnet'); assert.deepEqual(meta.unavailable, ['opus']); assert.equal(meta.status, 'answered');
   const audit = fs.readFileSync(path.join(s.home, '.wk', 'model-audit.jsonl'), 'utf8');
-  assert.match(audit, /"ev":"model-fallback","lane":"legal","from":"ask [^"]+","model":"claude-fable-5-2","next":"fable"/);
-  // the next question goes straight to fable (the 24-hour cache)
-  r = run(s, [Q + ' Second.'], { FAKE_MISSING: 'claude-fable-5-2' });
-  assert.equal(r.status, 0); assert.deepEqual(models().slice(2), ['fable']);
+  assert.match(audit, /"ev":"model-fallback","lane":"legal","from":"ask [^"]+","model":"opus","next":"sonnet"/);
+  // the next question goes straight to sonnet (the 24-hour cache)
+  r = run(s, [Q + ' Second.'], { FAKE_MISSING: 'opus' });
+  assert.equal(r.status, 0); assert.deepEqual(models().slice(2), ['sonnet']);
   // a 429 never downgrades
   const t = sandbox();
   r = run(t, [Q], { FAKE_MODE: 'busy429' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(t.calls().map(c => c.argv[c.argv.indexOf('--model') + 1]), ['claude-fable-5-2', 'claude-fable-5-2']);
+  assert.deepEqual(t.calls().map(c => c.argv[c.argv.indexOf('--model') + 1]), ['opus', 'opus']);
   assert.ok(!fs.existsSync(path.join(t.home, '.wk', 'model-audit.jsonl')) || !/model-fallback/.test(fs.readFileSync(path.join(t.home, '.wk', 'model-audit.jsonl'), 'utf8')));
 });
 
@@ -85,13 +85,13 @@ test('ask: answers, saves the answer and record, runs Claude read-only with the 
   const s = sandbox();
   const r = run(s, ['--from', 'gemini', '--project', s.proj, Q]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /Asking Claude \(claude-fable-5-2, max effort, read-only\)/);   // P2-227: the legal order's first model, not the fable alias (5.1)
+  assert.match(r.stdout, /Asking Claude \(opus, high effort, read-only\)/);   // P2-227: the legal order's first model
   assert.match(r.stdout, /Answer: Yes, build it\./);
   const [id] = fs.readdirSync(s.advice).filter(x => !x.startsWith('.'));
   assert.match(id, /^\d{8}-\d{6}-should-the-next-app-be-a-bedtime/);
   const meta = JSON.parse(fs.readFileSync(path.join(s.advice, id, 'meta.json'), 'utf8'));
   assert.equal(meta.status, 'answered'); assert.equal(meta.from, 'gemini'); assert.equal(meta.cost_usd, 1.25); assert.equal(meta.pid, null);
-  assert.equal(meta.model, 'claude-fable-5-2'); assert.equal(meta.effort, 'max');
+  assert.equal(meta.model, 'opus'); assert.equal(meta.effort, 'high');
   const ans = path.join(s.advice, id, 'answer.md');
   assert.match(fs.readFileSync(ans, 'utf8'), /answering for the owner/);
   assert.equal(fs.statSync(ans).mode & 0o777, 0o600);
@@ -100,7 +100,7 @@ test('ask: answers, saves the answer and record, runs Claude read-only with the 
   const [c] = s.calls();
   const a = c.argv, after = flag => a.slice(a.indexOf(flag) + 1);
   assert.equal(fs.realpathSync(c.cwd), fs.realpathSync(s.work));
-  assert.deepEqual(after('--model').slice(0, 1), ['claude-fable-5-2']); assert.deepEqual(after('--effort').slice(0, 1), ['max']);
+  assert.deepEqual(after('--model').slice(0, 1), ['opus']); assert.deepEqual(after('--effort').slice(0, 1), ['high']);
   assert.deepEqual(after('--allowedTools').slice(0, 3), ['Read', 'Grep', 'Glob']);
   for (const t of ['Bash', 'Edit', 'Write', 'WebFetch', 'Agent']) assert.ok(after('--disallowedTools').includes(t), t);
   const voice = after('--append-system-prompt-file')[0];

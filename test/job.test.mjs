@@ -219,7 +219,7 @@ const auditLines = () => { try { return fs.readFileSync(AUDIT, 'utf8').trim().sp
 const modelsOf = calls => calls.map(c => c.argv[c.argv.indexOf('--model') + 1]);
 const effortOf = c => (c.argv.includes('--effort') ? c.argv[c.argv.indexOf('--effort') + 1] : null);
 
-test('a legal prompt runs on claude-fable-5-2 at xhigh, whatever model was picked; the label and the events say so', async () => {
+test('a legal prompt runs on the legal order\'s first model (Opus, high effort, on Claude Pro), whatever model was picked; the label and the events say so', async () => {
   clearPick();
   const n0 = fakeCalls().length;
   const r = start(['--model', 'sonnet', '--json'], {}, 'Update the privacy policy for the new form');
@@ -227,16 +227,16 @@ test('a legal prompt runs on claude-fable-5-2 at xhigh, whatever model was picke
   assert.equal(s.legal, true);
   const m = await until(s.id, ['waiting', 'failed']);
   assert.equal(m.state, 'waiting', m.last_text);   // the stderr unrecognized_model tag is not a failure
-  assert.equal(m.model, 'sonnet'); assert.equal(m.legal, true); assert.equal(m.model_id, 'claude-fable-5-2'); assert.equal(m.effort, 'xhigh');
+  assert.equal(m.model, 'sonnet'); assert.equal(m.legal, true); assert.equal(m.model_id, 'opus'); assert.equal(m.effort, 'high');
   const calls = fakeCalls().slice(n0); assert.equal(calls.length, 1);
-  assert.deepEqual(modelsOf(calls), ['claude-fable-5-2']); assert.equal(effortOf(calls[0]), 'xhigh');
+  assert.deepEqual(modelsOf(calls), ['opus']); assert.equal(effortOf(calls[0]), 'high');
   for (const f of FORBIDDEN) assert.ok(!calls[0].argv.some(x => x.includes(f)), f);
   const ev = events(s.id);
   assert.ok(ev.some(e => e.type === 'note' && /Legal wording \("privacy policy"\)/.test(e.text)));
   const mev = ev.find(e => e.type === 'model');
-  assert.deepEqual([mev.model, mev.effort, mev.text], ['claude-fable-5-2', 'xhigh', 'Legal: newest top model (claude-fable-5-2)']);
+  assert.deepEqual([mev.model, mev.effort, mev.text], ['opus', 'high', 'Legal: newest top model (opus)']);
   const row = JSON.parse(job(['show', s.id, '--json']).stdout);
-  assert.deepEqual([row.legal, row.model_id, row.effort], [true, 'claude-fable-5-2', 'xhigh']);
+  assert.deepEqual([row.legal, row.model_id, row.effort], [true, 'opus', 'high']);
   assert.ok(row.events.some(e => e.type === 'model'));
   assert.match(start([], {}, 'Rewrite the terms of service').stdout, /\(Legal: newest top model, /);
   await stopAll();
@@ -270,33 +270,33 @@ test('a stop before the runner starts claude: claude never starts, and the runne
   job(['_run', w]); assert.equal(meta(w).state, 'stopped'); assert.equal(fakeCalls().length, n1);
 });
 
-test('a 404 falls back to fable and is logged; the next run skips 5-2 for 24 hours; then 5-2 is tried again', async () => {
+test('a 404 falls back to the next model and is logged; the next run skips it for 24 hours; then it is tried again', async () => {
   clearPick();
-  const env = { FAKE_JOB_MISSING: 'claude-fable-5-2' };
+  const env = { FAKE_JOB_MISSING: 'opus' };
   let n0 = fakeCalls().length;
   const id = idOf(start([], env, 'Check the licence of the new font'));
   const m = await until(id, ['waiting', 'failed']);
-  assert.equal(m.state, 'waiting', m.last_text); assert.equal(m.model_id, 'fable');
-  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['claude-fable-5-2', 'fable']);
-  assert.ok(events(id).some(e => e.type === 'note' && /claude-fable-5-2 is not available on this plan: trying fable/.test(e.text)));
-  assert.deepEqual(events(id).filter(e => e.type === 'model').map(e => e.model), ['claude-fable-5-2', 'fable']);
+  assert.equal(m.state, 'waiting', m.last_text); assert.equal(m.model_id, 'sonnet');
+  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['opus', 'sonnet']);
+  assert.ok(events(id).some(e => e.type === 'note' && /opus is not available on this plan: trying sonnet/.test(e.text)));
+  assert.deepEqual(events(id).filter(e => e.type === 'model').map(e => e.model), ['opus', 'sonnet']);
   const fb = auditLines().find(a => a.ev === 'model-fallback');
-  assert.deepEqual([fb.lane, fb.model, fb.next], ['legal', 'claude-fable-5-2', 'fable']); assert.match(fb.from, new RegExp(id));
+  assert.deepEqual([fb.lane, fb.model, fb.next], ['legal', 'opus', 'sonnet']); assert.match(fb.from, new RegExp(id));
   const cache = JSON.parse(fs.readFileSync(PICK, 'utf8'));
-  assert.ok(cache.unavailable['claude-fable-5-2']); assert.equal(cache.picked.legal.model, 'fable');
+  assert.ok(cache.unavailable['opus']); assert.equal(cache.picked.legal.model, 'sonnet');
   assert.equal(fs.statSync(PICK).mode & 0o777, 0o600);
-  // within 24 hours: one call, straight to fable
+  // within 24 hours: one call, straight to sonnet
   n0 = fakeCalls().length;
   const id2 = idOf(start([], env, 'Is our GDPR consent banner right?'));
-  assert.equal((await until(id2, ['waiting', 'failed'])).model_id, 'fable');
-  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['fable']);
-  // 24 hours later the cache has expired: claude-fable-5-2 is tried first again (and now works)
+  assert.equal((await until(id2, ['waiting', 'failed'])).model_id, 'sonnet');
+  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['sonnet']);
+  // 24 hours later the cache has expired: opus is tried first again (and now works)
   const old = Date.now() - 24 * 3600000 - 1000;
-  cache.unavailable['claude-fable-5-2'].at = old; cache.picked.legal.at = old; fs.writeFileSync(PICK, JSON.stringify(cache));
+  cache.unavailable['opus'].at = old; cache.picked.legal.at = old; fs.writeFileSync(PICK, JSON.stringify(cache));
   n0 = fakeCalls().length;
   const id3 = idOf(start([], {}, 'Draft a disclaimer for the quiz'));
-  assert.equal((await until(id3, ['waiting', 'failed'])).model_id, 'claude-fable-5-2');
-  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['claude-fable-5-2']);
+  assert.equal((await until(id3, ['waiting', 'failed'])).model_id, 'opus');
+  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['opus']);
 });
 
 test('a 429 never downgrades: the same model again after the wait; a busy end keeps the model and says so', async () => {
@@ -304,17 +304,17 @@ test('a 429 never downgrades: the same model again after the wait; a busy end ke
   let n0 = fakeCalls().length;
   const id = idOf(start([], { FAKE_JOB_BUSY: '2', WK_JOB_RETRY_MS: '30' }, 'Read the contract with the printer'));
   const m = await until(id, ['waiting', 'failed']);
-  assert.equal(m.state, 'waiting', m.last_text); assert.equal(m.model_id, 'claude-fable-5-2');
-  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['claude-fable-5-2', 'claude-fable-5-2', 'claude-fable-5-2']);
+  assert.equal(m.state, 'waiting', m.last_text); assert.equal(m.model_id, 'opus');
+  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['opus', 'opus', 'opus']);
   assert.ok(!auditLines().some(a => a.ev === 'model-fallback'));
-  assert.ok(!JSON.parse(fs.readFileSync(PICK, 'utf8')).unavailable['claude-fable-5-2']);
+  assert.ok(!JSON.parse(fs.readFileSync(PICK, 'utf8')).unavailable['opus']);
   // busy every time: it gives up on the SAME model, with no fallback
   clearPick(); n0 = fakeCalls().length;
   const id2 = idOf(start([], { FAKE_JOB_BUSY: '9', WK_JOB_RETRY_MS: '30', WK_JOB_RETRIES: '1' }, 'Copyright line for the footer'));
   const m2 = await until(id2, ['waiting', 'failed']);
-  assert.equal(m2.state, 'failed'); assert.equal(m2.model_id, 'claude-fable-5-2');
-  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['claude-fable-5-2', 'claude-fable-5-2']);
-  assert.match(m2.last_text, /without changing the model \(claude-fable-5-2\)/);
+  assert.equal(m2.state, 'failed'); assert.equal(m2.model_id, 'opus');
+  assert.deepEqual(modelsOf(fakeCalls().slice(n0)), ['opus', 'opus']);
+  assert.match(m2.last_text, /without changing the model \(opus\)/);
   clearPick();   // the pace line that stops the retries is tested in model-pick.test.mjs
 });
 
@@ -343,8 +343,8 @@ test('a legal reply makes the job legal from then on', async () => {
   const n0 = fakeCalls().length;
   assert.equal(job(['reply', id, '--prompt', 'Now add a cookie policy page']).status, 0);
   const m = await wait(() => { const x = meta(id); return x.state === 'waiting' && x.model_id ? x : null; });
-  assert.equal(m.legal, true); assert.equal(m.model_id, 'claude-fable-5-2');
-  const c = fakeCalls().slice(n0)[0]; assert.equal(effortOf(c), 'xhigh'); assert.ok(c.argv.includes('--resume'));
+  assert.equal(m.legal, true); assert.equal(m.model_id, 'opus');
+  const c = fakeCalls().slice(n0)[0]; assert.equal(effortOf(c), 'high'); assert.ok(c.argv.includes('--resume'));
 });
 
 test.after(async () => { try { await stopAll(); } catch { /* best effort */ } });

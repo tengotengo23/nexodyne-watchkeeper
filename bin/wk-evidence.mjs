@@ -46,10 +46,13 @@ export function gate(ev) {
     const fresh = runs.filter(e => Date.now() - e.at < g.evidence.maxAgeMinutes * 60000);
     const latest = new Map(); for (const e of fresh) latest.set(e.command, e);
     const bad = [...latest.values()].filter(e => e.exit !== 0);
+    const focused = fresh.length && [...latest.values()].every(e=>e.command.includes('--affected '));
     why = raw === null ? 'there is no session evidence file: no test command has run in this session'
       : !runs.length ? 'the session evidence file has no test line'
       : !fresh.length ? 'the last test run is older than the limit'
-      : bad.length ? `a test run failed (${bad.map(e => e.command).join('; ').slice(0, 160)}) and has not passed since` : null;
+      : bad.length ? `a test run failed (${bad.map(e => e.command).join('; ').slice(0, 160)}) and has not passed since`
+      : focused && /\b(?:all (?:the )?tests|(?:full|entire|whole) (?:test )?suite)\b/i.test(last)
+        ? 'only focused checks ran' : null;
   }
   const save = () => {
     try {
@@ -68,7 +71,17 @@ export function gate(ev) {
 }
 if (globalThis[IN_PROCESS] !== true) {
   const mode = process.argv[2], ev = stdin();
-  if (mode === 'record') { record(ev); process.exit(0); }
+  if (mode === 'record') {
+    const cmd = ev.tool_input?.command || '';
+    if (/\bwk-run["']?\s+--(?:plan|language)\b/.test(cmd)) process.exit(0);
+    if (/\bwk-run["']?\s+--affected\s/.test(cmd)) {
+      const {testCommand,status} = await import('./wk-test-status.mjs');
+      if (!testCommand(cmd)) process.exit(0);
+      if (status(cmd,ev.tool_response)!=='pass') ev.tool_response = {is_error:true};
+    }
+    record(ev);
+    process.exit(0);
+  }
   if (mode === 'gate') {
     const r = gate(ev);
     if (r.note) console.error(r.note);

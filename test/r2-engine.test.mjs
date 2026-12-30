@@ -242,7 +242,7 @@ test('who may send a brief: gemini and engine only; no --test at all; --order on
     [eng('o1', '--test', `rm -rf ${s.proj}`), /unknown option --test\./],
     [['run', '--from', 'gemini', '--file', B, '--test', 'true'], /unknown option --test\./],
     [eng('o1', '--test=true'), /unknown option --test=true\./],
-    [['run', '--from', 'engine', '--file', B], /--from engine takes the order's id with --order\./],
+    [['run', '--from', 'engine', '--file', B], /--from engine takes the order's id with --order \(or a queued task's id with --task\)\./],
     [eng('a/b'), /--order takes the id of an order on the owner's board \(o and a number, such as o12\)\./],
     [eng('o' + '1'.repeat(8)), /--order takes the id of an order on the owner's board/],
     [eng('.hidden'), /--order takes the id of an order on the owner's board/],

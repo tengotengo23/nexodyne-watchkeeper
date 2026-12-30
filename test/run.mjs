@@ -49,13 +49,14 @@ t('optimise dry run diff, apply backs up; the default model goes in env.ANTHROPI
   const f = path.join(tmp, 's.json'), opt = (...a) => spawnSync('node', [path.join(B, 'wk-optimise.mjs'), '--file', f, ...a], { encoding: 'utf8' });
   fs.writeFileSync(f, '{"autoCompactWindow":1000000,"model":"claude-fable-5-2"}');
   const dry = opt(); assert.match(dry.stdout, /env\.ANTHROPIC_MODEL/); assert.ok(!/^model:/m.test(dry.stdout), 'the tool no longer proposes the model key');
-  assert.match(dry.stdout, /New sessions start on Opus 5\.5 at xhigh effort\. \/model picks another model for one session\. To undo, remove env\.ANTHROPIC_MODEL\./);
+  assert.match(dry.stdout, /New sessions start on Sonnet 5\.5 at medium effort\. \/model picks another model for one session\. To undo, remove env\.ANTHROPIC_MODEL\./);
   assert.equal(JSON.parse(fs.readFileSync(f)).env, undefined, 'a dry run changes nothing');
   const r = opt('--apply'); assert.match(r.stdout, /applied/);
   const s = JSON.parse(fs.readFileSync(f));
-  assert.equal(s.model, 'claude-fable-5-2'); assert.equal(s.env.ANTHROPIC_MODEL, 'opus'); assert.equal(s.modelSettings['claude-opus-5-5'].effortLevel, 'xhigh'); assert.equal(s.modelSettings['claude-fable-5-2'].effortLevel, 'high');
-  assert.equal(s.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '65'); assert.ok(fs.readdirSync(tmp).some(x => x.startsWith('s.json.wk-backup-')), 'the backup exists');
+  assert.equal(s.model, 'claude-fable-5-2'); assert.equal(s.env.ANTHROPIC_MODEL, 'sonnet'); assert.equal(s.modelSettings['claude-sonnet-5-5'].effortLevel, 'medium'); assert.equal(s.modelSettings['claude-opus-5-5'].effortLevel, 'high'); assert.equal(s.modelSettings['claude-fable-5-2'].effortLevel, 'high');
+  assert.equal(s.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE, '60'); assert.ok(fs.readdirSync(tmp).some(x => x.startsWith('s.json.wk-backup-')), 'the backup exists');
   assert.match(opt().stdout, /settings already at the baseline/);
+  fs.writeFileSync(f, '{"autoCompactWindow":300000}'); opt('--apply'); assert.equal(JSON.parse(fs.readFileSync(f)).autoCompactWindow, 300000, 'a window the owner set at or under 300000 stays');
 });
 t('ledger spike (the dollar pace is gone: wk-ledger pace now reads the meter, see test/ledger.pace.test.mjs)', () => { const l = path.join(tmp, 'p.jsonl'), env = { ...process.env, WK_LEDGER: l, WK_TZ_UTC: '1', WK_NOW: '2026-11-08T12:00:00Z', WK_WEEKLY_USD: '7' };
   const row = (d, c) => JSON.stringify({ at: d + 'T10:00:00Z', cost_usd: c }); fs.writeFileSync(l, [row('2026-11-05', 1), row('2026-11-06', 1), row('2026-11-07', 1), row('2026-11-08', 0.5)].join('\n'));

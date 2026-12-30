@@ -294,6 +294,14 @@ def main() -> int:
         if not owner_text.startswith("/"):
             handoff_note = consume_pending_shared_handoff(workspace_dir, "claude")
 
+        try:
+            from wk_selective import hint
+            coding = hint('claude', session_id, owner_text, cwd=workspace_dir)
+            if coding:
+                handoff_note = '\n\n'.join(filter(None, (handoff_note, coding)))
+        except ImportError:
+            pass
+
         parsed = None
         over_words = auto_over_words(settings.get("autoRewriteOverWords")) if rewrite_mode in ("words", "always") else 0
         max_words = auto_max_words(settings.get("autoRewriteMaxWords"))

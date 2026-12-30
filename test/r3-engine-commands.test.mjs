@@ -74,7 +74,7 @@ function reading(now, { used = 0.30, hoursLeft = 84 } = {}) {
   const resetsAt = Math.round((now + hoursLeft * HOUR) / 1000), w = u => ({ utilization: u, resetsAt, status: 'allowed' });
   const five = { utilization: 0.10, resetsAt: Math.round((now + 2 * HOUR) / 1000) };
   const m = { fetchedAt: iso(now - MIN), utilization: used, resetsAt, status: 'allowed', fiveHour: five,
-    windows: { seven_day: w(used), seven_day_fable: w(0.20), seven_day_opus: w(0.10), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
+    windows: { seven_day: w(used), seven_day_sonnet: w(0.20), seven_day_haiku: w(0.10), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
   const f = path.join(WK, 'steward', 'meter.json'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(m));
 }
 const TITLE = 'Build the export button on the reports page';
@@ -123,7 +123,10 @@ test('the command doc and the skill list the engine\'s commands, hand over this 
 test('R2\'s rule holds: the engine hands wk-claude no done-test, and starts no worker but wk-claude run --from engine', () => {
   const src = fs.readFileSync(BIN, 'utf8'), code = src.replace(/^\s*\/\/.*$/gm, '');
   assert.ok(!code.includes('--test'), 'no --test anywhere in the engine');
-  assert.match(code, /\[CLAUDE_WORK, 'run', '--from', 'engine', '--order', o\.id, '--wait', '0', '--project', [^\],]+, '--file', file\]/, 'the one way it starts work');
+  assert.match(code, /\[CLAUDE_WORK, 'run', '--from', 'engine', \.\.\.args, '--wait', '0'\]/, 'the one way it starts work');
+  // and the two things it may hand over: an order of the board with its brief, or a queued task by its id alone
+  assert.deepEqual([...code.matchAll(/runWork\(`[^`]+`, (\[[^\]]+\])/g)].map(m => m[1]), ["['--task', o.id]", "['--order', o.id, '--project', untilde(o.project), '--file', file]"]);
+  assert.equal(code.split('runWork(').length - 1, 3, 'its definition and those two calls');
   assert.equal(code.split("'run'").length - 1, 1, 'wk-claude run is called in one place only');
   // what it may run: itself (the detached loop), wk-claude (run, stop) and ps; nothing else, and never a model's own command
   const spawned = [...code.matchAll(/spawn(?:Sync)?\(([^,]+),/g)].map(m => m[1].trim());
@@ -216,7 +219,7 @@ test('/wk engine tick --json returns {decision, reason, nextLookAt, order}; a lo
   r = wk(['engine', 'tick', '--json']); assert.equal(r.status, 0, r.stdout + r.stderr); j = JSON.parse(r.stdout);
   assert.equal(j.decision, 'would-start'); assert.equal(j.code, 'practice'); assert.equal(j.mode, 'practice'); assert.equal(j.nextLookAt, null);
   assert.deepEqual(j.order, { id: 'o1', title: TITLE, project: PROJ, area: 'other', size: 'S', kind: 'code', doneTest: 'test -f built.txt' });
-  assert.match(plain(j.reason), /^practice run: would start order o1: Build the export button on the reports page \(Fable; 30% of the week used with 50% of it gone\); /);
+  assert.match(plain(j.reason), /^practice run: would start order o1: Build the export button on the reports page \(Sonnet; 30% of the week used with 50% of it gone\); /);
   // in words
   r = wk(['engine', 'tick']); assert.equal(r.status, 0);
   assert.match(plain(r.stdout), /^Week engine, a look by hand: would-start: practice run: would start order o1: [^\n]+\.\nThe engine is not running\.\n$/);
@@ -311,7 +314,7 @@ test('/wk engine start, status, tick and stop, as typed in a Claude tab', { skip
   assert.equal(r.stdout, 'Not started: the week engine starts only from your own press in a Claude tab or the W panel, and it needs that window\'s process id: --owner-pid <pid> (in a Claude tab: --owner-pid $PPID).\n');
   assert.equal(state(), null);
   r = wk(['engine', 'start', '--owner-pid', String(w.pid)], { WK_ENGINE_TICK_MS: '60' }); assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(plain(r.stdout), new RegExp('^The week engine is running: one look every 15 minutes, and no model is called in a look\\.\\n'
+  assert.match(plain(r.stdout), new RegExp('^The week engine is running: one look every 30 minutes, and no model is called in a look\\.\\n'
     + 'Mode: practice run\\. The engine lists what it would start and starts nothing until "wk engine live"\\.\\n'
     + `It stops when this window closes, on the Stop switch, at the weekly reset \\(${CLOCK}\\) or on LOW_RAM\\. /wk engine status shows what it is doing\\.\\n`
     // the merge's security pass (R3 review, should-fix 4): the owner is told that closing the window does not end a running job
@@ -319,12 +322,12 @@ test('/wk engine start, status, tick and stop, as typed in a Claude tab', { skip
   let s = state(); assert.equal(s.running, true); assert.equal(s.ownerPid, w.pid); assert.equal(s.ownerName, 'claude'); assert.equal(s.mode, 'practice'); enginePids.add(s.pid);
   assert.ok(!gone(s.pid), 'the engine runs on after the command has returned');
   s = await until(() => { const x = state(); return x && x.ticks >= 3 && x.code === 'practice_listed' ? x : null; }); assert.ok(s, 'the engine looks');
-  assert.deepEqual(s.wouldStart.map(x => [x.id, x.size, x.model]), [['o1', 'S', 'Fable']]);
+  assert.deepEqual(s.wouldStart.map(x => [x.id, x.size, x.model]), [['o1', 'S', 'Sonnet']]);
   r = wk(['engine', 'status']); assert.equal(r.status, 0);
   assert.match(plain(r.stdout), new RegExp('^Week engine: waiting: practice run: every order that could start is on the would-start list already \\(1\\)\\n'
     + 'Mode: practice run\\. [^\\n]+\\n'
     + `Last look ${CLOCK}, next ${CLOCK}\\. It runs while claude \\(process ${w.pid}\\) stays open\\.\\n`
-    + `Would start, in this order \\(1\\):\\n  o1 \\(S, Fable\\) ${TITLE}\\n$`));
+    + `Would start, in this order \\(1\\):\\n  o1 \\(S, Sonnet\\) ${TITLE}\\n$`));
   const j = JSON.parse(wk(['engine', 'tick', '--json']).stdout);
   assert.equal(j.running, true); assert.equal(j.decision, 'hold'); assert.equal(j.code, 'practice_listed'); assert.equal(j.order, null);
   assert.ok(Number.isFinite(Date.parse(j.nextLookAt)), 'the running engine\'s next look');

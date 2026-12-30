@@ -72,7 +72,16 @@ function agyStubEnv() {
 }
 const callLines = log => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : []);
 
-test('reprompt-engine exposes auto provider and resolves without throwing Unsupported provider; a stub agy in a temporary HOME (IDE context) is never run (S14)', async () => {
+test('reprompt-engine exposes auto provider and resolves without throwing Unsupported provider; a stub agy in a temporary HOME (IDE context) is never run (S14)', async t => {
+  // Discovery also probes absolute paths outside the test's HOME and PATH.
+  // This fixture has no model provider, even on a Mac with a global CLI.
+  const stat = fs.statSync;
+  t.mock.method(fs, 'statSync', (file, ...args) => {
+    if (typeof file === 'string' && /^claude(?:\.(exe|cmd))?$/i.test(path.basename(file))) {
+      throw Object.assign(new Error('No Claude CLI in this fixture'), { code: 'ENOENT' });
+    }
+    return stat(file, ...args);
+  });
   const env = agyStubEnv();
   const keys = ['CLAUDECODE', 'WK_CALLER', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
   const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
@@ -92,6 +101,7 @@ test('reprompt-engine exposes auto provider and resolves without throwing Unsupp
     assert.ok(res && typeof res.rewritten_prompt === 'string' && res.rewritten_prompt.length > 0);
     assert.notEqual(res.provider, 'auto');
     assert.notEqual(res.provider, 'agy');
+    assert.equal(res.provider, 'offline_template');
     assert.equal(callLines(env.log).length, 0, 'the stub never ran');
   } finally {
     for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }

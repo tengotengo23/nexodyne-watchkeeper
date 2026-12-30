@@ -1,8 +1,49 @@
 #!/usr/bin/env bash
-# wk-run <command...>: run a test/build command; full log to .wk/logs, print only counts, failures and the last 20 lines.
-mkdir -p .wk/logs; L=".wk/logs/$(date +%Y%m%d-%H%M%S)-$$.log"
-"$@" >"$L" 2>&1; rc=$?
-echo "lines: $(wc -l <"$L" | tr -d ' ')  failures: $(grep -ciE '(^|[^a-z])(fail|error|✗|assertionerror)' "$L")"
-grep -iE '(^|[^a-z])(fail|error|✗|assertionerror)' "$L" | head -15 | cut -c1-200
-echo '--- last 20 ---'; tail -20 "$L" | cut -c1-200
+# wk-run [--affected] <command...>. --plan only inspects, never executes tests.
+bin=$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 1
+python=python3
+if [[ $OSTYPE == darwin* ]]; then python=/usr/bin/python3; fi
+if [[ $1 == --plan ]]; then
+  exec "$python" -IBS "$bin/wk-impact.py" "$@"
+fi
+if [[ $1 == --language ]]; then
+  for stop in "$HOME/.wk/KILL" "${WK_HOME:-$HOME/.wk}/KILL" ".wk/KILL"; do
+    if [[ -e $stop || -L $stop ]]; then echo 'Watchkeeper paused' >&2; exit 77; fi
+  done
+  exec "$python" -IBS "$bin/../reprompt/scripts/wk_language.py"
+fi
+affected=false
+if [[ $1 == --affected ]]; then affected=true; shift; fi
+# Restrict the log directory and file only. Preserve the caller's permissions
+# for the command itself, including installers and release checks.
+caller_mask=$(umask) || exit 1
+umask 077
+mkdir -p .wk/logs || exit 1; L=".wk/logs/$(date +%Y%m%d-%H%M%S)-$$.log"
+wk_run_checked_command() {
+  umask "$caller_mask" || return 1
+  # Even --headless macOS Chrome registers with WindowServer. Never retry
+  # or grant permissions here. The caller must use the normal approval flow.
+  if [[ $OSTYPE == darwin* && ${CODEX_SANDBOX:-} == seatbelt ]]; then
+    case "${1##*/}" in
+      'Google Chrome'|'Google Chrome for Testing'|'Chromium'|chromium|chrome|chrome-headless-shell)
+        echo 'Chrome needs macOS desktop access. Request approval for the isolated browser check.'
+        return 77 ;;
+      node|nodejs|npm|npx|pnpm|yarn|playwright|playwright-core)
+        export NODE_OPTIONS="--require \"$bin/wk-chrome-guard.cjs\" ${NODE_OPTIONS:-}" ;;
+    esac
+  fi
+  if [[ $affected == true ]]; then
+    "$python" -IBS "$bin/wk-impact.py" --affected "$@"
+  else
+    "$@"
+  fi
+}
+wk_run_checked_command "$@" >"$L" 2>&1; rc=$?
+echo "exit: $rc  lines: $(wc -l <"$L" | tr -d ' ')"
+diagnostics_node=$(command -v node || true)
+if [[ -z $diagnostics_node && -x /opt/homebrew/bin/node ]]; then diagnostics_node=/opt/homebrew/bin/node; fi
+if ! NODE_OPTIONS= "$diagnostics_node" "$bin/wk-diagnostics.mjs" "$L" "$rc" 2>/dev/null; then
+  echo 'WK_REPORT=unknown'
+  echo 'Summary unavailable. Inspect the private log.'
+fi
 echo "WK_EXIT=$rc WK_LOG=$L"; exit $rc

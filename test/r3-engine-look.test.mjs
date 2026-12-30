@@ -2,7 +2,7 @@
 // A tick starts exactly one job, only when all hold: the engine is live (not the practice run); the week is behind its line
 // (paceDecision, unchanged); the owner has been idle 10 minutes (the jobs' own transcripts are skipped by session id); nothing
 // else is at work (no Claude job, no Gemini task taken, the owner's agents quiet; CP A4); the area's nx lock is free; the usage
-// reading is fresh, or the order is small. Fable while its week has room, else Opus at max; only S and M in the last 24 hours;
+// reading is fresh, or the order is small. Sonnet while its week has room, else Haiku; only S and M in the last 24 hours;
 // when ahead it records nextStartAfter and says why; it stops on the Stop switch, a closed window, the weekly reset and LOW_RAM.
 //
 // Everything is a file in a temporary HOME and WK_HOME: a fake ~/.claude/projects, a usage reading, a board, job records. The
@@ -10,7 +10,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,6 +56,7 @@ if (gate) { const iv = setInterval(() => { if (fs.existsSync(gate)) { clearInter
 const E = await import(pathToFileURL(path.join(ROOT, 'bin', 'wk-engine.mjs')).href);
 const S = await import(pathToFileURL(path.join(ROOT, 'bin', 'steward-lib.mjs')).href);
 const C = await import(pathToFileURL(path.join(ROOT, 'bin', 'wk-claude.mjs')).href);
+const MC = await import(pathToFileURL(path.join(ROOT, 'bin', 'model-pick.mjs')).href);
 const MIN = 60000, HOUR = 60 * MIN, WEEK = 168 * HOUR, iso = t => new Date(t).toISOString();
 const POSIX = process.platform !== 'win32';
 // the engine does not run on Windows (it cannot check which window started it), so its looks are tested where it runs
@@ -91,11 +92,11 @@ function fresh() {
 }
 // the usage reading: `used` of the week with `hoursLeft` to the weekly reset, read `ageMin` minutes ago (168 hours make the week,
 // so 84 hours left is half of it gone)
-function reading(now, { used = 0.30, hoursLeft = 84, ageMin = 1, fable = 0.20, opus = 0.10, fiveHour = 0.10, fiveResetMin = 120 } = {}) {
+function reading(now, { used = 0.30, hoursLeft = 84, ageMin = 1, sonnet = 0.20, haiku = 0.10, fiveHour = 0.10, fiveResetMin = 120 } = {}) {
   const resetsAt = Math.round((now + hoursLeft * HOUR) / 1000), w = u => ({ utilization: u, resetsAt, status: 'allowed' });
   const five = { utilization: fiveHour, resetsAt: Math.round((now + fiveResetMin * MIN) / 1000) };
   const m = { fetchedAt: iso(now - ageMin * MIN), utilization: used, resetsAt, status: 'allowed', fiveHour: five,
-    windows: { seven_day: w(used), ...(fable === null ? {} : { seven_day_fable: w(fable) }), ...(opus === null ? {} : { seven_day_opus: w(opus) }), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
+    windows: { seven_day: w(used), ...(sonnet === null ? {} : { seven_day_sonnet: w(sonnet) }), ...(haiku === null ? {} : { seven_day_haiku: w(haiku) }), five_hour: { ...five, status: 'allowed' } }, source: 'session' };
   fs.mkdirSync(path.join(WK, 'steward'), { recursive: true }); fs.writeFileSync(path.join(WK, 'steward', 'meter.json'), JSON.stringify(m));
   return { ...m, end: resetsAt * 1000 };
 }
@@ -140,7 +141,7 @@ test('the practice run is the default: the engine logs "would start <order>" and
   const cfg = S.loadConfig(); assert.equal(cfg.engine.mode, 'practice', 'the shipped config'); assert.deepEqual(E.modeNow(cfg, now).mode, 'practice');
   const r = look(now);
   assert.equal(r.decision, 'would-start'); assert.equal(r.code, 'practice'); assert.equal(r.order.id, 'o1'); assert.equal(r.mode, 'practice');
-  assert.match(r.reason, /^practice run: would start order o1: Build the export button on the reports page \(Fable; 30% of the week used with 50% of it gone\); the engine lists what it would start and starts nothing until "wk engine live"$/);
+  assert.match(r.reason, /^practice run: would start order o1: Build the export button on the reports page \(Sonnet; 30% of the week used with 50% of it gone\); the engine lists what it would start and starts nothing until "wk engine live"$/);
   assert.deepEqual(r.order, { id: 'o1', project: PROJ, area: 'other', title: TITLE, doneTest: 'test -f built.txt', size: 'S', kind: 'code', worker: 'claude', source: 'add' }, 'R4\'s contract');
   // the running engine: each order that could start is listed once, in order, and nothing starts
   engine(now);
@@ -151,7 +152,7 @@ test('the practice run is the default: the engine logs "would start <order>" and
   const t3 = tick(now + 2000); assert.equal(t3.decision, 'hold'); assert.equal(t3.code, 'practice_listed');
   assert.match(t3.reason, /^practice run: every order that could start is on the would-start list already \(2\)$/);
   const s = state();
-  assert.deepEqual(s.wouldStart.map(x => [x.id, x.title, x.size, x.model]), [['o1', TITLE, 'S', 'Fable'], ['o2', 'Fix the date filter', 'S', 'Fable']]);
+  assert.deepEqual(s.wouldStart.map(x => [x.id, x.title, x.size, x.model]), [['o1', TITLE, 'S', 'Sonnet'], ['o2', 'Fix the date filter', 'S', 'Sonnet']]);
   assert.equal(s.mode, 'practice'); assert.equal(s.currentJob, null); assert.equal(s.running, true); assert.equal(s.ticks, 3);
   assert.deepEqual(log().filter(l => l.ev === 'would-start').map(l => l.text), ['would start o1: Build the export button on the reports page', 'would start o2: Fix the date filter']);
   // nothing started: no job, no brief, no model call, and the board is as it was
@@ -159,10 +160,10 @@ test('the practice run is the default: the engine logs "would start <order>" and
   assert.equal(lane('o1'), 'ready'); assert.equal(lane('o2'), 'ready');
 });
 
-test('the engine looks every engine.tickMin minutes (15), and the owner\'s config can change it', { skip: WIN }, () => {
+test('the engine looks every engine.tickMin minutes (30), and the owner\'s config can change it', { skip: WIN }, () => {
   const now = fresh(); reading(now); engine(now);
-  assert.equal(S.loadConfig().engine.tickMin, 15);
-  let t = tick(now); assert.equal(Date.parse(t.nextLookAt) - now, 15 * MIN); assert.equal(t.state.lastTickAt, iso(now)); assert.equal(Date.parse(state().nextLookAt) - now, 15 * MIN);
+  assert.equal(S.loadConfig().engine.tickMin, 30);
+  let t = tick(now); assert.equal(Date.parse(t.nextLookAt) - now, 30 * MIN); assert.equal(t.state.lastTickAt, iso(now)); assert.equal(Date.parse(state().nextLookAt) - now, 30 * MIN);
   ownerCfg({ engine: { tickMin: 5 } });
   t = tick(now + 1000); assert.equal(Date.parse(t.nextLookAt) - (now + 1000), 5 * MIN);
 });
@@ -196,7 +197,7 @@ test('the pace rule is paceDecision itself: ceiling 0.80 until the last 24 hours
     [{ used: 0.30, hoursLeft: 84 }, null], [{ used: 0.52, hoursLeft: 84 }, null], [{ used: 0.54, hoursLeft: 84 }, 'ahead'],
     [{ used: 0.79, hoursLeft: 30 }, null], [{ used: 0.80, hoursLeft: 30 }, 'ceiling'], [{ used: 0.81, hoursLeft: 30 }, 'ceiling'], [{ used: 0.81, hoursLeft: 25 }, 'ceiling'],
     [{ used: 0.90, hoursLeft: 6 }, null], [{ used: 0.97, hoursLeft: 2 }, null], [{ used: 0.98, hoursLeft: 6 }, 'landed'], [{ used: 0.99, hoursLeft: 23 }, 'landed'],
-    [{ used: 0.30, hoursLeft: 84, fiveHour: 0.89 }, null], [{ used: 0.30, hoursLeft: 84, fiveHour: 0.90 }, 'five_hour'],
+    [{ used: 0.30, hoursLeft: 84, fiveHour: 0.64 }, null], [{ used: 0.30, hoursLeft: 84, fiveHour: 0.65 }, 'five_hour'],
   ];
   for (const [opt, want] of cases) {
     const now = fresh(), m = reading(now, opt); board(ORDER('o1'));
@@ -209,8 +210,8 @@ test('the pace rule is paceDecision itself: ceiling 0.80 until the last 24 hours
     if (want === 'landed') { near(r.nextStartAfter, m.end); assert.match(r.reason, /^the week has landed at 9\d%; nothing more starts before the reset/); }
     if (want === 'five_hour') { near(r.nextStartAfter, m.fiveHour.resetsAt * 1000); assert.match(r.reason, /^the five-hour window is nearly full; next start after /); }
   }
-  // the pace numbers are the config's own, unchanged
-  const p = S.loadConfig().pace; assert.deepEqual([p.ceiling, p.landTo, p.lastHours, p.aheadSlack, p.ownerActiveMin, p.meterFreshMin, p.meterMaxAgeH], [0.80, 0.98, 24, 0.03, 10, 20, 12]);
+  // the pace numbers are the config's own
+  const p = S.loadConfig().pace; assert.deepEqual([p.ceiling, p.landTo, p.lastHours, p.aheadSlack, p.ownerActiveMin, p.meterFreshMin, p.meterMaxAgeH, p.fiveHourSlow, p.fiveHourHold], [0.80, 0.98, 24, 0.03, 10, 45, 12, 0.5, 0.65]);
 });
 
 // ---------------------------------------------------------------- the owner
@@ -294,19 +295,19 @@ test('the area\'s nx lock must be free: an order whose area another tab holds wa
 });
 
 // ---------------------------------------------------------------- the usage reading
-test('the usage reading must be fresh, or the order small: on a reading older than 20 minutes only S orders start', { skip: WIN }, () => {
-  let now = fresh(); reading(now, { ageMin: 30 }); board(ORDER('o1', { size: 'M' }));
+test('the usage reading must be fresh, or the order small: on a reading older than 45 minutes only S orders start', { skip: WIN }, () => {
+  let now = fresh(); reading(now, { ageMin: 50 }); board(ORDER('o1', { size: 'M' }));
   let r = look(now);
   assert.equal(r.decision, 'hold'); assert.equal(r.code, 'size_wait');
-  assert.equal(r.reason, 'the usage reading is 30 minutes old, so only small orders start; 1 larger order waits for a fresh reading (a Claude tab you open gives one)');
+  assert.equal(r.reason, 'the usage reading is 50 minutes old, so only small orders start; 1 larger order waits for a fresh reading (a Claude tab you open gives one)');
   board(ORDER('o1', { size: 'M' }), ORDER('o2', { size: 'L', createdAt: '2026-12-07T01:00:00.000Z' }), ORDER('o3', { size: 'S', title: 'Fix the date filter', createdAt: '2026-12-07T02:00:00.000Z' }));
   r = look(now); assert.equal(r.decision, 'would-start'); assert.equal(r.order.id, 'o3', 'the small order goes, past the two larger ones');
   board(ORDER('o1', { size: 'M' }), ORDER('o2', { size: 'L', createdAt: '2026-12-07T01:00:00.000Z' }));
   assert.match(look(now).reason, /2 larger orders wait for a fresh reading/);
   // a fresh reading: every size
-  now = fresh(); reading(now, { ageMin: 19 }); board(ORDER('o1', { size: 'M' }));
+  now = fresh(); reading(now, { ageMin: 44 }); board(ORDER('o1', { size: 'M' }));
   assert.equal(look(now).order.id, 'o1');
-  now = fresh(); reading(now, { ageMin: 19 }); board(ORDER('o1', { size: 'L' }));
+  now = fresh(); reading(now, { ageMin: 44 }); board(ORDER('o1', { size: 'L' }));
   assert.equal(look(now).order.id, 'o1');
   assert.deepEqual(S.loadConfig().engine.smallSizes, ['S']);
 });
@@ -323,30 +324,35 @@ test('no usable usage reading: nothing starts blind, and no model is asked for o
 });
 
 // ---------------------------------------------------------------- which model, and the last 24 hours
-test('Fable while seven_day_fable has room; otherwise Opus at max; neither: nothing starts', { skip: WIN }, () => {
+test('Sonnet while its week has room, then Haiku; read and quick work on Haiku; hard work waits; neither: nothing starts', { skip: WIN }, () => {
   const now = Date.now(), at = (u, left = 80) => ({ utilization: u, resetsAt: Math.round((now + left * HOUR) / 1000) });
-  const mc = { work_fallback: ['opus'] };
-  assert.deepEqual(E.modelFor({ windows: { seven_day_fable: at(0.2), seven_day_opus: at(0.1) } }, 0.8, now, mc), { name: 'Fable', set: null, why: 'Fable\'s week is at 20%' });
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.79) } }, 0.8, now, mc).name, 'Fable');
-  assert.deepEqual(E.modelFor({ windows: { seven_day_fable: at(0.8), seven_day_opus: at(0.1) } }, 0.8, now, mc), { name: 'Opus', set: 'opus', why: 'Fable\'s week is at 80%, so Opus at max' });
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.95) } }, 0.8, now, mc).name, 'Opus', 'no Opus window in the reading: Opus has room');
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.95) } }, 0.8, now, { work_fallback: ['claude-opus-5-5'] }).set, 'claude-opus-5-5', 'the fall-back model is the model config\'s own');
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.95) } }, 0.8, now).set, 'opus', 'config/models.json: work_fallback is opus, never Sonnet');
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.85) } }, 0.98, now, mc).name, 'Fable', 'in the last 24 hours the limit is 0.98');
-  assert.deepEqual(E.modelFor({ windows: { seven_day_fable: at(0.9), seven_day_opus: at(0.85) } }, 0.8, now, mc), { name: null, set: null, why: 'Fable\'s week is at 90% and Opus\'s at 85%, both at the limit of 80%' });
-  assert.equal(E.modelFor({ windows: { seven_day_fable: at(0.95, -1) } }, 0.8, now, mc).name, 'Fable', 'a Fable window that has reset is empty again');
-  for (const m of [null, {}, { windows: null }, { windows: {} }]) assert.equal(E.modelFor(m, 0.8, now, mc).name, 'Fable', 'no Fable window in the reading: wk-claude\'s own order, Fable first');
+  const m = (windows, limit = 0.8, kind) => E.modelFor({ windows }, limit, now, null, kind);
+  assert.deepEqual(m({ seven_day_sonnet: at(0.2), seven_day_haiku: at(0.1) }), { name: 'Sonnet', set: null, why: 'Sonnet has room' });
+  assert.equal(m({ seven_day_sonnet: at(0.79) }).name, 'Sonnet');
+  assert.deepEqual(m({ seven_day_sonnet: at(0.8), seven_day_haiku: at(0.1) }), { name: 'Haiku', set: 'haiku', why: 'Sonnet\'s week is at 80%, so Haiku' });
+  assert.equal(m({ seven_day_sonnet: at(0.95) }).name, 'Haiku', 'no Haiku window in the reading: Haiku has room');
+  assert.equal(E.modelFor({ windows: { seven_day_sonnet: at(0.95) } }, 0.8, now, { ...MC.config(), work_fallback: ['claude-haiku-5-5'], work: ['sonnet'] }).set, 'claude-haiku-5-5', 'the fall-back model is the model config\'s own');
+  assert.equal(m({ seven_day_sonnet: at(0.85) }, 0.98).name, 'Sonnet', 'in the last 24 hours the limit is 0.98');
+  assert.deepEqual(m({ seven_day_sonnet: at(0.9), seven_day_haiku: at(0.85) }), { name: null, set: null, why: 'Sonnet\'s week is at 90% and Haiku\'s week is at 85%, at the limit of 80%' });
+  assert.equal(m({ seven_day_sonnet: at(0.95, -1) }).name, 'Sonnet', 'a Sonnet window that has reset is empty again');
+  for (const x of [null, {}, { windows: null }, { windows: {} }]) assert.equal(E.modelFor(x, 0.8, now).name, 'Sonnet', 'no window in the reading: wk-claude\'s own order, Sonnet first');
+  // by the kind of work: never Opus or Fable as the model a piece of work starts on
+  const free = { seven_day_sonnet: at(0.2), seven_day_haiku: at(0.1) };
+  for (const k of ['read', 'quick']) assert.equal(m(free, 0.8, k).name, 'Haiku', k);
+  for (const k of ['code', 'ui', 'plan', 'work', 'hard', 'review', 'legal']) assert.equal(m(free, 0.8, k).name, 'Sonnet', k);
+  assert.equal(m({ seven_day_haiku: at(0.9) }, 0.8, 'read').name, 'Sonnet', 'Haiku full: Sonnet reads');
+  for (const k of ['hard', 'review', 'legal']) assert.deepEqual(m({ seven_day_sonnet: at(0.9) }, 0.8, k), { name: null, set: null, why: 'Sonnet\'s week is at 90%, at the limit of 80%' }, `${k}: never handed down to Haiku`);
   // through a look
-  let t = fresh(); reading(t, { fable: 0.20 }); board(ORDER('o1'));
-  let r = look(t); assert.equal(r.model.name, 'Fable'); assert.equal(r.model.set, null); assert.match(r.reason, /\(Fable; /);
-  t = fresh(); reading(t, { fable: 0.85 }); board(ORDER('o1'));
-  r = look(t); assert.equal(r.decision, 'would-start'); assert.equal(r.model.name, 'Opus'); assert.equal(r.model.set, 'opus'); assert.match(r.reason, /\(Opus; /);
-  t = fresh(); reading(t, { fable: 0.90, opus: 0.85 }); board(ORDER('o1'));
-  r = look(t); assert.equal(r.decision, 'hold'); assert.equal(r.code, 'models_full'); assert.match(r.reason, /both at the limit of 80%; nothing starts until one of them has room$/);
+  let t = fresh(); reading(t, { sonnet: 0.20 }); board(ORDER('o1'));
+  let r = look(t); assert.equal(r.model.name, 'Sonnet'); assert.equal(r.model.set, null); assert.match(r.reason, /\(Sonnet; /);
+  t = fresh(); reading(t, { sonnet: 0.85 }); board(ORDER('o1'));
+  r = look(t); assert.equal(r.decision, 'would-start'); assert.equal(r.model.name, 'Haiku'); assert.equal(r.model.set, 'haiku'); assert.match(r.reason, /\(Haiku; /);
+  t = fresh(); reading(t, { sonnet: 0.90, haiku: 0.85 }); board(ORDER('o1'));
+  r = look(t); assert.equal(r.decision, 'hold'); assert.equal(r.code, 'models_full'); assert.match(r.reason, /at the limit of 80%/);
 });
 
 test('in the last 24 hours of the week only S and M orders start', { skip: WIN }, () => {
-  let now = fresh(); reading(now, { used: 0.90, hoursLeft: 6, fable: 0.5 });
+  let now = fresh(); reading(now, { used: 0.90, hoursLeft: 6, sonnet: 0.5 });
   board(ORDER('o1', { size: 'L' }), ORDER('o2', { size: 'M', title: 'Fix the date filter', createdAt: '2026-12-07T01:00:00.000Z' }));
   let r = look(now); assert.equal(r.decision, 'would-start'); assert.equal(r.order.id, 'o2', 'the M order goes, past the older L order');
   board(ORDER('o1', { size: 'L' }));
@@ -357,7 +363,7 @@ test('in the last 24 hours of the week only S and M orders start', { skip: WIN }
   now = fresh(); reading(now, { used: 0.50, hoursLeft: 25 }); board(ORDER('o1', { size: 'L' }));
   assert.equal(look(now).order.id, 'o1');
   // on an old reading in the last 24 hours only S is left
-  now = fresh(); reading(now, { used: 0.90, hoursLeft: 6, fable: 0.5, ageMin: 40 }); board(ORDER('o1', { size: 'M' }));
+  now = fresh(); reading(now, { used: 0.90, hoursLeft: 6, sonnet: 0.5, ageMin: 50 }); board(ORDER('o1', { size: 'M' }));
   assert.equal(look(now).code, 'size_wait');
   assert.deepEqual(S.loadConfig().engine.lastDaySizes, ['S', 'M']);
 });
@@ -378,7 +384,7 @@ test('live needs the owner\'s approval line in the terms register; without it th
   md = E.modeNow(cfg, now); assert.equal(md.mode, 'live'); assert.equal(md.why, null);
   assert.deepEqual([md.live.step, md.live.steps, md.live.share], [1, 3, 0.25], 'live begins at the first step: a quarter of the day');
   const r = look(now); assert.equal(r.decision, 'start'); assert.equal(r.code, 'start'); assert.equal(r.mode, 'live'); assert.equal(r.order.id, 'o1');
-  assert.equal(r.reason, 'behind the line (30% of the week used with 50% of it gone): order o1: Build the export button on the reports page, on Fable');
+  assert.equal(r.reason, 'behind the line (30% of the week used with 50% of it gone): order o1: Build the export button on the reports page, on Sonnet');
   // the live switch (live.json) wins over the config both ways, and still needs the line
   ownerCfg({}); cfg = S.loadConfig(); assert.equal(E.modeNow(cfg, now).mode, 'practice');
   liveSince(now); assert.equal(E.modeNow(cfg, now).mode, 'live');
@@ -439,7 +445,7 @@ test('a job record that does not match the order the engine sent is a safety byp
     const now = fresh(); approve(); reading(now); board(ORDER('o1', { lane: 'working' })); liveSince(now - HOUR);
     const runner = helper();
     const j = job(1, now, { status: 'running', order: 'o1', doneTest: { cmd: 'test -f built.txt', code: null }, created_at: iso(now - 5 * MIN), finished_at: null, runner_pid: runner.pid, ...odd });
-    engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Fable', startedAt: iso(now - 5 * MIN) } });
+    engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Sonnet', startedAt: iso(now - 5 * MIN) } });
     const t = tick(now);
     assert.equal(t.state.mode, 'practice', String(why)); assert.match(t.state.modeWhy, /a safety bypass sent the engine back to the practice run/); assert.match(t.state.modeWhy, why);
     const lg = log(); assert.equal(lg.filter(l => l.ev === 'safety-bypass').length, 1); assert.match(lg.find(l => l.ev === 'safety-bypass').why, new RegExp(`^job ${j} does not match order o1: `));
@@ -454,7 +460,7 @@ test('a job record that does not match the order the engine sent is a safety byp
   // a matching record is no bypass
   const now = fresh(); approve(); reading(now); board(ORDER('o1', { lane: 'working' })); liveSince(now - HOUR);
   const j = job(1, now, { status: 'running', order: 'o1', doneTest: { cmd: 'test -f built.txt', code: null }, created_at: iso(now - 5 * MIN), finished_at: null, runner_pid: process.pid });
-  engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Fable', startedAt: iso(now - 5 * MIN) } });
+  engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Sonnet', startedAt: iso(now - 5 * MIN) } });
   const t = tick(now);
   assert.equal(t.decision, 'working'); assert.equal(t.state.mode, 'live'); assert.equal(log().some(l => l.ev === 'safety-bypass' || l.ev === 'job-stop'), false);
   assert.equal(t.reason, `working on order o1: ${TITLE} (job ${j})`); assert.equal(E.statusLine(t.state, now), `working: order o1, ${TITLE}`);
@@ -572,11 +578,11 @@ test('a held engine calls no model: 100 held ticks, 0 calls of the fake claude; 
   process.env.FAKE_GATE = GATE;
   const t = tick(Date.now());
   assert.equal(t.decision, 'start', t.reason); assert.match(t.job, C.ID_RE); assert.deepEqual(realJobs(), [t.job]);
-  assert.match(t.reason, new RegExp(`^started order o1: ${TITLE} \\(job ${t.job}, on Fable\\)$`));
+  assert.match(t.reason, new RegExp(`^started order o1: ${TITLE} \\(job ${t.job}, on Sonnet\\)$`));
   const m = C.view(t.job);
   assert.equal(m.from, 'engine'); assert.equal(m.order, 'o1'); assert.equal(m.doneTest.cmd, 'test -f built.txt', 'the done-test is the board\'s own'); assert.equal(m.project_real, PROJ);
   const row = rows().find(o => o.id === 'o1'); assert.equal(row.lane, 'working'); assert.equal(row.job, t.job); assert.equal(lane('o2'), 'ready');
-  const s = state(); assert.equal(s.currentJob.id, t.job); assert.equal(s.currentJob.order, 'o1'); assert.equal(s.currentJob.model, 'Fable'); assert.equal(s.decision, 'start');
+  const s = state(); assert.equal(s.currentJob.id, t.job); assert.equal(s.currentJob.order, 'o1'); assert.equal(s.currentJob.model, 'Sonnet'); assert.equal(s.decision, 'start');
   assert.match(fs.readFileSync(path.join(WK, 'claude-briefs', 'engine-o1.md'), 'utf8'), /^# Order o1: Build the export button on the reports page\n/);
   // while that job runs, the next ticks start nothing more
   for (let i = 0; i < 5; i++) { const w = tick(Date.now()); assert.equal(w.decision, 'working', w.reason); assert.equal(w.job, t.job); assert.equal(w.code, 'working'); }
@@ -596,19 +602,19 @@ test('a held engine calls no model: 100 held ticks, 0 calls of the fake claude; 
   assert.ok(await until(() => ['done', 'failed', 'stopped'].includes(C.view(t2.job).status)), 'the second job ends');
   const t3 = tick(Date.now()); assert.equal(t3.decision, 'hold'); assert.equal(t3.code, 'no_order'); assert.equal(lane('o2'), 'done');
   assert.equal(realJobs().length, 2); assert.equal(calls().length, 2, 'two orders, two calls of the fake claude');
-  // each job ran inside wk-claude: Fable first, and marked as a job, so the engine's own guard (and R1's) can see it
+  // each job ran inside wk-claude: Sonnet first, and marked as a job, so the engine's own guard (and R1's) can see it
   for (const c of calls()) { assert.ok(c.argv.includes('-p')); assert.match(c.env.WK_CLAUDE_JOB || '', C.ID_RE); assert.equal(c.cwd, PROJ); }
-  assert.match(calls()[0].model, /fable/);
+  assert.equal(calls()[0].model, 'sonnet');
 });
 
-test('when Fable\'s week is full the job runs on Opus at max', { skip: LIVE }, async () => {
+test('when Sonnet\'s week is full the job runs on Haiku at medium effort', { skip: LIVE }, async () => {
   const now = fresh(); approve(); liveSince(now - 60 * HOUR); process.env.FAKE_TOUCH = 'built.txt';
-  board(ORDER('o1')); reading(now, { fable: 0.85 }); engine(now);
+  board(ORDER('o1')); reading(now, { sonnet: 0.85 }); engine(now);
   const t = tick(now);
-  assert.equal(t.decision, 'start', t.reason); assert.match(t.reason, /on Opus\)$/); assert.equal(t.state.currentJob.model, 'Opus'); assert.equal(t.state.model, 'Opus');
+  assert.equal(t.decision, 'start', t.reason); assert.match(t.reason, /on Haiku\)$/); assert.equal(t.state.currentJob.model, 'Haiku'); assert.equal(t.state.model, 'Haiku');
   assert.ok(await until(() => ['done', 'failed', 'stopped'].includes(C.view(t.job).status)), 'the job ends');
   const c = calls(); assert.equal(c.length, 1);
-  assert.match(c[0].model, /opus/); assert.equal(c[0].argv[c[0].argv.indexOf('--effort') + 1], 'max');
+  assert.equal(c[0].model, 'haiku'); assert.equal(c[0].argv[c[0].argv.indexOf('--effort') + 1], 'medium');
   assert.equal(process.env.WK_CLAUDE_MODEL, undefined, 'the choice is handed to that one job only');
 });
 
@@ -632,7 +638,7 @@ test('a job that ends while a look runs: its end is recorded first, and only the
   const runner = helper();
   const j = job(1, now, { status: 'running', order: 'o1', doneTest: { cmd: 'test -f built.txt', code: null }, created_at: iso(now - 5 * MIN), finished_at: null, runner_pid: runner.pid });
   board(ORDER('o1', { lane: 'working', job: j, jobs: [{ id: j, code: null, at: iso(now - 5 * MIN) }] }), ORDER('o2', { title: 'Fix the date filter', createdAt: '2026-12-07T01:00:00.000Z' }));
-  engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Fable', startedAt: iso(now - 5 * MIN) } });
+  engine(now, { currentJob: { id: j, order: 'o1', title: TITLE, project: PROJ, doneTest: 'test -f built.txt', model: 'Sonnet', startedAt: iso(now - 5 * MIN) } });
   // a look reads the process list after the engine has looked after its job: the job ends at that very moment, done-test passed
   const meta = path.join(WK, 'claude-work', j, 'meta.json'); let reads = 0;
   class EndsNow extends Map {
@@ -649,6 +655,68 @@ test('a job that ends while a look runs: its end is recorded first, and only the
   const s = state(); assert.equal(s.lastJob.id, j); assert.equal(s.lastJob.order, 'o1'); assert.equal(s.lastJob.status, 'done'); assert.equal(s.currentJob.id, t.job); assert.equal(s.currentJob.order, 'o2');
   assert.equal(lane('o1'), 'done', 'the board has the result of the ended job'); assert.equal(lane('o2'), 'working'); assert.deepEqual(realJobs(), [t.job], 'one job started');
   runner.kill('SIGKILL'); await allDone();
+});
+
+// ---------------------------------------------------------------- the waiting Watchkeeper tasks (20 Dec 2026): a look every 30 minutes, no tokens while nothing may start
+const WK_TASK = path.join(ROOT, 'bin', 'wk-task.mjs');
+const runTask = (...a) => spawnSync(process.execPath, [WK_TASK, ...a], { encoding: 'utf8', cwd: HOME, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, timeout: 60000 });
+function repo() {
+  const git = (...a) => { const r = spawnSync('git', ['-C', PROJ, ...a], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } }); assert.equal(r.status, 0, r.stderr); };
+  git('init', '-q', '-b', 'main'); git('config', 'user.email', 't@example.invalid'); git('config', 'user.name', 'T'); git('config', 'commit.gpgsign', 'false');
+  fs.writeFileSync(path.join(PROJ, 'a.txt'), 'a\n'); git('add', '.'); git('commit', '-q', '-m', 'init');
+}
+const taskIds = () => { try { return fs.readdirSync(path.join(WK, 'tasks')).filter(x => fs.existsSync(path.join(WK, 'tasks', x, 'meta.json'))).sort(); } catch { return []; } };
+const taskOf = id => JSON.parse(fs.readFileSync(path.join(WK, 'tasks', id, 'meta.json'), 'utf8'));
+const queueTask = (title = 'Write the built file', more = []) => {
+  const had = taskIds(), r = runTask('add', '--repo', PROJ, '--title', title, '--kind', 'code', '--minutes', '60', '--allow', 'built.txt', '--from', 'owner', '--text', 'Write built.txt.', ...more);
+  assert.equal(r.status, 0, r.stdout + r.stderr); return taskIds().find(x => !had.includes(x));
+};
+test('a waiting task costs no tokens while it may not start: the Stop switch, low memory, the owner at work, a job or task at work, the pace, the five-hour window, or nothing waiting', { skip: LIVE }, () => {
+  const t0 = fresh(); approve(); liveSince(t0 - 60 * HOUR); repo(); board(); reading(t0);
+  const held = (code, want, on, off) => {
+    engine(Date.now()); on(Date.now());
+    for (let i = 0; i < 5; i++) { const t = tick(Date.now()); assert.equal(t.decision, want, `${code}: ${t.reason}`); assert.equal(t.code, code, t.reason); assert.equal(t.job, null); if (want === 'stop') engine(Date.now()); }
+    off(Date.now());
+  };
+  held('no_order', 'hold', () => {}, () => {});   // nothing waits
+  const id = queueTask(), kill = path.join(WK, 'KILL'), low = path.join(ORCH, 'LOW_RAM');
+  held('stop_switch', 'stop', () => fs.writeFileSync(kill, ''), () => fs.rmSync(kill));
+  held('low_ram', 'stop', () => { fs.writeFileSync(path.join(WK, 'remote.json'), JSON.stringify({ orchestration: ORCH })); fs.mkdirSync(ORCH, { recursive: true }); fs.writeFileSync(low, ''); }, () => { fs.rmSync(low); fs.rmSync(path.join(WK, 'remote.json')); });
+  held('owner_active', 'hold', now => transcript('-Users-me-Projects-site/owner-1.jsonl', 1, now), () => fs.rmSync(path.join(PROJECTS, '-Users-me-Projects-site'), { recursive: true }));
+  const runner = helper();   // another Claude job, at work in a process of its own
+  let j; held('job_running', 'hold', now => { j = job(1, now, { status: 'running', from: 'claude', order: null, finished_at: null, created_at: iso(now - 5 * MIN), runner_pid: runner.pid }); }, () => { runner.kill('SIGKILL'); fs.rmSync(path.join(WK, 'claude-work', j), { recursive: true }); });
+  held('ahead', 'hold', now => reading(now, { used: 0.70 }), now => reading(now));
+  held('five_hour', 'hold', now => reading(now, { fiveHour: 0.66 }), now => reading(now));
+  held('size_wait', 'hold', now => reading(now, { fiveHour: 0.55 }), now => reading(now));   // half of the window used: an hour's work waits, small work may start
+  held('no_reading', 'hold', () => fs.rmSync(path.join(WK, 'steward', 'meter.json')), now => reading(now));
+  held('task_wait', 'hold', () => assert.equal(runTask('hold', id).status, 0), () => assert.equal(runTask('release', id).status, 0));
+  const other = queueTask('Another file'); assert.equal(runTask('take', '--id', other).status, 0);   // Gemini has one
+  held('gemini_task', 'hold', () => {}, () => assert.equal(runTask('discard', other).status, 0));
+  assert.deepEqual(calls(), [], 'not one call of the fake claude'); assert.deepEqual(realJobs(), [], 'and no job'); assert.equal(taskOf(id).status, 'queued');
+  assert.equal(fs.existsSync(path.join(WK, 'ledger.jsonl')), false, 'nothing was spent');
+});
+test('practice lists the waiting task and takes nothing; live starts it in one new chat, then looks again in 30 minutes', { skip: LIVE }, async () => {
+  const t0 = fresh(); repo(); board(); reading(t0); engine(t0); const id = queueTask();
+  let t = tick(Date.now()); assert.equal(t.decision, 'would-start', t.reason); assert.equal(t.order.id, id); assert.equal(t.order.task, true); assert.match(t.reason, /would start task .*Sonnet/);
+  assert.deepEqual(calls(), []); assert.equal(taskOf(id).status, 'queued');
+  approve(); liveSince(Date.now() - 60 * HOUR); engine(Date.now()); process.env.FAKE_TOUCH = 'built.txt'; process.env.FAKE_GATE = GATE;
+  const at = Date.now(); t = tick(at); assert.equal(t.decision, 'start', t.reason); assert.match(t.job, C.ID_RE); assert.equal(Date.parse(t.nextLookAt) - at, 30 * MIN);
+  assert.ok(await until(() => taskOf(id).status === 'taken'), 'the chat took the task'); assert.equal(taskOf(id).worker, 'claude');
+  for (let i = 0; i < 3; i++) { const w = tick(Date.now()); assert.equal(w.decision, 'working', w.reason); assert.equal(w.job, t.job); }
+  fs.writeFileSync(GATE, ''); assert.ok(await until(() => ['done', 'failed', 'stopped'].includes(C.view(t.job).status)), 'the job ends');
+  assert.equal(C.view(t.job).status, 'done', JSON.stringify(C.view(t.job))); assert.ok(['verified', 'merged'].includes(taskOf(id).status), taskOf(id).status);
+  const c = calls(); assert.equal(c.length, 1, 'one chat for one task'); assert.equal(c[0].model, 'sonnet'); assert.ok(!c[0].argv.includes('--resume')); assert.notEqual(c[0].cwd, PROJ);
+  reading(Date.now()); t = tick(Date.now()); assert.equal(t.decision, 'hold'); assert.equal(t.code, 'no_order', t.reason); assert.equal(calls().length, 1);
+});
+test('a task whose chat is gone goes back to the queue at the next look; a task of Gemini\'s is left alone', { skip: LIVE }, () => {
+  const now = fresh(); repo(); board(); reading(now, { used: 0.70 });   // ahead of the line, so nothing new starts
+  const id = queueTask(), other = queueTask('Another file'); assert.equal(runTask('take', '--id', id, '--worker', 'claude').status, 0); assert.equal(runTask('take', '--id', other).status, 0);
+  fs.writeFileSync(path.join(taskOf(id).worktree, 'built.txt'), 'half\n');
+  job(1, now, { status: 'failed', order: null, task: id, task_attempt: 1, error: 'the Mac restarted', created_at: iso(now - 20 * MIN), finished_at: iso(now - 10 * MIN) });
+  engine(now); tick(Date.now());
+  assert.equal(taskOf(id).status, 'queued'); assert.equal(taskOf(id).attempt, 2); assert.match(fs.readFileSync(path.join(WK, 'tasks', id, 'change.attempt1.diff'), 'utf8'), /\+half/);
+  assert.equal(taskOf(other).status, 'taken'); assert.deepEqual(calls(), []);
+  const ev = log().find(l => l.ev === 'task-back'); assert.equal(ev.task, id); assert.equal(ev.ok, true);
 });
 
 test('the real ~/.wk is left alone', () => {

@@ -125,12 +125,12 @@ test('good tick (login): a fresh meter means no probe, and --json carries the re
 });
 
 test('good tick: a stale meter (older than meterFreshMin) is probed again', () => {
-  const w = one(); setMeter(w, { util: 0.3, ageMin: 21 });
+  const w = one(); setMeter(w, { util: 0.3, ageMin: 46 });
   const r = run(w, ['tick'], { FAKE_UTIL: '0.35' });
   assert.equal(r.code, 0);
   assert.deepEqual(calls(w).map(x => x.probe), [true, false]);
   assert.equal(stateFile(w, 'meter.json').utilization, 0.35);
-  const fresh = one(); setMeter(fresh, { util: 0.3, ageMin: 19 });
+  const fresh = one(); setMeter(fresh, { util: 0.3, ageMin: 44 });
   run(fresh, ['tick'], { FAKE_UTIL: '0.35' });
   assert.deepEqual(calls(fresh).map(x => x.probe), [false]);
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // wk-ask-claude (P2-208): another agent (Gemini in Antigravity) asks Claude, and Claude answers the way the owner would.
 //   wk-ask-claude [ask] [--from gemini] [--project <dir>] [--file <question.md>] ["question" | stdin]
-//       Claude Code runs headless (the newest top model of config/models.json "legal", effort max), read-only (Read, Grep, Glob behind the
+//       Claude Code runs headless (the best model of config/models.json "legal", at legal_effort_ask), read-only (Read, Grep, Glob behind the
 //       Watchkeeper guard), in the main project folder so its CLAUDE.md files and memory load, with the voice file
 //       appended to its system prompt: ~/.wk/voice.md (your own) if there is one, else antigravity/owner-voice.md if this clone has it,
 //       else antigravity/voice.example.md. Prints the answer and saves it to
@@ -201,7 +201,7 @@ async function ask(o) {
   let id = `${stamp(now)}-${slug(question.split('\n')[0])}`;
   for (let i = 2; fs.existsSync(path.join(dir, id)); i++) id = `${stamp(now)}-${slug(question.split('\n')[0]).slice(0, 28)}-${i}`;
   const d = path.join(dir, id); fs.mkdirSync(d, { mode: 0o700 });
-  // the owner's rule (16 Nov 2026): the newest top model the plan has (config/models.json "legal"), at max effort; WK_ASK_MODEL pins one
+  // the owner's rule (16 Nov 2026): the best model the plan has (config/models.json "legal"), at legal_effort_ask; WK_ASK_MODEL pins one
   const fixed = process.env.WK_ASK_MODEL || null, mc = modelConfig();
   let model = fixed || pick('legal', { c: mc }).model;
   const effort = process.env.WK_ASK_EFFORT || mc.legal_effort_ask;

@@ -18,13 +18,18 @@ const H = 3600000, T0 = Date.UTC(2026, 10, 16, 12, 0, 0);
 const clear = () => fs.rmSync(WK, { recursive: true, force: true });
 const auditLines = () => { try { return fs.readFileSync(P.auditFile(), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
 
-test('config/models.json: legal starts with claude-fable-5-2 and ends with a model every plan has; efforts xhigh and max', () => {
+// the picker's own rules are checked on a long order (the one the plan before had); the shipped orders have their own test
+const LONG = { ...P.config(), legal: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'] };
+
+test('config/models.json (Claude Pro, 20 Dec 2026): legal starts with Opus and ends with a model every plan has; efforts high, never xhigh or max', () => {
   const raw = JSON.parse(fs.readFileSync(path.join(root, 'config', 'models.json'), 'utf8'));
-  assert.deepEqual(raw.legal, ['claude-fable-5-2', 'fable', 'opus', 'sonnet']);
-  assert.match(raw._comment, /newer Fable/);
+  assert.deepEqual(raw.legal, ['opus', 'sonnet']); assert.deepEqual(raw.quick, ['haiku', 'sonnet']); assert.deepEqual(raw.work, ['sonnet', 'haiku']); assert.deepEqual(raw.hard, ['sonnet']);
+  assert.deepEqual(raw.hard_helper, ['opus']);
+  for (const [k, v] of Object.entries(raw)) if (/effort/.test(k)) assert.ok(['medium', 'high'].includes(v), `${k}: ${v}`);
+  assert.doesNotMatch(JSON.stringify({ ...raw, _comment: '' }), /fable/i);
   const c = P.config();
-  assert.deepEqual(P.order('legal', c), raw.legal); assert.equal(c.legal_effort_job, 'xhigh'); assert.equal(c.legal_effort_ask, 'max'); assert.equal(c.cache_hours, 24);
-  assert.ok(P.inOrder('legal', 'fable', c)); assert.ok(!P.inOrder('legal', 'haiku', c));
+  assert.deepEqual(P.order('legal', c), raw.legal); assert.equal(c.legal_effort_job, 'high'); assert.equal(c.legal_effort_ask, 'high'); assert.equal(c.cache_hours, 24);
+  assert.ok(P.inOrder('legal', 'opus', c)); assert.ok(!P.inOrder('legal', 'haiku', c));
 });
 
 test('signals: the real 404 sample is "not available"; the stderr tag and a good run are not; 429 and 529 are busy, never unavailable', () => {
@@ -48,32 +53,32 @@ test('signals: the real 404 sample is "not available"; the stderr tag and a good
 
 test('pick and the 24-hour cache: unavailable models are skipped, then tried again; the file is private', () => {
   clear();
-  assert.deepEqual(P.pick('legal', { now: T0 }), { lane: 'legal', model: 'claude-fable-5-2', skipped: [], exhausted: false });
-  P.markUnavailable('legal', 'claude-fable-5-2', { now: T0, from: 'test', why: 'not available', next: 'fable' });
-  assert.equal(P.pick('legal', { now: T0 + 23 * H }).model, 'fable');
-  assert.deepEqual(P.pick('legal', { now: T0 + 23 * H }).skipped, ['claude-fable-5-2']);
-  assert.equal(P.pick('legal', { now: T0 + 24 * H }).model, 'claude-fable-5-2', 'the cache expires after 24 hours');
+  assert.deepEqual(P.pick('legal', { now: T0, c: LONG }), { lane: 'legal', model: 'claude-fable-5-2', skipped: [], exhausted: false });
+  P.markUnavailable('legal', 'claude-fable-5-2', { now: T0, c: LONG, from: 'test', why: 'not available', next: 'fable' });
+  assert.equal(P.pick('legal', { now: T0 + 23 * H, c: LONG }).model, 'fable');
+  assert.deepEqual(P.pick('legal', { now: T0 + 23 * H, c: LONG }).skipped, ['claude-fable-5-2']);
+  assert.equal(P.pick('legal', { now: T0 + 24 * H, c: LONG }).model, 'claude-fable-5-2', 'the cache expires after 24 hours');
   assert.equal(fs.statSync(P.cacheFile()).mode & 0o777, 0o600);
   const a = auditLines(); assert.equal(a.length, 1);
   assert.deepEqual([a[0].ev, a[0].lane, a[0].model, a[0].next, a[0].from], ['model-fallback', 'legal', 'claude-fable-5-2', 'fable', 'test']);
   // every model unavailable: the last one (the most widely held) is tried again
-  for (const m of ['fable', 'opus', 'sonnet']) P.markUnavailable('legal', m, { now: T0 });
-  assert.deepEqual(P.pick('legal', { now: T0 + H }), { lane: 'legal', model: 'sonnet', skipped: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'], exhausted: true });
+  for (const m of ['fable', 'opus', 'sonnet']) P.markUnavailable('legal', m, { now: T0, c: LONG });
+  assert.deepEqual(P.pick('legal', { now: T0 + H, c: LONG }), { lane: 'legal', model: 'sonnet', skipped: ['claude-fable-5-2', 'fable', 'opus', 'sonnet'], exhausted: true });
   // markWorked writes an audit line only when the pick changes
   clear();
-  P.markWorked('legal', 'fable', { now: T0 }); P.markWorked('legal', 'fable', { now: T0 + 1 }); P.markWorked('legal', 'claude-fable-5-2', { now: T0 + 2 });
+  P.markWorked('legal', 'fable', { now: T0, c: LONG }); P.markWorked('legal', 'fable', { now: T0 + 1, c: LONG }); P.markWorked('legal', 'claude-fable-5-2', { now: T0 + 2, c: LONG });
   assert.deepEqual(auditLines().map(x => [x.ev, x.model]), [['model-picked', 'fable'], ['model-picked', 'claude-fable-5-2']]);
   // a broken or hostile cache file is ignored, never trusted
   fs.writeFileSync(P.cacheFile(), JSON.stringify({ unavailable: { 'claude-fable-5-2': { at: T0 + 99 * H }, '../etc': { at: T0 } }, picked: 'x' }));
-  assert.equal(P.pick('legal', { now: T0 }).model, 'claude-fable-5-2');
-  fs.writeFileSync(P.cacheFile(), 'not json'); assert.equal(P.pick('legal', { now: T0 }).model, 'claude-fable-5-2');
+  assert.equal(P.pick('legal', { now: T0, c: LONG }).model, 'claude-fable-5-2');
+  fs.writeFileSync(P.cacheFile(), 'not json'); assert.equal(P.pick('legal', { now: T0, c: LONG }).model, 'claude-fable-5-2');
   assert.throws(() => P.pick('nope'), /no model order/);
 });
 
 test('runPicked: "not available" moves on; busy waits and tries the SAME model, only while the pace allows', async () => {
   const ok = { out: FX('model-ok-fable-5-2.json') }, missing = { out: FX('model-missing.ndjson') }, busy = { out: FX('model-busy.json') }, over = { out: FX('model-overloaded.json') };
   const run = async (answers, o = {}) => { const seen = [], waits = []; const q = [...answers];
-    const res = await P.runPicked('legal', async m => { seen.push(m); return typeof q[0] === 'function' ? q.shift()(m) : q.shift() || ok; }, { sleep: async ms => { waits.push(ms); }, waitMs: 5, ...o });
+    const res = await P.runPicked('legal', async m => { seen.push(m); return typeof q[0] === 'function' ? q.shift()(m) : q.shift() || ok; }, { c: LONG, sleep: async ms => { waits.push(ms); }, waitMs: 5, ...o });
     return { res, seen, waits }; };
   clear();
   let x = await run([missing, ok]);
@@ -96,11 +101,22 @@ test('runPicked: "not available" moves on; busy waits and tries the SAME model, 
 });
 
 test('the CLI prints the pick and the skipped models', () => {
-  clear(); P.markUnavailable('legal', 'claude-fable-5-2', { now: Date.now() });
+  clear(); P.markUnavailable('legal', 'opus', { now: Date.now() });
   const r = spawnSync(process.execPath, [path.join(root, 'bin', 'model-pick.mjs'), 'legal', '--json'], { encoding: 'utf8', env: { ...process.env, HOME, WK_HOME: WK } });
   assert.equal(r.status, 0, r.stderr); const j = JSON.parse(r.stdout);
-  assert.equal(j.model, 'fable'); assert.deepEqual(j.skipped, ['claude-fable-5-2']);
+  assert.equal(j.model, 'sonnet'); assert.deepEqual(j.skipped, ['opus']);
   clear();
+});
+
+test('laneFor: what a task is decides its lane and effort (the Pro mix)', () => {
+  const c = P.config(), lane = k => { const r = P.laneFor(k, c); return [r.lane, r.effort]; };
+  for (const k of ['read', 'quick']) assert.deepEqual(lane(k), ['quick', 'medium'], k);
+  for (const k of ['code', 'ui', 'work', '', undefined, 'something-new']) assert.deepEqual(lane(k), ['work', 'medium'], String(k));
+  assert.deepEqual(lane('plan'), ['work', 'high']);
+  for (const k of ['hard', 'review', 'legal']) { assert.deepEqual(lane(k), ['hard', 'high'], k); assert.deepEqual([P.laneFor(k, c).helper, P.laneFor(k, c).helperEffort], ['opus', 'high'], k); }
+  assert.ok(!P.laneFor('code', c).helper);
+  // an effort nobody set by hand is never above high
+  for (const k of ['read', 'quick', 'code', 'ui', 'plan', 'hard', 'review', 'legal', '']) assert.ok(!['xhigh', 'max'].includes(P.laneFor(k, c).effort), k);
 });
 
 test('the legal words: every word in the brief matches, plain English does not', () => {

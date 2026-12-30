@@ -287,7 +287,7 @@ test('start: from the owner\'s window it runs detached as plain Node, looks ever
   const w = windowProc(); overlay(goodChain(w.pid));
   const r = run(['start', '--owner-pid', String(w.pid)], { WK_ENGINE_TICK_MS: '80' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /^The week engine is running: one look every 15 minutes, and no model is called in a look\./);
+  assert.match(r.stdout, /^The week engine is running: one look every 30 minutes, and no model is called in a look\./);
   assert.match(r.stdout, /Mode: practice run\./);
   const s = state(); enginePids.add(s.pid);
   assert.equal(s.running, true); assert.equal(s.ownerPid, w.pid); assert.equal(s.ownerName, 'claude'); assert.equal(s.mode, 'practice'); assert.equal(s.stoppedReason, null);

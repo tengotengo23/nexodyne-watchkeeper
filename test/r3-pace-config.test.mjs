@@ -33,27 +33,28 @@ const tmpRoot = (name, cfg) => {   // a stand-in plugin folder with its own conf
   return path.join(r, 'config', 'steward.json');
 };
 
-test('the shipped config holds the moved numbers and the engine block; no earlier value changed', () => {
+test('the shipped config holds the moved numbers and the engine block; the four numbers set for Claude Pro, and no other, changed', () => {
   const p = SHIPPED.pace;
-  assert.equal(p.fiveHourSlow, 0.75); assert.deepEqual(p.handoff, { fiveHour: 0.85, weekly: 0.92 }); assert.equal(p.jobStopPct, 90);
-  // the values as they were before this package (Q90, 11 Nov 2026): none may move
-  const before = { ceiling: 0.80, landTo: 0.98, lastHours: 24, aheadSlack: 0.03, meterMaxAgeH: 12, meterFreshMin: 20, ownerActiveMin: 10, unknownMaxCallsPerDay: 2,
-    fiveHourHold: 0.9, phase: 'shadow', ramp: { shadow: 0.25, half: 0.5, full: 1 } };
+  assert.equal(p.fiveHourSlow, 0.5); assert.deepEqual(p.handoff, { fiveHour: 0.85, weekly: 0.92 }); assert.equal(p.jobStopPct, 90);
+  // the values as they were before this package (Q90, 11 Nov 2026): none may move,
+  // but for the two the owner's Claude Pro plan set on 20 Dec 2026 (fiveHourHold was 0.9, meterFreshMin 20; with fiveHourSlow 0.75 to 0.5 and tickMin 15 to 30)
+  const before = { ceiling: 0.80, landTo: 0.98, lastHours: 24, aheadSlack: 0.03, meterMaxAgeH: 12, meterFreshMin: 45, ownerActiveMin: 10, unknownMaxCallsPerDay: 2,
+    fiveHourHold: 0.65, phase: 'shadow', ramp: { shadow: 0.25, half: 0.5, full: 1 } };
   for (const [k, v] of Object.entries(before)) assert.deepEqual(p[k], v, 'pace.' + k);
   assert.deepEqual(Object.keys(p).sort(), [...Object.keys(before), 'fiveHourSlow', 'handoff', 'jobStopPct'].sort(), 'the pace block has the old keys and the three new ones, nothing else');
   const e = SHIPPED.engine;
-  assert.equal(e.mode, 'practice', 'the practice run is the default'); assert.equal(e.tickMin, 15); assert.deepEqual(e.smallSizes, ['S']); assert.deepEqual(e.lastDaySizes, ['S', 'M']); assert.equal(e.stepHours, 24);
+  assert.equal(e.mode, 'practice', 'the practice run is the default'); assert.equal(e.tickMin, 30); assert.deepEqual(e.smallSizes, ['S']); assert.deepEqual(e.lastDaySizes, ['S', 'M']); assert.equal(e.stepHours, 24);
   assert.deepEqual(SHIPPED.maintenance.maxWeekShare, 0.10); assert.equal(SHIPPED.week.weeklyUsd, 20.94); assert.equal(SHIPPED.call.maxPerDay, 6);
 });
 
 test('loadConfig carries the new keys, and the owner file may still override one of them', () => {
   fs.writeFileSync(OWNER, '{}');
   let c = S.loadConfig();
-  assert.equal(c.pace.fiveHourSlow, 0.75); assert.equal(c.pace.jobStopPct, 90); assert.deepEqual(c.pace.handoff, { fiveHour: 0.85, weekly: 0.92 });
-  assert.equal(c.engine.mode, 'practice'); assert.equal(c.engine.tickMin, 15); assert.deepEqual(c._warnings, []);
-  fs.writeFileSync(OWNER, JSON.stringify({ engine: { tickMin: 30 }, pace: { fiveHourSlow: 0.7 } }));
+  assert.equal(c.pace.fiveHourSlow, 0.5); assert.equal(c.pace.jobStopPct, 90); assert.deepEqual(c.pace.handoff, { fiveHour: 0.85, weekly: 0.92 });
+  assert.equal(c.engine.mode, 'practice'); assert.equal(c.engine.tickMin, 30); assert.deepEqual(c._warnings, []);
+  fs.writeFileSync(OWNER, JSON.stringify({ engine: { tickMin: 20 }, pace: { fiveHourSlow: 0.7 } }));
   c = S.loadConfig();
-  assert.equal(c.engine.tickMin, 30); assert.equal(c.engine.mode, 'practice'); assert.equal(c.pace.fiveHourSlow, 0.7); assert.equal(c.pace.ceiling, 0.80);
+  assert.equal(c.engine.tickMin, 20); assert.equal(c.engine.mode, 'practice'); assert.equal(c.pace.fiveHourSlow, 0.7); assert.equal(c.pace.ceiling, 0.80);
   fs.writeFileSync(OWNER, JSON.stringify({ engine: { mode: 'always' } }));
   assert.throws(() => S.loadConfig(), /engine\.mode/);
   fs.writeFileSync(OWNER, '{}');
@@ -63,8 +64,9 @@ test('paceReading says "slow" from pace.fiveHourSlow, and from 0.75 when the key
   fs.writeFileSync(OWNER, '{}');
   const cfg = S.loadConfig();
   const at = (c, five) => { const r = S.paceReading(c, NOW, meter(0.30, five)); return [r.decision, r.reason]; };
-  assert.deepEqual(at(cfg, 0.74), ['run', null]); assert.deepEqual(at(cfg, 0.75), ['slow', 'five_hour']); assert.deepEqual(at(cfg, 0.89), ['slow', 'five_hour']);
-  assert.deepEqual(at(cfg, 0.90), ['hold', 'five_hour'], 'the hold line (pace.fiveHourHold) is a different number and has not moved');
+  assert.deepEqual(at(cfg, 0.49), ['run', null]); assert.deepEqual(at(cfg, 0.5), ['slow', 'five_hour']); assert.deepEqual(at(cfg, 0.64), ['slow', 'five_hour']);
+  assert.deepEqual(at(cfg, 0.65), ['hold', 'five_hour'], 'the hold line (pace.fiveHourHold) is a different number');
+  cfg.pace.fiveHourHold = 0.9;   // a hold line out of the way of the checks below
   const lower = copy(cfg); lower.pace.fiveHourSlow = 0.6;
   assert.deepEqual(at(lower, 0.59), ['run', null]); assert.deepEqual(at(lower, 0.6), ['slow', 'five_hour']);
   const none = copy(cfg); delete none.pace.fiveHourSlow;

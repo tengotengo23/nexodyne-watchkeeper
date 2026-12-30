@@ -1,4 +1,4 @@
-# Watchkeeper · v4.1.0
+# Watchkeeper · v4.2.0
 
 **Watchkeeper is an open-source (MIT), local-first AI coding control plane and full-IDE workspace for Claude Code and Google Antigravity.** It unifies fail-closed tool & secret guards, test-verified completion gates (`done` evidence), an integrated **Re-Prompt** prompt-normalization studio, a **Running Tasks** cockpit, an auto-updating **Skills Library** that discovers trending GitHub agent skills daily, and a Claude-limit handover (the Gemini lane by quota, or the task queue for Antigravity) so work is not lost when Claude Code plan or rate limits run out. Everything stays in local files on your machine — zero Nexodyne servers, zero accounts, and zero telemetry.
 
@@ -337,3 +337,7 @@ Run them with a temporary `HOME` and `WK_HOME`; the suites use fakes for ssh, la
 MIT License, Copyright (c) 2026 Nexodyne Limited. See [LICENSE](LICENSE).
 
 Watchkeeper is an independent tool by Nexodyne. It is not made or endorsed by Anthropic or Google. Claude and Claude Code are trademarks of Anthropic, PBC. Gemini and Antigravity are trademarks of Google LLC.
+
+## Focused checks and task languages
+
+Use [the local check guide](docs/IMPACT.md) for language suggestions, dependency maps and focused Node or pytest feedback. Existing test commands keep their scope.

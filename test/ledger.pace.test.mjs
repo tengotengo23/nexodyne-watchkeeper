@@ -51,13 +51,13 @@ test('the owner reserve: 81% with 30 h left holds (ceiling), 81% with 20 h left 
   assert.match(pace(at(138, 0.81)).out, /owner reserve 20 points held until /); assert.match(pace(at(148, 0.81)).out, /owner reserve released for the last stretch/);
 });
 
-test('slow: a little ahead of the line, or a five-hour reading at 75% or more; hold when well ahead or the five-hour reading is at 90%', () => {
+test('slow: a little ahead of the line, or a five-hour reading at 50% or more; hold when well ahead or the five-hour reading is at 65%', () => {
   assert.deepEqual(dec(84, 0.51), { code: 0, decision: 'slow', reason: 'ahead' }, '1 point ahead is inside the slack');
   assert.deepEqual(dec(84, 0.5), { code: 0, decision: 'run', reason: null }, 'exactly on the line');
   assert.deepEqual(dec(84, 0.56), { code: 3, decision: 'hold', reason: 'ahead' });
-  assert.deepEqual(dec(84, 0.3, { five: 0.8 }), { code: 0, decision: 'slow', reason: 'five_hour' });
-  assert.deepEqual(dec(84, 0.3, { five: 0.95 }), { code: 3, decision: 'hold', reason: 'five_hour' });
-  assert.deepEqual(dec(84, 0.3, { five: 0.5 }), { code: 0, decision: 'run', reason: null });
+  assert.deepEqual(dec(84, 0.3, { five: 0.6 }), { code: 0, decision: 'slow', reason: 'five_hour' });
+  assert.deepEqual(dec(84, 0.3, { five: 0.65 }), { code: 3, decision: 'hold', reason: 'five_hour' });
+  assert.deepEqual(dec(84, 0.3, { five: 0.49 }), { code: 0, decision: 'run', reason: null });
 });
 
 test('the line: used, week gone, target, points ahead or behind, reserve, hours to the reset, decision, meter age', () => {
@@ -69,7 +69,7 @@ test('the line: used, week gone, target, points ahead or behind, reserve, hours 
   assert.match(pace(at(84, 0.6), [], { TZ: 'UTC' }).out, /decision: hold, too far ahead of the line/, 'beyond the slack it holds');
   assert.match(pace(at(84, 0.5), [], { TZ: 'UTC' }).out, /on the line/);
   assert.match(pace(at(138, 0.95), [], { TZ: 'UTC' }).out, /decision: hold, ceiling: 95% used is at the 80% limit now/);
-  assert.match(pace(at(84, 0.3, { five: 0.8 }), [], { TZ: 'UTC' }).out, /decision: slow, five-hour reading 80%/);
+  assert.match(pace(at(84, 0.3, { five: 0.6 }), [], { TZ: 'UTC' }).out, /decision: slow, five-hour reading 60%/);
   const j = pace(at(84, 0.32), ['--json']).json; assert.equal(j.used, 0.32); assert.equal(j.elapsed, 0.5); assert.equal(j.hoursLeft, 84); assert.equal(j.limit, 0.8); assert.equal(j.resetsAt, iso(WEEK_END_S * 1000));
 });
 

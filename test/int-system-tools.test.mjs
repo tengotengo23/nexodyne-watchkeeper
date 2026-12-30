@@ -22,7 +22,7 @@ test('the names: /bin/ps and /usr/bin/du, and an environment of a system PATH an
 });
 
 test('every ps and du call in bin/ names the program by its absolute path and passes SYSTEM_ENV; none starts by a bare name', () => {
-  const want = { 'wk-engine.mjs': ['PS_BIN', 'PS_BIN', 'PS_BIN'], 'wk-board.mjs': ['PS_BIN'], 'wk-claude.mjs': ['PS_BIN'], 'steward-lib.mjs': ['PS_BIN'], 'wk-watchdog.mjs': ['PS_BIN'], 'wk-clean.mjs': ['DU_BIN'] };
+  const want = { 'wk-engine.mjs': ['PS_BIN', 'PS_BIN', 'PS_BIN'], 'wk-board.mjs': ['PS_BIN'], 'wk-claude.mjs': ['PS_BIN', 'PS_BIN'], 'steward-lib.mjs': ['PS_BIN'], 'wk-watchdog.mjs': ['PS_BIN'], 'wk-clean.mjs': ['DU_BIN'] };
   const found = {};
   for (const f of fs.readdirSync(BIN).filter(f => f.endsWith('.mjs')).sort()) {
     const src = code(f);

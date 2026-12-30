@@ -186,8 +186,8 @@ test('paceDecision: go, ahead, ceiling, landing, five-hour', () => {
   d = pd(0.985, { now: L }); assert.equal(d.go, true); assert.equal(d.lastStretch, true); assert.equal(d.limit, 0.99);
   assert.equal(pd(0.99, { now: L }).reason, 'landed'); assert.equal(pd(0.995, { now: L }).reason, 'landed');
   assert.equal(pd(0.95, { now: WEEK_END_S * 1000 - 7 * HOUR }).reason, 'ceiling', 'seven hours before the end is not yet the last stretch');
-  assert.equal(pd(0.40, { five: 0.89 }).go, true);
-  assert.equal(pd(0.40, { five: 0.9 }).reason, 'five_hour'); assert.equal(pd(0.40, { five: 0.95 }).reason, 'five_hour');
+  assert.equal(pd(0.40, { five: 0.64 }).go, true);
+  assert.equal(pd(0.40, { five: 0.65 }).reason, 'five_hour'); assert.equal(pd(0.40, { five: 0.95 }).reason, 'five_hour');
   assert.equal(pd(0.54, { five: 0.95 }).reason, 'ahead', 'the weekly rule is checked before the five-hour rule');
   assert.equal(pd(0.40, { five: null }).go, true); assert.equal(pd(0.40, { five: NaN }).go, true);
 });

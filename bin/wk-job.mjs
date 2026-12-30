@@ -2,8 +2,8 @@
 // wk-job (P2-227): a Claude Code job on this Mac, started from the owner's phone (through wk-remote) or from the W panel.
 //   wk-job start --project <key> [--model sonnet|opus|fable|haiku] [--mode auto|acceptEdits|plan] [--max-turns 1-400]
 //                [--from phone|panel|cli] (--prompt "<t>" | stdin)      -> prints "Started <id> ..."
-//       A prompt with legal wording (panel/src/legal-words.js) runs on the newest top model in config/models.json "legal" at xhigh
-//       effort, whatever --model says; "not available" moves to the next model, a busy answer waits and tries the same one again.
+//       A prompt with legal wording (panel/src/legal-words.js) runs on the best model the plan has (config/models.json "legal") at its
+//       legal_effort_job, whatever --model says; "not available" moves to the next model, a busy answer waits and tries the same one again.
 //   wk-job reply <id> (--prompt "<t>" | stdin)                          -> only while the job waits: --resume, same model and mode
 //   wk-job handoff <id>                                                 -> asks the waiting job for a continue file (wk-handoff.mjs); wk-job clear <id> -> only once that file is ready: a fresh job from it, this one closed
 //   wk-job stop <id>                                                    -> SIGTERM to the job's process group, SIGKILL after 10 s
@@ -538,7 +538,7 @@ export async function runJob(id) {
     return finishRun(m, id, o);
   }
 
-  // Legal wording: the newest top model the plan has (config/models.json "legal"), at xhigh effort, whatever model was picked.
+  // Legal wording: the best model the plan has (config/models.json "legal"), at legal_effort_job, whatever model was picked.
   const c = modelConfig(), effort = c.legal_effort_job;
   const deps = defaults(), remote = jobRemote();
   const paceOk = () => { const pct = deps.pacePct(); return !(Number.isFinite(pct) && pct >= remote.pace_stop_pct); };

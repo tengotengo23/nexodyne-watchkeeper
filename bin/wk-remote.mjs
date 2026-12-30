@@ -281,14 +281,14 @@ export function reject(id) {
 
 // ---------------------------------------------------------------- notices (P2-305 R5)
 // One push in each case: a job ends (wk-job, its turn done or failed; or wk-claude's, from the Gemini route and the week engine);
-// the week engine stops; the week engine's state is over 30 minutes old while it says it runs (it ticks every 15). Jobs that end
+// the week engine stops; the week engine's state is over 30 minutes old while it says it runs, and 15 past the next look it named (it looks every 30). Jobs that end
 // at the same time share one push. The first look only records what is there (no push for old news), except an engine whose
 // process is gone.
 // An end the Mac missed while it slept or wk-remote was down still pushes, within 24 hours; after such a gap a live engine
 // gets its 30 minutes again. Quiet hours (remote.json "reminders", as for reminders) hold a notice until they end; a push no
 // phone got is tried again after 15 minutes, for 24 hours. No phone with reminders on, or reminders off: nothing is sent or
 // kept, only what was seen. The text is fixed: no job title or engine text reaches the phone's lock screen.
-export const NOTICE = { staleMin: 30, gapMin: 3, retryMin: 15, keepH: 24, recentH: 24, max: 300 };
+export const NOTICE = { staleMin: 30, lateMin: 15, gapMin: 3, retryMin: 15, keepH: 24, recentH: 24, max: 300 };
 const NOTICE_KINDS = ['job', 'engine-stop', 'engine-stale'];
 const FINAL_JOB = new Set(['done', 'failed', 'stopped']);
 const ENDED_JOB = new Set(['waiting', ...FINAL_JOB]);   // wk-job: "waiting" is a turn that ended well; a reply runs it again
@@ -375,10 +375,11 @@ export function noticeDecide({ jobs, engine = null, engineMtime = 0, engineAlive
       const mtime = Number.isFinite(engineMtime) && engineMtime > 0 && engineMtime <= now + MIN ? engineMtime : 0;   // C-N1, as above
       const tick = Math.max(timeMs(e.lastTickAt), started, mtime);
       const dead = engineAlive === false;
+      const due = dead ? 0 : timeMs(e.nextLookAt);   // a live engine says when it looks next: until then, and a little after, it is not late
       const since = dead ? tick : Math.max(tick, st.woke_at);
       const key = `${started}|${tick}`;
       st.pending = st.pending.filter(p => p.kind !== 'engine-stale' || p.key === key);   // it checked in since: old news
-      if (tick > 0 && now - since > NOTICE.staleMin * MIN && key !== st.engine_stale) {
+      if (tick > 0 && now - since > NOTICE.staleMin * MIN && !(due > tick && now <= due + NOTICE.lateMin * MIN) && key !== st.engine_stale) {
         st.engine_stale = key;
         events.push({ kind: 'engine-stale', ...(dead ? { dead: true } : {}), key, at: now });
       }

@@ -30,7 +30,7 @@ Closing this tab stops the engine, not a job it has already started: when the ta
 | `/wk go` | turn the Stop switch off |
 | `/wk task "..."` | queue a task as a file; starts nothing |
 | `/wk take-task` | take the next queued task or the latest handoff |
-| `/wk engine start` | start the week engine from this tab; it looks every 15 minutes and runs while this tab stays open (a job already running then finishes) |
+| `/wk engine start` | start the week engine from this tab; it looks every 30 minutes for an order or a queued task and runs while this tab stays open (a job already running then finishes) |
 | `/wk engine stop` | stop the engine and every running Claude job |
 | `/wk engine status` | what the engine is doing and why (`/wk engine` shows the same) |
 | `/wk engine tick` | one look by hand: what the engine would do now and why; starts nothing |
